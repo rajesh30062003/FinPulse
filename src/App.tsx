@@ -5,6 +5,7 @@ import { SessionLoader } from './components/SessionLoader';
 import { AuthView } from './components/AuthView';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
+import { MonthYearNavigator } from './components/MonthYearNavigator';
 import { AddTransactionModal } from './components/AddTransactionModal';
 import { CreditCardBillModal } from './components/CreditCardBillModal';
 import { ScenarioTesterModal } from './components/ScenarioTesterModal';
@@ -77,6 +78,7 @@ const MainLayout: React.FC = () => {
       {/* Main Content Area */}
       <div className="lg:pl-72 flex flex-col min-h-screen flex-1">
         <Header onMenuClick={() => setSidebarOpen(true)} />
+        <MonthYearNavigator />
 
         <main className="flex-1 pb-16">
           {renderActiveView()}

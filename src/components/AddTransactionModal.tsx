@@ -3,12 +3,15 @@ import { X, CheckCircle, ArrowRightLeft, CreditCard, Wallet, Landmark } from 'lu
 import { useFinancial } from '../context/FinancialContext';
 import { api } from '../services/api';
 import { TransactionType, MainCategory, PaymentMethodType } from '../types';
+import { extractCalendarDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
 
 export const AddTransactionModal: React.FC = () => {
   const {
     isAddTxOpen,
     setIsAddTxOpen,
     addTxDefaultType,
+    editingTransaction,
+    setEditingTransaction,
     accounts,
     creditCards,
     refreshAll
@@ -30,7 +33,7 @@ export const AddTransactionModal: React.FC = () => {
   const [creditCardId, setCreditCardId] = useState(activeCards[0]?.id || '');
   const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(getLocalDateString());
   const [incomeSource, setIncomeSource] = useState('Salary');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,20 +65,53 @@ export const AddTransactionModal: React.FC = () => {
     }
   }, [activeAccounts, sourceAccountId, destinationAccountId]);
 
-  // Reset modal state when opened
+  // Reset or populate modal state when opened
   useEffect(() => {
     if (isAddTxOpen) {
       setError(null);
       setLoading(false);
-      setMode(addTxDefaultType === 'income' ? 'income' : 'expense');
-      if (activeCards.length > 0 && (!creditCardId || !activeCards.some(c => c.id === creditCardId))) {
-        setCreditCardId(activeCards[0].id);
-      }
-      if (activeAccounts.length > 0 && (!sourceAccountId || !activeAccounts.some(a => a.id === sourceAccountId))) {
-        setSourceAccountId(activeAccounts[0].id);
+      if (editingTransaction) {
+        const tx = editingTransaction;
+        setMode(tx.type === 'income' ? 'income' : tx.type === 'transfer' ? 'transfer' : 'expense');
+        setAmountRupees((tx.amountInPaise / 100).toString());
+        setDate(extractCalendarDate(tx.date) || getLocalDateString());
+        setDescription(tx.description || '');
+        setNotes(tx.notes || '');
+        if (tx.type === 'income') {
+          setIncomeSource(tx.subCategory || 'Salary');
+          setPaymentMethod('Bank Account');
+          if (tx.destinationAccountId) setSourceAccountId(tx.destinationAccountId);
+        } else if (tx.type === 'transfer') {
+          setPaymentMethod('Bank Account');
+          if (tx.sourceAccountId) setSourceAccountId(tx.sourceAccountId);
+          if (tx.destinationAccountId) setDestinationAccountId(tx.destinationAccountId);
+        } else {
+          setMainCategory(tx.mainCategory === 'Fun' ? 'Fun' : tx.mainCategory === 'Investment' ? 'Investment' : 'Essential');
+          setSubCategory(tx.subCategory || 'Food');
+          setCustomSubCategory(tx.customSubCategory || '');
+          setPaymentMethod(tx.paymentMethod || 'Bank Account');
+          if (tx.sourceAccountId) setSourceAccountId(tx.sourceAccountId);
+          if (tx.creditCardId) setCreditCardId(tx.creditCardId);
+        }
+      } else {
+        setMode(addTxDefaultType === 'income' ? 'income' : 'expense');
+        setAmountRupees('');
+        setDescription('');
+        setNotes('');
+        setDate(getLocalDateString());
+        setMainCategory('Essential');
+        setSubCategory('Food');
+        setCustomSubCategory('');
+        setPaymentMethod('Bank Account');
+        if (activeCards.length > 0 && (!creditCardId || !activeCards.some(c => c.id === creditCardId))) {
+          setCreditCardId(activeCards[0].id);
+        }
+        if (activeAccounts.length > 0 && (!sourceAccountId || !activeAccounts.some(a => a.id === sourceAccountId))) {
+          setSourceAccountId(activeAccounts[0].id);
+        }
       }
     }
-  }, [isAddTxOpen, addTxDefaultType]);
+  }, [isAddTxOpen, addTxDefaultType, editingTransaction]);
 
   if (!isAddTxOpen) return null;
 
@@ -173,7 +209,7 @@ export const AddTransactionModal: React.FC = () => {
 
     try {
       setLoading(true);
-      await api.createTransaction({
+      const payload = {
         type: txType,
         mainCategory: finalMainCategory,
         subCategory: subCategory === 'Other' && customSubCategory ? customSubCategory : finalSubCategory,
@@ -185,10 +221,17 @@ export const AddTransactionModal: React.FC = () => {
         creditCardId: paymentMethod === 'Credit Card' ? creditCardId : undefined,
         description: description || `${finalSubCategory} ${mode}`,
         notes,
-        date: new Date(date).toISOString()
-      });
+        date: toNoonUtcIso(date)
+      };
+
+      if (editingTransaction) {
+        await api.updateTransaction(editingTransaction.id, payload);
+      } else {
+        await api.createTransaction(payload);
+      }
 
       await refreshAll();
+      setEditingTransaction(null);
       setIsAddTxOpen(false);
     } catch (err: any) {
       setError(err.message || 'Failed to save transaction');
@@ -202,9 +245,14 @@ export const AddTransactionModal: React.FC = () => {
       <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden max-h-[92vh]">
         {/* Header */}
         <div className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
-          <h2 className="text-sm font-bold text-slate-900 dark:text-white">Record Transaction</h2>
+          <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+            {editingTransaction ? 'Edit Transaction' : 'Record Transaction'}
+          </h2>
           <button
-            onClick={() => setIsAddTxOpen(false)}
+            onClick={() => {
+              setEditingTransaction(null);
+              setIsAddTxOpen(false);
+            }}
             className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg"
           >
             <X className="w-4 h-4" />

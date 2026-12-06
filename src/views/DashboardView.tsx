@@ -1,30 +1,48 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   Wallet,
   Landmark,
   CreditCard,
   TrendingUp,
   Receipt,
-  PiggyBank,
   ShieldAlert,
-  ArrowUpRight,
-  ArrowDownRight,
   Calendar,
-  AlertCircle,
   Plus,
   ArrowRightLeft,
   ChevronRight,
-  TrendingDown
+  TrendingDown,
+  BarChart3,
+  Inbox
 } from 'lucide-react';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer,
+  PieChart,
+  Pie,
+  Cell
+} from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
 import { formatINR } from '../services/api';
+import { formatDisplayDate, formatMonthYearLabel } from '../utils/dateUtils';
+
+const CATEGORY_COLORS = ['#2563eb', '#9333ea', '#64748b'];
 
 export const DashboardView: React.FC = () => {
   const {
     summary,
+    analyticsData,
     accounts,
     creditCards,
-    fixedDeposits,
+    selectedMonthYear,
+    selectedYear,
+    loadedMonthYear,
+    isMonthLoading,
     setIsAddTxOpen,
     setIsPayBillOpen,
     setSelectedCardForBill,
@@ -32,12 +50,20 @@ export const DashboardView: React.FC = () => {
     isLoading
   } = useFinancial();
 
-  if (isLoading && !summary) {
+  const isSwitchingMonth = isMonthLoading && (!summary || loadedMonthYear !== selectedMonthYear);
+
+  if ((isLoading && !summary) || isSwitchingMonth) {
     return (
-      <div className="p-8 space-y-6 animate-pulse">
-        <div className="h-28 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+      <div className="p-8 space-y-6 animate-pulse max-w-7xl mx-auto">
+        <div className="h-28 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map(n => <div key={n} className="h-24 bg-slate-200 dark:bg-slate-800 rounded-xl" />)}
+          {[1, 2, 3, 4, 5, 6, 7, 8].map(n => (
+            <div key={n} className="h-24 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
+          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
         </div>
       </div>
     );
@@ -50,6 +76,7 @@ export const DashboardView: React.FC = () => {
     totalCCOutstandingPaise: 0,
     totalMonthlyIncomePaise: 0,
     totalMonthlyExpensesPaise: 0,
+    totalMonthlyInvestmentDepositsPaise: 0,
     totalInvestedPaise: 0,
     totalCurrentInvestmentsPaise: 0,
     emergencyFundBalancePaise: 0,
@@ -63,13 +90,40 @@ export const DashboardView: React.FC = () => {
     monthlySpendingSummary: { essentialPaise: 0, funPaise: 0, otherPaise: 0 }
   };
 
+  const monthLabel = formatMonthYearLabel(selectedMonthYear);
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
   const activeCards = creditCards.filter(c => c.isActive !== false && c.status !== 'Closed');
 
   const investmentGainPaise = s.totalCurrentInvestmentsPaise - s.totalInvestedPaise;
-  const investmentGainPercent = s.totalInvestedPaise > 0
-    ? ((investmentGainPaise / s.totalInvestedPaise) * 100).toFixed(1)
-    : '0';
+  const investmentGainPercent =
+    s.totalInvestedPaise > 0 ? ((investmentGainPaise / s.totalInvestedPaise) * 100).toFixed(1) : '0';
+
+  const efPercent =
+    s.emergencyFundTargetPaise > 0
+      ? Math.round((s.emergencyFundBalancePaise / s.emergencyFundTargetPaise) * 100)
+      : 0;
+
+  const yearlyOverviewData = useMemo(() => {
+    return (analyticsData?.yearlyMonthlySeries || []).map(m => ({
+      name: m.label,
+      Income: m.incomePaise / 100,
+      Expenses: m.expensePaise / 100
+    }));
+  }, [analyticsData]);
+
+  const hasYearlyActivity = useMemo(
+    () => yearlyOverviewData.some(m => m.Income > 0 || m.Expenses > 0),
+    [yearlyOverviewData]
+  );
+
+  const spendingPieData = useMemo(() => {
+    const items = [
+      { name: 'Essential', value: s.monthlySpendingSummary.essentialPaise / 100 },
+      { name: 'Fun & Lifestyle', value: s.monthlySpendingSummary.funPaise / 100 },
+      { name: 'Other', value: s.monthlySpendingSummary.otherPaise / 100 }
+    ];
+    return items.filter(i => i.value > 0);
+  }, [s.monthlySpendingSummary]);
 
   return (
     <div className="p-4 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -93,21 +147,21 @@ export const DashboardView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={() => setIsAddTxOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Transaction</span>
           </button>
           <button
             onClick={() => setIsPayBillOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
           >
             <CreditCard className="w-4 h-4 text-amber-400" />
             <span>Pay Credit Card</span>
           </button>
           <button
             onClick={() => setActiveTab('banks')}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
           >
             <ArrowRightLeft className="w-4 h-4 text-emerald-400" />
             <span>Bank Transfer</span>
@@ -177,11 +231,11 @@ export const DashboardView: React.FC = () => {
             <span>Budget Remaining</span>
             <Receipt className="w-4 h-4 text-purple-600" />
           </div>
-          <div className="text-lg font-bold text-slate-900 dark:text-white font-mono">
+          <div className="text-lg font-bold text-slate-900 dark:text-white font-mono" data-testid="dashboard-budget-remaining">
             {formatINR(s.remainingBudgetPaise)}
           </div>
           <div className="text-[11px] text-slate-400">
-            {formatINR(s.totalMonthlyExpensesPaise)} spent of {formatINR(s.monthlyBudgetPaise)} budget
+            {formatINR(s.totalMonthlyExpensesPaise)} spent of {formatINR(s.monthlyBudgetPaise)} ({monthLabel})
           </div>
         </div>
 
@@ -194,11 +248,11 @@ export const DashboardView: React.FC = () => {
             <span>Monthly Income</span>
             <TrendingUp className="w-4 h-4 text-emerald-600" />
           </div>
-          <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+          <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 font-mono" data-testid="dashboard-monthly-income">
             {formatINR(s.totalMonthlyIncomePaise)}
           </div>
           <div className="text-[11px] text-slate-400">
-            Current calendar month
+            {monthLabel}
           </div>
         </div>
 
@@ -211,11 +265,11 @@ export const DashboardView: React.FC = () => {
             <span>Monthly Expenses</span>
             <TrendingDown className="w-4 h-4 text-red-500" />
           </div>
-          <div className="text-lg font-bold text-slate-900 dark:text-white font-mono">
+          <div className="text-lg font-bold text-slate-900 dark:text-white font-mono" data-testid="dashboard-monthly-expenses">
             {formatINR(s.totalMonthlyExpensesPaise)}
           </div>
           <div className="text-[11px] text-slate-400">
-            Cash, bank, and card spend
+            {monthLabel} · Cash, bank &amp; card spend
           </div>
         </div>
 
@@ -249,8 +303,91 @@ export const DashboardView: React.FC = () => {
             {formatINR(s.emergencyFundBalancePaise)}
           </div>
           <div className="text-[11px] text-slate-400">
-            {Math.round((s.emergencyFundBalancePaise / s.emergencyFundTargetPaise) * 100)}% of target
+            {efPercent}% of target
           </div>
+        </div>
+      </div>
+
+      {/* Dashboard Interactive Charts Row: Annual Overview + Selected Month Spending Split */}
+      <div key={selectedMonthYear} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-blue-600" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Monthly Income vs Expenses ({selectedYear})
+              </h3>
+            </div>
+            <button
+              onClick={() => setActiveTab('analytics')}
+              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium flex items-center gap-1 cursor-pointer"
+            >
+              <span>Full Analytics</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {!hasYearlyActivity ? (
+            <div className="h-56 flex flex-col items-center justify-center text-center text-xs text-slate-400 bg-slate-50/70 dark:bg-slate-800/30 rounded-xl border border-dashed border-slate-200 dark:border-slate-700/70">
+              <Inbox className="w-6 h-6 mb-1.5 opacity-60" />
+              <span>No income or expense transactions recorded in {selectedYear}.</span>
+            </div>
+          ) : (
+            <div className="h-56 min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={210}>
+                <BarChart data={yearlyOverviewData}>
+                  <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                  <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                  <YAxis tickFormatter={v => (v >= 1000 ? `₹${Math.round(v / 1000)}k` : `₹${v}`)} tick={{ fontSize: 11 }} />
+                  <Tooltip formatter={(value: any) => [`₹${Number(value).toLocaleString('en-IN')}`, '']} />
+                  <Legend />
+                  <Bar dataKey="Income" fill="#16a34a" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="Expenses" fill="#dc2626" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+
+        <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Spending Split ({monthLabel})
+            </h3>
+            <span className="text-xs font-mono text-slate-500">
+              {formatINR(s.totalMonthlyExpensesPaise)}
+            </span>
+          </div>
+
+          {spendingPieData.length === 0 ? (
+            <div className="h-56 flex flex-col items-center justify-center text-center text-xs text-slate-400 bg-slate-50/70 dark:bg-slate-800/30 rounded-xl border border-dashed border-slate-200 dark:border-slate-700/70">
+              <Inbox className="w-6 h-6 mb-1.5 opacity-60" />
+              <span>No expenses in {monthLabel}.</span>
+            </div>
+          ) : (
+            <div className="h-56 min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={210}>
+                <PieChart>
+                  <Pie
+                    data={spendingPieData}
+                    cx="50%"
+                    cy="46%"
+                    innerRadius={38}
+                    outerRadius={64}
+                    dataKey="value"
+                    isAnimationActive={false}
+                    label={false}
+                  >
+                    {spendingPieData.map((entry, idx) => (
+                      <Cell key={`dash-pie-${entry.name}-${idx}`} fill={CATEGORY_COLORS[idx % CATEGORY_COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip formatter={(value: any) => [`₹${Number(value).toLocaleString('en-IN')}`, 'Spent']} />
+                  <Legend wrapperStyle={{ fontSize: '11px' }} />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
       </div>
 
@@ -265,7 +402,7 @@ export const DashboardView: React.FC = () => {
             </div>
             <button
               onClick={() => setActiveTab('credit-card-bills')}
-              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium"
+              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
             >
               View All
             </button>
@@ -300,7 +437,7 @@ export const DashboardView: React.FC = () => {
                         if (c) setSelectedCardForBill(c);
                         setIsPayBillOpen(true);
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+                      className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold cursor-pointer"
                     >
                       Pay Bill
                     </button>
@@ -320,7 +457,7 @@ export const DashboardView: React.FC = () => {
             </div>
             <button
               onClick={() => setActiveTab('fixed-deposits')}
-              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium"
+              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
             >
               Manage FDs
             </button>
@@ -342,7 +479,7 @@ export const DashboardView: React.FC = () => {
                       {fd.fdName} ({fd.bankName})
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      Matures on {new Date(fd.maturityDate).toLocaleDateString()} · {fd.daysRemaining} days left
+                      Matures on {formatDisplayDate(fd.maturityDate)} · {fd.daysRemaining} days left
                     </div>
                   </div>
                   <div className="text-right">
@@ -360,15 +497,17 @@ export const DashboardView: React.FC = () => {
         </div>
       </div>
 
-      {/* Recent Transactions & Spending Summary */}
+      {/* Recent Transactions (Selected Month) & Monthly Spending Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Recent Transactions (2 cols) */}
         <div className="lg:col-span-2 p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Recent Transactions</h3>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Transactions ({monthLabel})
+            </h3>
             <button
               onClick={() => setActiveTab('transactions')}
-              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium flex items-center gap-1"
+              className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium flex items-center gap-1 cursor-pointer"
             >
               <span>Full Ledger</span>
               <ChevronRight className="w-3.5 h-3.5" />
@@ -377,7 +516,7 @@ export const DashboardView: React.FC = () => {
 
           {s.recentTransactions.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400">
-              No recent transactions recorded.
+              No transactions recorded in {monthLabel}.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -397,7 +536,7 @@ export const DashboardView: React.FC = () => {
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
                         <td className="py-2.5 font-mono text-slate-400">
-                          {new Date(tx.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                          {formatDisplayDate(tx.date, { month: 'short', day: 'numeric' })}
                         </td>
                         <td className="py-2.5 font-medium text-slate-800 dark:text-slate-200">
                           {tx.description}
@@ -424,7 +563,10 @@ export const DashboardView: React.FC = () => {
 
         {/* Monthly Spending Breakdown (1 col) */}
         <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">Monthly Spending Breakdown</h3>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Monthly Spending Breakdown
+          </h3>
+          <p className="text-[11px] text-slate-400 -mt-2">{monthLabel}</p>
 
           <div className="space-y-4 text-xs">
             {/* Essential */}
@@ -437,7 +579,7 @@ export const DashboardView: React.FC = () => {
               </div>
               <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                 <div
-                  className="h-full bg-blue-600 rounded-full"
+                  className="h-full bg-blue-600 rounded-full transition-all"
                   style={{
                     width: `${Math.min(100, s.totalMonthlyExpensesPaise > 0 ? (s.monthlySpendingSummary.essentialPaise / s.totalMonthlyExpensesPaise) * 100 : 0)}%`
                   }}
@@ -448,14 +590,14 @@ export const DashboardView: React.FC = () => {
             {/* Fun */}
             <div className="space-y-1.5">
               <div className="flex justify-between">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Fun & Lifestyle</span>
+                <span className="text-slate-600 dark:text-slate-400 font-medium">Fun &amp; Lifestyle</span>
                 <span className="font-mono font-semibold text-slate-900 dark:text-white">
                   {formatINR(s.monthlySpendingSummary.funPaise)}
                 </span>
               </div>
               <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                 <div
-                  className="h-full bg-purple-600 rounded-full"
+                  className="h-full bg-purple-600 rounded-full transition-all"
                   style={{
                     width: `${Math.min(100, s.totalMonthlyExpensesPaise > 0 ? (s.monthlySpendingSummary.funPaise / s.totalMonthlyExpensesPaise) * 100 : 0)}%`
                   }}
@@ -474,9 +616,9 @@ export const DashboardView: React.FC = () => {
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className="h-full bg-slate-500 rounded-full"
+                    className="h-full bg-slate-500 rounded-full transition-all"
                     style={{
-                      width: `${Math.min(100, (s.monthlySpendingSummary.otherPaise / s.totalMonthlyExpensesPaise) * 100)}%`
+                      width: `${Math.min(100, s.totalMonthlyExpensesPaise > 0 ? (s.monthlySpendingSummary.otherPaise / s.totalMonthlyExpensesPaise) * 100 : 0)}%`
                     }}
                   />
                 </div>
@@ -490,7 +632,7 @@ export const DashboardView: React.FC = () => {
 
             <button
               onClick={() => setActiveTab('budget')}
-              className="w-full py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium text-xs transition-colors"
+              className="w-full py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium text-xs transition-colors cursor-pointer"
             >
               Adjust Category Budgets
             </button>

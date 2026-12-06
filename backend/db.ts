@@ -153,8 +153,12 @@ export const TransactionSchema = new mongoose.Schema({
   description: { type: String, required: true },
   notes: { type: String },
   status: { type: String, default: 'Completed' },
+  isDeleted: { type: Boolean, default: false },
   createdAt: { type: String, default: () => new Date().toISOString() }
 });
+TransactionSchema.index({ userId: 1, date: -1 });
+TransactionSchema.index({ userId: 1, type: 1, date: -1 });
+TransactionSchema.index({ userId: 1, status: 1, date: -1 });
 
 export const BudgetAllocationSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },

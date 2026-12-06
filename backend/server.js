@@ -112,8 +112,12 @@ var TransactionSchema = new mongoose.Schema({
   description: { type: String, required: true },
   notes: { type: String },
   status: { type: String, default: "Completed" },
+  isDeleted: { type: Boolean, default: false },
   createdAt: { type: String, default: () => (/* @__PURE__ */ new Date()).toISOString() }
 });
+TransactionSchema.index({ userId: 1, date: -1 });
+TransactionSchema.index({ userId: 1, type: 1, date: -1 });
+TransactionSchema.index({ userId: 1, status: 1, date: -1 });
 var BudgetAllocationSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
   userId: { type: String, required: true, index: true },
@@ -151,6 +155,9 @@ var InvestmentSchema = new mongoose.Schema({
   type: { type: String, required: true },
   investedAmountInPaise: { type: Number, required: true },
   currentValueInPaise: { type: Number, required: true },
+  units: { type: Number },
+  buyPriceInPaise: { type: Number },
+  currentPriceInPaise: { type: Number },
   investmentDate: { type: String, required: true },
   durationMonths: { type: Number },
   maturityDate: { type: String },
@@ -246,7 +253,7 @@ var AuditBudgetSnapshotSchema = new mongoose.Schema({
   originalUserId: { type: String, required: true },
   monthYear: { type: String, required: true },
   fullDocument: { type: mongoose.Schema.Types.Mixed, required: true },
-  archivedAt: { type: String, default: () => new Date().toISOString() },
+  archivedAt: { type: String, default: () => (/* @__PURE__ */ new Date()).toISOString() },
   reason: { type: String, default: "pre_deduplication_audit_archive" }
 }, { timestamps: true });
 var AuditBudgetSnapshotModel = mongoose.models.AuditBudgetSnapshot || mongoose.model("AuditBudgetSnapshot", AuditBudgetSnapshotSchema);
@@ -348,51 +355,21 @@ async function initDatabase() {
           }
           return Array.from(map.values());
         };
-        if (atlasUsers.length > 0) {
-          memoryDb.users = mergeById(memoryDb.users, atlasUsers);
-        }
-        if (atlasBanks.length > 0) {
-          memoryDb.bankAccounts = mergeById(memoryDb.bankAccounts, atlasBanks);
-        }
-        if (atlasWallets.length > 0) {
-          memoryDb.cashWallets = mergeById(memoryDb.cashWallets, atlasWallets);
-        }
-        if (atlasCards.length > 0) {
-          memoryDb.creditCards = mergeById(memoryDb.creditCards, atlasCards);
-        }
-        if (atlasTxs.length > 0) {
-          memoryDb.transactions = mergeById(memoryDb.transactions, atlasTxs);
-        }
-        if (atlasBudgets.length > 0) {
-          memoryDb.budgetAllocations = mergeById(memoryDb.budgetAllocations, atlasBudgets);
-        }
-        if (atlasInvestments.length > 0) {
-          memoryDb.investments = mergeById(memoryDb.investments, atlasInvestments);
-        }
-        if (atlasFDs.length > 0) {
-          memoryDb.fixedDeposits = mergeById(memoryDb.fixedDeposits, atlasFDs);
-        }
-        if (atlasEmergency.length > 0) {
-          memoryDb.emergencyFunds = mergeById(memoryDb.emergencyFunds, atlasEmergency);
-        }
-        if (atlasSavings.length > 0) {
-          memoryDb.savingsGoals = mergeById(memoryDb.savingsGoals, atlasSavings);
-        }
-        if (atlasNotifs.length > 0) {
-          memoryDb.notifications = mergeById(memoryDb.notifications, atlasNotifs);
-        }
-        if (atlasLogs.length > 0) {
-          memoryDb.emailLogs = mergeById(memoryDb.emailLogs, atlasLogs);
-        }
-        if (atlasTokens.length > 0) {
-          memoryDb.refreshTokens = mergeById(memoryDb.refreshTokens, atlasTokens);
-        }
-        if (atlasVerifications.length > 0) {
-          memoryDb.emailVerifications = mergeById(memoryDb.emailVerifications, atlasVerifications);
-        }
-        if (atlasMigrations && atlasMigrations.length > 0) {
-          memoryDb.migrations = mergeById(memoryDb.migrations || [], atlasMigrations);
-        }
+        if (atlasUsers.length > 0) memoryDb.users = mergeById(memoryDb.users, atlasUsers);
+        if (atlasBanks.length > 0) memoryDb.bankAccounts = mergeById(memoryDb.bankAccounts, atlasBanks);
+        if (atlasWallets.length > 0) memoryDb.cashWallets = mergeById(memoryDb.cashWallets, atlasWallets);
+        if (atlasCards.length > 0) memoryDb.creditCards = mergeById(memoryDb.creditCards, atlasCards);
+        if (atlasTxs.length > 0) memoryDb.transactions = mergeById(memoryDb.transactions, atlasTxs);
+        if (atlasBudgets.length > 0) memoryDb.budgetAllocations = mergeById(memoryDb.budgetAllocations, atlasBudgets);
+        if (atlasInvestments.length > 0) memoryDb.investments = mergeById(memoryDb.investments, atlasInvestments);
+        if (atlasFDs.length > 0) memoryDb.fixedDeposits = mergeById(memoryDb.fixedDeposits, atlasFDs);
+        if (atlasEmergency.length > 0) memoryDb.emergencyFunds = mergeById(memoryDb.emergencyFunds, atlasEmergency);
+        if (atlasSavings.length > 0) memoryDb.savingsGoals = mergeById(memoryDb.savingsGoals, atlasSavings);
+        if (atlasNotifs.length > 0) memoryDb.notifications = mergeById(memoryDb.notifications, atlasNotifs);
+        if (atlasLogs.length > 0) memoryDb.emailLogs = mergeById(memoryDb.emailLogs, atlasLogs);
+        if (atlasTokens.length > 0) memoryDb.refreshTokens = mergeById(memoryDb.refreshTokens, atlasTokens);
+        if (atlasVerifications.length > 0) memoryDb.emailVerifications = mergeById(memoryDb.emailVerifications, atlasVerifications);
+        if (atlasMigrations && atlasMigrations.length > 0) memoryDb.migrations = mergeById(memoryDb.migrations || [], atlasMigrations);
         saveDatabase();
       } catch (err) {
         mongoConnected = false;
@@ -447,18 +424,10 @@ function getEffectiveUserId(userId, userEmail) {
   if (!userId && !userEmail) return "";
   const cleanEmail = (userEmail || "").trim().toLowerCase();
   const canonicalRajesh = (memoryDb.users || []).find(
-    (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" ||
-      u.id === "user-1794473436793-0d16c1" ||
-      u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
+    (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" || u.id === "user-1794473436793-0d16c1" || u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
   );
   const canonicalRajeshId = canonicalRajesh ? canonicalRajesh.id : "user-1794473436793-0d16c1";
-  if (
-    userId === "user-1794473436793-0d16c1" ||
-    userId === "user-rjrajeshpal30" ||
-    userId === "demo-user-id" ||
-    cleanEmail === "rjrajeshpal30062003@gmail.com" ||
-    cleanEmail === "rjrajeshpal30@gmail.com"
-  ) {
+  if (userId === "user-1794473436793-0d16c1" || userId === "user-rjrajeshpal30" || userId === "demo-user-id" || cleanEmail === "rjrajeshpal30062003@gmail.com" || cleanEmail === "rjrajeshpal30@gmail.com") {
     return canonicalRajeshId;
   }
   return userId || "";
@@ -523,26 +492,16 @@ async function findUserByEmail(email) {
       console.warn("MongoDB user lookup warning:", err);
     }
   }
-  let found = isRajesh
-    ? memoryDb.users.find(
-        (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" ||
-          u.id === "user-rjrajeshpal30" ||
-          u.id === "user-1794473436793-0d16c1" ||
-          u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
-      )
-    : memoryDb.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  let found = isRajesh ? memoryDb.users.find(
+    (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" || u.id === "user-rjrajeshpal30" || u.id === "user-1794473436793-0d16c1" || u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
+  ) : memoryDb.users.find((u) => u.email.toLowerCase() === cleanEmail);
   if (!found && fs.existsSync(DATA_FILE)) {
     try {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
       const list = raw.users || [];
-      found = isRajesh
-        ? list.find(
-            (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" ||
-              u.id === "user-rjrajeshpal30" ||
-              u.id === "user-1794473436793-0d16c1" ||
-              u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
-          )
-        : list.find((u) => u.email.toLowerCase() === cleanEmail);
+      found = isRajesh ? list.find(
+        (u) => u.email.toLowerCase() === "rjrajeshpal30062003@gmail.com" || u.id === "user-rjrajeshpal30" || u.id === "user-1794473436793-0d16c1" || u.email.toLowerCase() === "rjrajeshpal30@gmail.com"
+      ) : list.find((u) => u.email.toLowerCase() === cleanEmail);
       if (found) {
         memoryDb.users.push(found);
       }
@@ -800,28 +759,6 @@ async function revokeAllUserRefreshTokens(userId) {
     }
   }
 }
-async function deleteBankAccount(id, userId) {
-  memoryDb.bankAccounts = memoryDb.bankAccounts.filter((b) => !(b.id === id && isOwner(b.userId, userId)));
-  saveDatabase();
-  if (mongoConnected && mongoose.connection.readyState === 1) {
-    try {
-      await BankAccountModel.deleteOne({ id, userId: getOwnerFilter(userId) });
-    } catch (err) {
-      console.error("Error deleting bank account from MongoDB Atlas:", err);
-    }
-  }
-}
-async function deleteCreditCard(id, userId) {
-  memoryDb.creditCards = memoryDb.creditCards.filter((c) => !(c.id === id && isOwner(c.userId, userId)));
-  saveDatabase();
-  if (mongoConnected && mongoose.connection.readyState === 1) {
-    try {
-      await CreditCardModel.deleteOne({ id, userId: getOwnerFilter(userId) });
-    } catch (err) {
-      console.error("Error deleting credit card from MongoDB Atlas:", err);
-    }
-  }
-}
 async function deleteTransaction(id, userId) {
   memoryDb.transactions = memoryDb.transactions.filter((t) => !(t.id === id && isOwner(t.userId, userId)));
   saveDatabase();
@@ -871,7 +808,7 @@ function createDatabaseBackup(tag = "pre_migration") {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const timestamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
     const backupFileName = `backup_${tag}_${timestamp}.json`;
     const backupFilePath = path.join(DATA_DIR, backupFileName);
     fs.writeFileSync(backupFilePath, JSON.stringify(memoryDb, null, 2), "utf-8");
@@ -973,11 +910,10 @@ async function runIdempotentMigrations() {
   const existingUserIdx = memoryDb.users.findIndex((u) => u.id === canonicalUserId);
   if (existingUserIdx >= 0) memoryDb.users[existingUserIdx] = canonicalUser;
   else memoryDb.users.push(canonicalUser);
-
   const allRajeshBudgets = memoryDb.budgetAllocations.filter(
     (b) => b.userId === canonicalUserId || legacyIds.includes(b.userId)
   );
-  const budgetsByMonth = new Map();
+  const budgetsByMonth = /* @__PURE__ */ new Map();
   for (const b of allRajeshBudgets) {
     const list = budgetsByMonth.get(b.monthYear) || [];
     list.push(b);
@@ -993,7 +929,7 @@ async function runIdempotentMigrations() {
       rec.userId = canonicalUserId;
       authoritativeBudgets.push(rec);
     } else {
-      resolvedDuplicateBudgetsCount += (records.length - 1);
+      resolvedDuplicateBudgetsCount += records.length - 1;
       console.log(`[Migration] Resolving ${records.length} duplicate budget records for month ${monthYear}...`);
       const userCustomRecord = records.find((r) => typeof r.totalBudgetInPaise === "number" && r.totalBudgetInPaise > 0);
       const authRecord = userCustomRecord || records.find((r) => r.id.includes(canonicalUserId)) || records[0];
@@ -1003,7 +939,7 @@ async function runIdempotentMigrations() {
           duplicateBudgetDocsToArchive.push(other);
         }
       }
-      authoritativeBudgets.push({
+      const consolidatedBudget = {
         id: `budget-${canonicalUserId}-${monthYear}`,
         userId: canonicalUserId,
         monthYear,
@@ -1014,26 +950,27 @@ async function runIdempotentMigrations() {
         emergencyBudgetInPaise: authRecord.emergencyBudgetInPaise ?? 5e5,
         savingsBudgetInPaise: authRecord.savingsBudgetInPaise ?? 5e5,
         carryForwardEnabled: Boolean(authRecord.carryForwardEnabled)
-      });
+      };
+      authoritativeBudgets.push(consolidatedBudget);
     }
   }
   if (duplicateBudgetIdsToDelete.length > 0) {
-    memoryDb.budgetAllocations = memoryDb.budgetAllocations.filter((b) => !duplicateBudgetIdsToDelete.includes(b.id));
+    memoryDb.budgetAllocations = memoryDb.budgetAllocations.filter(
+      (b) => !duplicateBudgetIdsToDelete.includes(b.id)
+    );
   }
   for (const authB of authoritativeBudgets) {
     const idx = memoryDb.budgetAllocations.findIndex((b) => b.id === authB.id);
     if (idx >= 0) memoryDb.budgetAllocations[idx] = authB;
     else memoryDb.budgetAllocations.push(authB);
   }
-
-  // Strictly filter wallets associated with Rajesh; do NOT reassign demo-user-id to Rajesh
-  const rajeshWallets = memoryDb.cashWallets.filter((w) => w.userId === canonicalUserId || w.userId === "user-rjrajeshpal30");
+  const rajeshWallets = memoryDb.cashWallets.filter(
+    (w) => w.userId === canonicalUserId || w.userId === "user-rjrajeshpal30"
+  );
   let authWallet = null;
   const dupWalletIds = [];
   if (rajeshWallets.length > 1) {
-    authWallet = rajeshWallets.find((w) => w.userId === canonicalUserId && w.id !== "cash-wallet-01") ||
-      rajeshWallets.find((w) => w.userId === canonicalUserId) ||
-      rajeshWallets[0];
+    authWallet = rajeshWallets.find((w) => w.userId === canonicalUserId && w.id !== "cash-wallet-01") || rajeshWallets.find((w) => w.userId === canonicalUserId) || rajeshWallets[0];
     authWallet.userId = canonicalUserId;
     for (const w of rajeshWallets) {
       if (w.id !== authWallet.id) dupWalletIds.push(w.id);
@@ -1047,7 +984,6 @@ async function runIdempotentMigrations() {
     authWallet = rajeshWallets[0];
     authWallet.userId = canonicalUserId;
   } else {
-    // If no cash wallet exists for Rajesh, initialize at 0 paise (NEVER ₹4,500)
     authWallet = {
       id: `cash-${canonicalUserId}`,
       userId: canonicalUserId,
@@ -1060,8 +996,9 @@ async function runIdempotentMigrations() {
       await CashWalletModel.findOneAndUpdate({ id: authWallet.id }, authWallet, { upsert: true });
     }
   }
-
-  const rajeshFunds = memoryDb.emergencyFunds.filter((f) => f.userId === canonicalUserId || legacyIds.includes(f.userId));
+  const rajeshFunds = memoryDb.emergencyFunds.filter(
+    (f) => f.userId === canonicalUserId || legacyIds.includes(f.userId)
+  );
   let authFund = null;
   const dupFundIds = [];
   if (rajeshFunds.length > 1) {
@@ -1079,7 +1016,6 @@ async function runIdempotentMigrations() {
     authFund = rajeshFunds[0];
     authFund.userId = canonicalUserId;
   }
-
   const reassignInMemory = (arr) => {
     let count = 0;
     for (const item of arr || []) {
@@ -1090,22 +1026,19 @@ async function runIdempotentMigrations() {
     }
     return count;
   };
-
   const deduplicateById = (arr) => {
-    const map = new Map();
+    const map = /* @__PURE__ */ new Map();
     for (const item of arr || []) {
       if (item.id) map.set(item.id, item);
     }
     return Array.from(map.values());
   };
-
   memoryDb.bankAccounts = deduplicateById(memoryDb.bankAccounts);
   memoryDb.creditCards = deduplicateById(memoryDb.creditCards);
   memoryDb.transactions = deduplicateById(memoryDb.transactions);
   memoryDb.investments = deduplicateById(memoryDb.investments);
   memoryDb.fixedDeposits = deduplicateById(memoryDb.fixedDeposits);
   memoryDb.savingsGoals = deduplicateById(memoryDb.savingsGoals);
-
   const reassignedBanks = reassignInMemory(memoryDb.bankAccounts);
   const reassignedCards = reassignInMemory(memoryDb.creditCards);
   const reassignedTxs = reassignInMemory(memoryDb.transactions);
@@ -1113,18 +1046,17 @@ async function runIdempotentMigrations() {
   const reassignedFDs = reassignInMemory(memoryDb.fixedDeposits);
   const reassignedSavings = reassignInMemory(memoryDb.savingsGoals);
   const reassignedNotifs = reassignInMemory(memoryDb.notifications);
-
   if (mongoConnected && mongoose.connection.readyState === 1) {
     try {
       if (duplicateBudgetDocsToArchive.length > 0) {
-        await AuditBudgetSnapshotModel.insertMany(duplicateBudgetDocsToArchive.map(doc => ({
+        await AuditBudgetSnapshotModel.insertMany(duplicateBudgetDocsToArchive.map((doc) => ({
           originalId: doc.id,
           originalUserId: doc.userId,
           monthYear: doc.monthYear,
           fullDocument: doc,
           archivedAt: (/* @__PURE__ */ new Date()).toISOString(),
           reason: "Resolved E11000 duplicate key collision for canonical migration v1"
-        }))).catch(err => console.warn("Audit snapshot warning:", err));
+        }))).catch((err) => console.warn("Audit snapshot warning:", err));
         console.log(`[Migration Atlas] Archived ${duplicateBudgetDocsToArchive.length} duplicate budget documents to "audit_budget_snapshots".`);
       }
       if (duplicateBudgetIdsToDelete.length > 0) {
@@ -1160,12 +1092,12 @@ async function runIdempotentMigrations() {
         error: atlasErr?.message || String(atlasErr)
       };
       if (mongoConnected && mongoose.connection.readyState === 1) {
-        await MigrationModel.findOneAndUpdate({ version: MIGRATION_VERSION }, failedRecord, { upsert: true }).catch(() => {});
+        await MigrationModel.findOneAndUpdate({ version: MIGRATION_VERSION }, failedRecord, { upsert: true }).catch(() => {
+        });
       }
       throw atlasErr;
     }
   }
-
   const migrationRecord = {
     id: "migration-v1-canonical-ownership",
     name: MIGRATION_NAME,
@@ -1202,9 +1134,6 @@ async function runIdempotentMigrations() {
     }
   }
   console.log(`[Migration SUCCESS] Version ${MIGRATION_VERSION} (${MIGRATION_NAME}) completed! Canonical User: ${canonicalUserId} (${canonicalUser.email}). Merged and resolved ${resolvedDuplicateBudgetsCount} duplicate budget records.`);
-}
-async function reconcileUserData(user) {
-  return;
 }
 async function seedDemoUserAndScenarios(targetUserId) {
   const passwordHash = await bcrypt.hash("Demo@1234", 10);
@@ -1850,6 +1779,1021 @@ var LedgerService = class {
     };
   }
 };
+
+// backend/services/analyticsService.ts
+import mongoose2 from "mongoose";
+
+// backend/utils/dateUtils.ts
+var MONTH_SHORT_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function getMonthShortLabel(month) {
+  return MONTH_SHORT_NAMES[(month - 1 + 12) % 12] || "Jan";
+}
+function getDaysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+function parseMonthYear(monthParam, yearParam, monthNumParam) {
+  if (typeof monthParam === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam.trim())) {
+    const [yStr, mStr] = monthParam.trim().split("-");
+    const year2 = parseInt(yStr, 10);
+    const month2 = parseInt(mStr, 10);
+    if (year2 >= 1900 && year2 <= 2100) {
+      return { year: year2, month: month2, monthYear: `${year2}-${String(month2).padStart(2, "0")}` };
+    }
+  }
+  const parsedYear = yearParam !== void 0 ? parseInt(String(yearParam), 10) : NaN;
+  const parsedMonth = monthNumParam !== void 0 ? parseInt(String(monthNumParam), 10) : NaN;
+  if (!isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 && !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
+    return {
+      year: parsedYear,
+      month: parsedMonth,
+      monthYear: `${parsedYear}-${String(parsedMonth).padStart(2, "0")}`
+    };
+  }
+  const now = /* @__PURE__ */ new Date();
+  const year = !isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : now.getFullYear();
+  const month = !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12 ? parsedMonth : now.getMonth() + 1;
+  return {
+    year,
+    month,
+    monthYear: `${year}-${String(month).padStart(2, "0")}`
+  };
+}
+function getMonthBounds(year, month) {
+  const daysInMonth = getDaysInMonth(year, month);
+  const mm = String(month).padStart(2, "0");
+  const dd = String(daysInMonth).padStart(2, "0");
+  const monthYear = `${year}-${mm}`;
+  const startDate = `${monthYear}-01`;
+  const endDate = `${monthYear}-${dd}`;
+  return {
+    year,
+    month,
+    monthYear,
+    daysInMonth,
+    startDate,
+    endDate,
+    startIso: `${startDate}T00:00:00.000Z`,
+    endIso: `${endDate}T23:59:59.999Z`
+  };
+}
+function getYearBounds(year) {
+  return {
+    year,
+    startDate: `${year}-01-01`,
+    endDate: `${year}-12-31`,
+    startIso: `${year}-01-01T00:00:00.000Z`,
+    endIso: `${year}-12-31T23:59:59.999Z`
+  };
+}
+function extractCalendarDate(dateInput) {
+  if (!dateInput) return "";
+  if (typeof dateInput === "string") {
+    const trimmed = dateInput.trim();
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    if (match) return match[1];
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(0, 10);
+    }
+    return "";
+  }
+  if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
+    return dateInput.toISOString().slice(0, 10);
+  }
+  return "";
+}
+function isDateInRange(dateInput, startDate, endDate) {
+  const calDate = extractCalendarDate(dateInput);
+  if (!calDate) return false;
+  return calDate >= startDate && calDate <= endDate;
+}
+function normalizeTransactionDate(dateInput) {
+  if (!dateInput || typeof dateInput !== "string" || !dateInput.trim()) {
+    return (/* @__PURE__ */ new Date()).toISOString();
+  }
+  const trimmed = dateInput.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T12:00:00.000Z`;
+  }
+  const parsed = new Date(trimmed);
+  if (isNaN(parsed.getTime())) {
+    return (/* @__PURE__ */ new Date()).toISOString();
+  }
+  return parsed.toISOString();
+}
+
+// backend/services/analyticsService.ts
+var NON_ORDINARY_EXPENSE_CATEGORIES = /* @__PURE__ */ new Set([
+  "Investment",
+  "Transfer",
+  "Liability Settlement",
+  "Emergency Fund",
+  "Savings"
+]);
+function isActiveTransaction(tx) {
+  return tx.status !== "Reversed" && tx.isDeleted !== true;
+}
+function isOrdinaryExpenseTransaction(tx) {
+  if (!isActiveTransaction(tx)) return false;
+  if (tx.type !== "expense" && tx.type !== "credit_card_expense") return false;
+  if (tx.mainCategory && NON_ORDINARY_EXPENSE_CATEGORIES.has(tx.mainCategory)) return false;
+  return true;
+}
+function isInvestmentDepositTransaction(tx) {
+  if (!isActiveTransaction(tx)) return false;
+  return tx.type === "investment_deposit" || tx.type === "expense" && tx.mainCategory === "Investment";
+}
+function isMongoReady() {
+  return getMongoStatus().connected && mongoose2.connection.readyState === 1;
+}
+function stripMongoDoc(doc) {
+  if (!doc) return doc;
+  const { _id, __v, ...rest } = doc;
+  return rest;
+}
+async function fetchUserTransactionsInRange(userId, startDate, endDate) {
+  if (isMongoReady()) {
+    try {
+      const ownerFilter = getOwnerFilter(userId);
+      const startIso = startDate;
+      const endIso = `${endDate}T23:59:59.999Z`;
+      const docs = await TransactionModel.find({
+        userId: ownerFilter,
+        status: { $ne: "Reversed" },
+        isDeleted: { $ne: true },
+        date: { $gte: startIso, $lte: endIso }
+      }).sort({ date: -1 }).lean();
+      return docs.map((d) => stripMongoDoc(d));
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB range query fallback to memoryDb:", err);
+    }
+  }
+  const db = getDb();
+  return db.transactions.filter(
+    (t) => isOwner(t.userId, userId) && isActiveTransaction(t) && isDateInRange(t.date, startDate, endDate)
+  ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+}
+async function aggregatePeriodMetrics(userId, startDate, endDate) {
+  if (isMongoReady()) {
+    try {
+      const ownerFilter = getOwnerFilter(userId);
+      const startIso = startDate;
+      const endIso = `${endDate}T23:59:59.999Z`;
+      const excludedCategories = Array.from(NON_ORDINARY_EXPENSE_CATEGORIES);
+      const [aggResult, docs] = await Promise.all([
+        TransactionModel.aggregate([
+          {
+            $match: {
+              userId: ownerFilter,
+              status: { $ne: "Reversed" },
+              isDeleted: { $ne: true },
+              date: { $gte: startIso, $lte: endIso }
+            }
+          },
+          {
+            $group: {
+              _id: null,
+              transactionCount: { $sum: 1 },
+              totalIncomePaise: {
+                $sum: { $cond: [{ $eq: ["$type", "income"] }, "$amountInPaise", 0] }
+              },
+              incomeCount: {
+                $sum: { $cond: [{ $eq: ["$type", "income"] }, 1, 0] }
+              },
+              totalExpensePaise: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $in: ["$type", ["expense", "credit_card_expense"]] },
+                        { $not: [{ $in: ["$mainCategory", excludedCategories] }] }
+                      ]
+                    },
+                    "$amountInPaise",
+                    0
+                  ]
+                }
+              },
+              expenseCount: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $in: ["$type", ["expense", "credit_card_expense"]] },
+                        { $not: [{ $in: ["$mainCategory", excludedCategories] }] }
+                      ]
+                    },
+                    1,
+                    0
+                  ]
+                }
+              },
+              essentialExpensePaise: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $in: ["$type", ["expense", "credit_card_expense"]] },
+                        { $eq: ["$mainCategory", "Essential"] }
+                      ]
+                    },
+                    "$amountInPaise",
+                    0
+                  ]
+                }
+              },
+              funExpensePaise: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $in: ["$type", ["expense", "credit_card_expense"]] },
+                        { $eq: ["$mainCategory", "Fun"] }
+                      ]
+                    },
+                    "$amountInPaise",
+                    0
+                  ]
+                }
+              },
+              investmentDepositPaise: {
+                $sum: {
+                  $cond: [
+                    {
+                      $or: [
+                        { $eq: ["$type", "investment_deposit"] },
+                        {
+                          $and: [
+                            { $eq: ["$type", "expense"] },
+                            { $eq: ["$mainCategory", "Investment"] }
+                          ]
+                        }
+                      ]
+                    },
+                    "$amountInPaise",
+                    0
+                  ]
+                }
+              },
+              emergencyDepositPaise: {
+                $sum: { $cond: [{ $eq: ["$type", "emergency_deposit"] }, "$amountInPaise", 0] }
+              },
+              savingsDepositPaise: {
+                $sum: { $cond: [{ $eq: ["$type", "savings_deposit"] }, "$amountInPaise", 0] }
+              },
+              ccSpendPaise: {
+                $sum: { $cond: [{ $eq: ["$type", "credit_card_expense"] }, "$amountInPaise", 0] }
+              },
+              ccPaymentPaise: {
+                $sum: { $cond: [{ $eq: ["$type", "credit_card_payment"] }, "$amountInPaise", 0] }
+              },
+              transferPaise: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$type", ["transfer", "cash_withdrawal", "cash_deposit"]] },
+                    "$amountInPaise",
+                    0
+                  ]
+                }
+              }
+            }
+          }
+        ]),
+        TransactionModel.find({
+          userId: ownerFilter,
+          status: { $ne: "Reversed" },
+          isDeleted: { $ne: true },
+          date: { $gte: startIso, $lte: endIso }
+        }).sort({ date: -1 }).lean()
+      ]);
+      const row = aggResult[0] || {};
+      return {
+        totalIncomePaise: row.totalIncomePaise || 0,
+        totalExpensePaise: row.totalExpensePaise || 0,
+        essentialExpensePaise: row.essentialExpensePaise || 0,
+        funExpensePaise: row.funExpensePaise || 0,
+        investmentDepositPaise: row.investmentDepositPaise || 0,
+        emergencyDepositPaise: row.emergencyDepositPaise || 0,
+        savingsDepositPaise: row.savingsDepositPaise || 0,
+        ccSpendPaise: row.ccSpendPaise || 0,
+        ccPaymentPaise: row.ccPaymentPaise || 0,
+        transferPaise: row.transferPaise || 0,
+        incomeCount: row.incomeCount || 0,
+        expenseCount: row.expenseCount || 0,
+        transactionCount: row.transactionCount || 0,
+        transactions: docs.map((d) => stripMongoDoc(d))
+      };
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB aggregate fallback to memoryDb:", err);
+    }
+  }
+  const txs = await fetchUserTransactionsInRange(userId, startDate, endDate);
+  let totalIncomePaise = 0;
+  let totalExpensePaise = 0;
+  let essentialExpensePaise = 0;
+  let funExpensePaise = 0;
+  let investmentDepositPaise = 0;
+  let emergencyDepositPaise = 0;
+  let savingsDepositPaise = 0;
+  let ccSpendPaise = 0;
+  let ccPaymentPaise = 0;
+  let transferPaise = 0;
+  let incomeCount = 0;
+  let expenseCount = 0;
+  for (const t of txs) {
+    const amt = Number(t.amountInPaise) || 0;
+    if (t.type === "income") {
+      totalIncomePaise += amt;
+      incomeCount++;
+    } else if (isOrdinaryExpenseTransaction(t)) {
+      totalExpensePaise += amt;
+      expenseCount++;
+      if (t.mainCategory === "Essential") essentialExpensePaise += amt;
+      else if (t.mainCategory === "Fun") funExpensePaise += amt;
+      if (t.type === "credit_card_expense") ccSpendPaise += amt;
+    } else if (isInvestmentDepositTransaction(t)) {
+      investmentDepositPaise += amt;
+    } else if (t.type === "emergency_deposit") {
+      emergencyDepositPaise += amt;
+    } else if (t.type === "savings_deposit") {
+      savingsDepositPaise += amt;
+    } else if (t.type === "credit_card_payment") {
+      ccPaymentPaise += amt;
+    } else if (t.type === "transfer" || t.type === "cash_withdrawal" || t.type === "cash_deposit") {
+      transferPaise += amt;
+    }
+  }
+  return {
+    totalIncomePaise,
+    totalExpensePaise,
+    essentialExpensePaise,
+    funExpensePaise,
+    investmentDepositPaise,
+    emergencyDepositPaise,
+    savingsDepositPaise,
+    ccSpendPaise,
+    ccPaymentPaise,
+    transferPaise,
+    incomeCount,
+    expenseCount,
+    transactionCount: txs.length,
+    transactions: txs
+  };
+}
+async function resolveBudgetForMonth(userId, monthYear, userDefaultBudget) {
+  if (isMongoReady()) {
+    try {
+      const ownerFilter = getOwnerFilter(userId);
+      const doc = await BudgetAllocationModel.findOne({ userId: ownerFilter, monthYear }).lean();
+      if (doc) {
+        const clean = stripMongoDoc(doc);
+        if (!clean.totalBudgetInPaise) clean.totalBudgetInPaise = userDefaultBudget;
+        return { allocation: clean, isDefault: false };
+      }
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB budget lookup fallback:", err);
+    }
+  }
+  const db = getDb();
+  const existing = db.budgetAllocations.find(
+    (b) => isOwner(b.userId, userId) && b.monthYear === monthYear
+  );
+  if (existing) {
+    const copy = { ...existing };
+    if (!copy.totalBudgetInPaise) copy.totalBudgetInPaise = userDefaultBudget;
+    return { allocation: copy, isDefault: false };
+  }
+  return {
+    isDefault: true,
+    allocation: {
+      id: `budget-${userId}-${monthYear}`,
+      userId,
+      monthYear,
+      totalBudgetInPaise: userDefaultBudget,
+      essentialBudgetInPaise: 18e5,
+      funBudgetInPaise: 4e5,
+      investmentBudgetInPaise: 8e5,
+      emergencyBudgetInPaise: 5e5,
+      savingsBudgetInPaise: 5e5,
+      carryForwardEnabled: false
+    }
+  };
+}
+async function resolveUserDefaultBudget(userId) {
+  if (isMongoReady()) {
+    try {
+      const uDoc = await UserModel.findOne({ id: getOwnerFilter(userId) }).lean();
+      if (uDoc && typeof uDoc.monthlyBudgetInPaise === "number") {
+        return uDoc.monthlyBudgetInPaise;
+      }
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB user budget lookup fallback:", err);
+    }
+  }
+  const db = getDb();
+  const user = db.users.find((u) => isOwner(u.id, userId));
+  return user?.monthlyBudgetInPaise || 4e6;
+}
+async function getBudgetReport(userId, monthParam, yearParam, monthNumParam) {
+  const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
+  const bounds = getMonthBounds(parsed.year, parsed.month);
+  const userDefaultBudget = await resolveUserDefaultBudget(userId);
+  const [{ allocation, isDefault }, metrics] = await Promise.all([
+    resolveBudgetForMonth(userId, bounds.monthYear, userDefaultBudget),
+    aggregatePeriodMetrics(userId, bounds.startDate, bounds.endDate)
+  ]);
+  const totalBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
+  const totalPlannedAllocationPaise = allocation.essentialBudgetInPaise + allocation.funBudgetInPaise + allocation.investmentBudgetInPaise + allocation.emergencyBudgetInPaise + allocation.savingsBudgetInPaise;
+  const unallocatedBudgetPaise = totalBudgetPaise - totalPlannedAllocationPaise;
+  const eligibleExpensesPaise = metrics.totalExpensePaise;
+  const remainingBudgetPaise = totalBudgetPaise - eligibleExpensesPaise;
+  const budgetUtilizationPercent = totalBudgetPaise > 0 ? Math.round(eligibleExpensesPaise / totalBudgetPaise * 100) : 0;
+  const monthlyInflowPaise = metrics.totalIncomePaise;
+  const unallocatedCushionPaise = monthlyInflowPaise - totalPlannedAllocationPaise;
+  return {
+    allocation,
+    isDefaultAllocation: isDefault,
+    selectedMonthYear: bounds.monthYear,
+    year: bounds.year,
+    month: bounds.month,
+    totalBudgetPaise,
+    totalPlannedAllocationPaise,
+    unallocatedBudgetPaise,
+    isOverAllocated: totalPlannedAllocationPaise > totalBudgetPaise,
+    shortfallPaise: Math.max(0, totalPlannedAllocationPaise - totalBudgetPaise),
+    eligibleExpensesPaise,
+    remainingBudgetPaise,
+    budgetUtilizationPercent,
+    monthlyInflowPaise,
+    unallocatedCushionPaise,
+    actuals: {
+      Essential: {
+        budgetPaise: allocation.essentialBudgetInPaise,
+        spentPaise: metrics.essentialExpensePaise,
+        remainingPaise: Math.max(0, allocation.essentialBudgetInPaise - metrics.essentialExpensePaise),
+        utilizationPercent: allocation.essentialBudgetInPaise > 0 ? Math.round(metrics.essentialExpensePaise / allocation.essentialBudgetInPaise * 100) : 0,
+        exceededPaise: Math.max(0, metrics.essentialExpensePaise - allocation.essentialBudgetInPaise)
+      },
+      Fun: {
+        budgetPaise: allocation.funBudgetInPaise,
+        spentPaise: metrics.funExpensePaise,
+        remainingPaise: Math.max(0, allocation.funBudgetInPaise - metrics.funExpensePaise),
+        utilizationPercent: allocation.funBudgetInPaise > 0 ? Math.round(metrics.funExpensePaise / allocation.funBudgetInPaise * 100) : 0,
+        exceededPaise: Math.max(0, metrics.funExpensePaise - allocation.funBudgetInPaise)
+      },
+      Investment: {
+        budgetPaise: allocation.investmentBudgetInPaise,
+        spentPaise: metrics.investmentDepositPaise,
+        remainingPaise: Math.max(0, allocation.investmentBudgetInPaise - metrics.investmentDepositPaise),
+        utilizationPercent: allocation.investmentBudgetInPaise > 0 ? Math.round(metrics.investmentDepositPaise / allocation.investmentBudgetInPaise * 100) : 0
+      },
+      EmergencyFund: {
+        budgetPaise: allocation.emergencyBudgetInPaise,
+        spentPaise: metrics.emergencyDepositPaise,
+        remainingPaise: Math.max(0, allocation.emergencyBudgetInPaise - metrics.emergencyDepositPaise),
+        utilizationPercent: allocation.emergencyBudgetInPaise > 0 ? Math.round(metrics.emergencyDepositPaise / allocation.emergencyBudgetInPaise * 100) : 0
+      },
+      Savings: {
+        budgetPaise: allocation.savingsBudgetInPaise,
+        spentPaise: metrics.savingsDepositPaise,
+        remainingPaise: Math.max(0, allocation.savingsBudgetInPaise - metrics.savingsDepositPaise),
+        utilizationPercent: allocation.savingsBudgetInPaise > 0 ? Math.round(metrics.savingsDepositPaise / allocation.savingsBudgetInPaise * 100) : 0
+      }
+    }
+  };
+}
+async function getDashboardSummaryReport(userId, monthParam, yearParam, monthNumParam) {
+  const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
+  const bounds = getMonthBounds(parsed.year, parsed.month);
+  const db = getDb();
+  let userBanks = db.bankAccounts.filter((b) => isOwner(b.userId, userId) && b.isActive !== false && b.status !== "Closed");
+  let cashWallet = db.cashWallets.find((w) => isOwner(w.userId, userId));
+  let allCards = db.creditCards.filter((c) => isOwner(c.userId, userId));
+  let userInvestments = db.investments.filter((i) => isOwner(i.userId, userId));
+  let ef = db.emergencyFunds.find((e) => isOwner(e.userId, userId));
+  let userSavings = db.savingsGoals.filter((s) => isOwner(s.userId, userId));
+  let userFDs = db.fixedDeposits.filter((f) => isOwner(f.userId, userId) && f.status === "Active");
+  let user = db.users.find((u) => isOwner(u.id, userId));
+  if (isMongoReady()) {
+    try {
+      const ownerFilter = getOwnerFilter(userId);
+      const [banks, wallet, cards, invs, fund, savings, fds, uDoc] = await Promise.all([
+        BankAccountModel.find({ userId: ownerFilter, isActive: { $ne: false }, status: { $ne: "Closed" } }).lean(),
+        CashWalletModel.findOne({ userId: ownerFilter }).lean(),
+        CreditCardModel.find({ userId: ownerFilter }).lean(),
+        InvestmentModel.find({ userId: ownerFilter }).lean(),
+        EmergencyFundModel.findOne({ userId: ownerFilter }).lean(),
+        SavingsGoalModel.find({ userId: ownerFilter }).lean(),
+        FixedDepositModel.find({ userId: ownerFilter, status: "Active" }).lean(),
+        UserModel.findOne({ id: ownerFilter }).lean()
+      ]);
+      userBanks = banks.map((b) => stripMongoDoc(b));
+      if (wallet) cashWallet = stripMongoDoc(wallet);
+      allCards = cards.map((c) => stripMongoDoc(c));
+      userInvestments = invs.map((i) => stripMongoDoc(i));
+      if (fund) ef = stripMongoDoc(fund);
+      userSavings = savings.map((s) => stripMongoDoc(s));
+      userFDs = fds.map((f) => stripMongoDoc(f));
+      if (uDoc) user = stripMongoDoc(uDoc);
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB summary lookup fallback:", err);
+    }
+  }
+  const totalBankPaise = userBanks.reduce((sum, b) => sum + (Number(b.balanceInPaise) || 0), 0);
+  const totalCashPaise = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
+  const totalAvailableMoneyPaise = totalBankPaise + totalCashPaise;
+  const userCardsWithDebt = allCards.filter((c) => c.outstandingBalanceInPaise > 0);
+  const totalCCOutstandingPaise = userCardsWithDebt.reduce((sum, c) => sum + c.outstandingBalanceInPaise, 0);
+  const activeCards = allCards.filter((c) => c.isActive !== false && c.status !== "Closed");
+  const totalAvailableCreditPaise = activeCards.reduce((sum, c) => sum + Math.max(0, c.availableCreditInPaise), 0);
+  const totalCreditLimitPaise = activeCards.reduce((sum, c) => sum + c.creditLimitInPaise, 0);
+  const totalInvestedPaise = userInvestments.reduce((sum, i) => sum + (Number(i.investedAmountInPaise) || 0), 0);
+  const totalCurrentInvestmentsPaise = userInvestments.reduce((sum, i) => sum + (Number(i.currentValueInPaise) || 0), 0);
+  const emergencyFundBalancePaise = ef ? ef.currentBalanceInPaise : 0;
+  const emergencyFundTargetPaise = ef ? ef.targetAmountInPaise : 1e7;
+  const totalSavingsPaise = userSavings.reduce((sum, s) => sum + s.savedAmountInPaise, 0);
+  const userDefaultBudget = user?.monthlyBudgetInPaise || 4e6;
+  const [{ allocation }, metrics] = await Promise.all([
+    resolveBudgetForMonth(userId, bounds.monthYear, userDefaultBudget),
+    aggregatePeriodMetrics(userId, bounds.startDate, bounds.endDate)
+  ]);
+  const monthlyBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
+  const totalMonthlyIncomePaise = metrics.totalIncomePaise;
+  const totalMonthlyExpensesPaise = metrics.totalExpensePaise;
+  const remainingBudgetPaise = Math.max(0, monthlyBudgetPaise - totalMonthlyExpensesPaise);
+  const budgetUtilizationPercent = monthlyBudgetPaise > 0 ? Math.round(totalMonthlyExpensesPaise / monthlyBudgetPaise * 100) : 0;
+  const totalPlannedAllocationPaise = allocation.essentialBudgetInPaise + allocation.funBudgetInPaise + allocation.investmentBudgetInPaise + allocation.emergencyBudgetInPaise + allocation.savingsBudgetInPaise;
+  const unallocatedBudgetPaise = monthlyBudgetPaise - totalPlannedAllocationPaise;
+  const unallocatedCushionPaise = totalMonthlyIncomePaise - totalPlannedAllocationPaise;
+  const upcomingBills = userCardsWithDebt.map((c) => ({
+    cardId: c.id,
+    cardName: c.cardName,
+    lastFourDigits: c.lastFourDigits,
+    outstandingPaise: c.outstandingBalanceInPaise,
+    dueDay: c.dueDay
+  }));
+  const upcomingFDs = userFDs.map((f) => {
+    const diffDays = Math.ceil((new Date(f.maturityDate).getTime() - Date.now()) / (1e3 * 60 * 60 * 24));
+    return {
+      fdId: f.id,
+      fdName: f.fdName,
+      bankName: f.bankName,
+      principalPaise: f.principalInPaise,
+      maturityAmountPaise: f.maturityAmountInPaise,
+      maturityDate: f.maturityDate,
+      daysRemaining: diffDays
+    };
+  });
+  const recentTransactions = metrics.transactions.slice(0, 8);
+  const essentialExpensePaise = metrics.essentialExpensePaise;
+  const funExpensePaise = metrics.funExpensePaise;
+  return {
+    selectedMonthYear: bounds.monthYear,
+    year: bounds.year,
+    month: bounds.month,
+    monthTransactionCount: metrics.transactionCount,
+    totalAvailableMoneyPaise,
+    totalBankPaise,
+    totalCashPaise,
+    totalCCOutstandingPaise,
+    totalAvailableCreditPaise,
+    totalCreditLimitPaise,
+    activeBankCount: userBanks.length,
+    activeCardCount: activeCards.length,
+    totalMonthlyIncomePaise,
+    totalMonthlyExpensesPaise,
+    totalMonthlyInvestmentDepositsPaise: metrics.investmentDepositPaise,
+    totalInvestedPaise,
+    totalCurrentInvestmentsPaise,
+    emergencyFundBalancePaise,
+    emergencyFundTargetPaise,
+    totalSavingsPaise,
+    monthlyBudgetPaise,
+    totalPlannedAllocationPaise,
+    unallocatedBudgetPaise,
+    remainingBudgetPaise,
+    budgetUtilizationPercent,
+    unallocatedCushionPaise,
+    upcomingBills,
+    upcomingFDs,
+    recentTransactions,
+    monthlySpendingSummary: {
+      essentialPaise: essentialExpensePaise,
+      funPaise: funExpensePaise,
+      otherPaise: Math.max(0, totalMonthlyExpensesPaise - (essentialExpensePaise + funExpensePaise))
+    }
+  };
+}
+async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam, periodParam) {
+  const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
+  const monthBounds = getMonthBounds(parsed.year, parsed.month);
+  const yearBounds = getYearBounds(parsed.year);
+  const period = periodParam === "weekly" || periodParam === "yearly" ? periodParam : "monthly";
+  const activeStartDate = period === "yearly" ? yearBounds.startDate : monthBounds.startDate;
+  const activeEndDate = period === "yearly" ? yearBounds.endDate : monthBounds.endDate;
+  const db = getDb();
+  let allBanks = db.bankAccounts.filter((b) => isOwner(b.userId, userId));
+  let cashWallet = db.cashWallets.find((w) => isOwner(w.userId, userId));
+  let allCards = db.creditCards.filter((c) => isOwner(c.userId, userId));
+  let userInvestments = db.investments.filter((i) => isOwner(i.userId, userId));
+  let userFDs = db.fixedDeposits.filter((f) => isOwner(f.userId, userId));
+  let user = db.users.find((u) => isOwner(u.id, userId));
+  if (isMongoReady()) {
+    try {
+      const ownerFilter = getOwnerFilter(userId);
+      const [banks, wallet, cards, invs, fds, uDoc] = await Promise.all([
+        BankAccountModel.find({ userId: ownerFilter }).lean(),
+        CashWalletModel.findOne({ userId: ownerFilter }).lean(),
+        CreditCardModel.find({ userId: ownerFilter }).lean(),
+        InvestmentModel.find({ userId: ownerFilter }).lean(),
+        FixedDepositModel.find({ userId: ownerFilter }).lean(),
+        UserModel.findOne({ id: ownerFilter }).lean()
+      ]);
+      allBanks = banks.map((b) => stripMongoDoc(b));
+      if (wallet) cashWallet = stripMongoDoc(wallet);
+      allCards = cards.map((c) => stripMongoDoc(c));
+      userInvestments = invs.map((i) => stripMongoDoc(i));
+      userFDs = fds.map((f) => stripMongoDoc(f));
+      if (uDoc) user = stripMongoDoc(uDoc);
+    } catch (err) {
+      console.warn("[AnalyticsService] MongoDB portfolio lookup fallback:", err);
+    }
+  }
+  const [yearTxs, budgetReport] = await Promise.all([
+    fetchUserTransactionsInRange(userId, yearBounds.startDate, yearBounds.endDate),
+    getBudgetReport(userId, monthBounds.monthYear)
+  ]);
+  const activeTxs = period === "yearly" ? yearTxs : yearTxs.filter((t) => isDateInRange(t.date, activeStartDate, activeEndDate));
+  let totalIncomePaise = 0;
+  let totalExpensePaise = 0;
+  let investmentDepositPaise = 0;
+  let ccSpendPaise = 0;
+  let ccPaymentPaise = 0;
+  let transferPaise = 0;
+  let incomeCount = 0;
+  let expenseCount = 0;
+  const mainCatMap = /* @__PURE__ */ new Map();
+  const subCatMap = /* @__PURE__ */ new Map();
+  const incomeSourceMap = /* @__PURE__ */ new Map();
+  const paymentMethodMap = /* @__PURE__ */ new Map();
+  const cardSpendMap = /* @__PURE__ */ new Map();
+  const accountFlowMap = /* @__PURE__ */ new Map();
+  for (const t of activeTxs) {
+    const amt = Number(t.amountInPaise) || 0;
+    if (t.destinationAccountId) {
+      const entry = accountFlowMap.get(t.destinationAccountId) || { inflowPaise: 0, outflowPaise: 0 };
+      entry.inflowPaise += amt;
+      accountFlowMap.set(t.destinationAccountId, entry);
+    }
+    if (t.sourceAccountId) {
+      const entry = accountFlowMap.get(t.sourceAccountId) || { inflowPaise: 0, outflowPaise: 0 };
+      entry.outflowPaise += amt;
+      accountFlowMap.set(t.sourceAccountId, entry);
+    }
+    if (t.type === "income") {
+      totalIncomePaise += amt;
+      incomeCount++;
+      const src = t.subCategory || "Other";
+      const existing = incomeSourceMap.get(src) || { source: src, amountInPaise: 0, count: 0 };
+      existing.amountInPaise += amt;
+      existing.count++;
+      incomeSourceMap.set(src, existing);
+    } else if (isOrdinaryExpenseTransaction(t)) {
+      totalExpensePaise += amt;
+      expenseCount++;
+      const mainCat = t.mainCategory || "Other";
+      const mcEntry = mainCatMap.get(mainCat) || { amountInPaise: 0, count: 0 };
+      mcEntry.amountInPaise += amt;
+      mcEntry.count++;
+      mainCatMap.set(mainCat, mcEntry);
+      const subCat = t.subCategory || mainCat;
+      const scKey = `${mainCat}::${subCat}`;
+      const scEntry = subCatMap.get(scKey) || { mainCategory: mainCat, subCategory: subCat, amountInPaise: 0, count: 0 };
+      scEntry.amountInPaise += amt;
+      scEntry.count++;
+      subCatMap.set(scKey, scEntry);
+      const method = t.paymentMethod || "Other";
+      const pmEntry = paymentMethodMap.get(method) || { method, amountInPaise: 0, count: 0 };
+      pmEntry.amountInPaise += amt;
+      pmEntry.count++;
+      paymentMethodMap.set(method, pmEntry);
+      if (t.type === "credit_card_expense") {
+        ccSpendPaise += amt;
+        if (t.creditCardId) {
+          const ce = cardSpendMap.get(t.creditCardId) || { spendPaise: 0, paymentPaise: 0 };
+          ce.spendPaise += amt;
+          cardSpendMap.set(t.creditCardId, ce);
+        }
+      }
+    } else if (isInvestmentDepositTransaction(t)) {
+      investmentDepositPaise += amt;
+    } else if (t.type === "credit_card_payment") {
+      ccPaymentPaise += amt;
+      if (t.creditCardId) {
+        const ce = cardSpendMap.get(t.creditCardId) || { spendPaise: 0, paymentPaise: 0 };
+        ce.paymentPaise += amt;
+        cardSpendMap.set(t.creditCardId, ce);
+      }
+    } else if (t.type === "transfer" || t.type === "cash_withdrawal" || t.type === "cash_deposit") {
+      transferPaise += amt;
+    }
+  }
+  const netSurplusPaise = totalIncomePaise - totalExpensePaise;
+  const savingsRatePercent = totalIncomePaise > 0 ? Math.round(netSurplusPaise / totalIncomePaise * 100) : 0;
+  const expenseByMainCategory = Array.from(mainCatMap.entries()).map(([category, v]) => ({
+    category,
+    amountInPaise: v.amountInPaise,
+    count: v.count,
+    percentage: totalExpensePaise > 0 ? Number((v.amountInPaise / totalExpensePaise * 100).toFixed(1)) : 0
+  })).sort((a, b) => b.amountInPaise - a.amountInPaise);
+  const expenseBySubCategory = Array.from(subCatMap.values()).map((v) => ({
+    ...v,
+    percentage: totalExpensePaise > 0 ? Number((v.amountInPaise / totalExpensePaise * 100).toFixed(1)) : 0
+  })).sort((a, b) => b.amountInPaise - a.amountInPaise);
+  const incomeBySource = Array.from(incomeSourceMap.values()).map((v) => ({
+    ...v,
+    percentage: totalIncomePaise > 0 ? Number((v.amountInPaise / totalIncomePaise * 100).toFixed(1)) : 0
+  })).sort((a, b) => b.amountInPaise - a.amountInPaise);
+  const paymentMethodBreakdown = Array.from(paymentMethodMap.values()).map((v) => ({
+    ...v,
+    percentage: totalExpensePaise > 0 ? Number((v.amountInPaise / totalExpensePaise * 100).toFixed(1)) : 0
+  })).sort((a, b) => b.amountInPaise - a.amountInPaise);
+  const yearlyMonthlySeries = Array.from({ length: 12 }, (_, idx) => {
+    const m = idx + 1;
+    const my = `${parsed.year}-${String(m).padStart(2, "0")}`;
+    return {
+      month: m,
+      monthYear: my,
+      label: getMonthShortLabel(m),
+      incomePaise: 0,
+      expensePaise: 0,
+      investmentPaise: 0,
+      netPaise: 0,
+      txCount: 0,
+      isSelectedMonth: my === monthBounds.monthYear
+    };
+  });
+  for (const t of yearTxs) {
+    const calDate = extractCalendarDate(t.date);
+    if (!calDate) continue;
+    const mNum = parseInt(calDate.slice(5, 7), 10);
+    const bucket = yearlyMonthlySeries[mNum - 1];
+    if (!bucket) continue;
+    const amt = Number(t.amountInPaise) || 0;
+    bucket.txCount++;
+    if (t.type === "income") {
+      bucket.incomePaise += amt;
+    } else if (isOrdinaryExpenseTransaction(t)) {
+      bucket.expensePaise += amt;
+    } else if (isInvestmentDepositTransaction(t)) {
+      bucket.investmentPaise += amt;
+    }
+  }
+  for (const b of yearlyMonthlySeries) {
+    b.netPaise = b.incomePaise - b.expensePaise;
+  }
+  let spendingTimeline = [];
+  if (period === "yearly") {
+    spendingTimeline = yearlyMonthlySeries.map((m) => ({
+      label: m.label,
+      date: m.monthYear,
+      expensePaise: m.expensePaise,
+      incomePaise: m.incomePaise
+    }));
+  } else if (period === "weekly") {
+    const weekDefs = [
+      { label: "Wk 1 (1\u20137)", startDay: 1, endDay: 7 },
+      { label: "Wk 2 (8\u201314)", startDay: 8, endDay: 14 },
+      { label: "Wk 3 (15\u201321)", startDay: 15, endDay: 21 },
+      { label: "Wk 4 (22\u201328)", startDay: 22, endDay: 28 },
+      ...monthBounds.daysInMonth > 28 ? [{ label: `Wk 5 (29\u2013${monthBounds.daysInMonth})`, startDay: 29, endDay: monthBounds.daysInMonth }] : []
+    ];
+    const monthOnlyTxs = yearTxs.filter((t) => isDateInRange(t.date, monthBounds.startDate, monthBounds.endDate));
+    spendingTimeline = weekDefs.map((w) => {
+      let expensePaise = 0;
+      let incomePaise = 0;
+      for (const t of monthOnlyTxs) {
+        const calDate = extractCalendarDate(t.date);
+        const day = parseInt(calDate.slice(8, 10), 10);
+        if (day >= w.startDay && day <= w.endDay) {
+          const amt = Number(t.amountInPaise) || 0;
+          if (t.type === "income") incomePaise += amt;
+          else if (isOrdinaryExpenseTransaction(t)) expensePaise += amt;
+        }
+      }
+      return {
+        label: w.label,
+        date: `${monthBounds.monthYear}-W${w.startDay}`,
+        expensePaise,
+        incomePaise
+      };
+    });
+  } else {
+    const dailyMap = /* @__PURE__ */ new Map();
+    for (let d = 1; d <= monthBounds.daysInMonth; d++) {
+      const dateStr = `${monthBounds.monthYear}-${String(d).padStart(2, "0")}`;
+      dailyMap.set(dateStr, { expensePaise: 0, incomePaise: 0 });
+    }
+    for (const t of activeTxs) {
+      const calDate = extractCalendarDate(t.date);
+      const entry = dailyMap.get(calDate);
+      if (!entry) continue;
+      const amt = Number(t.amountInPaise) || 0;
+      if (t.type === "income") entry.incomePaise += amt;
+      else if (isOrdinaryExpenseTransaction(t)) entry.expensePaise += amt;
+    }
+    spendingTimeline = Array.from(dailyMap.entries()).map(([dateStr, vals]) => ({
+      label: dateStr.slice(8, 10),
+      date: dateStr,
+      expensePaise: vals.expensePaise,
+      incomePaise: vals.incomePaise
+    }));
+  }
+  const bAlloc = budgetReport.allocation;
+  const budgetBuckets = [
+    {
+      category: "Essential",
+      budgetPaise: bAlloc.essentialBudgetInPaise,
+      actualPaise: budgetReport.actuals.Essential.spentPaise,
+      remainingPaise: budgetReport.actuals.Essential.remainingPaise,
+      utilizationPercent: budgetReport.actuals.Essential.utilizationPercent
+    },
+    {
+      category: "Fun",
+      budgetPaise: bAlloc.funBudgetInPaise,
+      actualPaise: budgetReport.actuals.Fun.spentPaise,
+      remainingPaise: budgetReport.actuals.Fun.remainingPaise,
+      utilizationPercent: budgetReport.actuals.Fun.utilizationPercent
+    },
+    {
+      category: "Investment",
+      budgetPaise: bAlloc.investmentBudgetInPaise,
+      actualPaise: budgetReport.actuals.Investment.spentPaise,
+      remainingPaise: budgetReport.actuals.Investment.remainingPaise,
+      utilizationPercent: budgetReport.actuals.Investment.utilizationPercent
+    },
+    {
+      category: "Emergency Fund",
+      budgetPaise: bAlloc.emergencyBudgetInPaise,
+      actualPaise: budgetReport.actuals.EmergencyFund.spentPaise,
+      remainingPaise: budgetReport.actuals.EmergencyFund.remainingPaise,
+      utilizationPercent: budgetReport.actuals.EmergencyFund.utilizationPercent
+    },
+    {
+      category: "Savings",
+      budgetPaise: bAlloc.savingsBudgetInPaise,
+      actualPaise: budgetReport.actuals.Savings.spentPaise,
+      remainingPaise: budgetReport.actuals.Savings.remainingPaise,
+      utilizationPercent: budgetReport.actuals.Savings.utilizationPercent
+    }
+  ];
+  const activeCards = allCards.filter((c) => c.isActive !== false && c.status !== "Closed");
+  const cardItems = allCards.filter((c) => c.isActive !== false && c.status !== "Closed" || c.outstandingBalanceInPaise > 0 || cardSpendMap.has(c.id)).map((c) => {
+    const flow = cardSpendMap.get(c.id) || { spendPaise: 0, paymentPaise: 0 };
+    const limit = Number(c.creditLimitInPaise) || 0;
+    const outstanding = Number(c.outstandingBalanceInPaise) || 0;
+    return {
+      cardId: c.id,
+      cardName: c.cardName,
+      bankName: c.bankName,
+      lastFourDigits: c.lastFourDigits,
+      isActive: c.isActive !== false && c.status !== "Closed",
+      creditLimitInPaise: limit,
+      outstandingBalanceInPaise: outstanding,
+      availableCreditInPaise: Math.max(0, Number(c.availableCreditInPaise) || 0),
+      utilizationPercent: limit > 0 ? Math.round(outstanding / limit * 100) : 0,
+      periodSpendPaise: flow.spendPaise,
+      periodPaymentPaise: flow.paymentPaise
+    };
+  });
+  const invTypeMap = /* @__PURE__ */ new Map();
+  let totalInvestedInPaise = 0;
+  let totalCurrentValueInPaise = 0;
+  for (const inv of userInvestments) {
+    const invested = Number(inv.investedAmountInPaise) || 0;
+    const current = Number(inv.currentValueInPaise) || 0;
+    totalInvestedInPaise += invested;
+    totalCurrentValueInPaise += current;
+    const entry = invTypeMap.get(inv.type) || { type: inv.type, investedInPaise: 0, currentValueInPaise: 0, count: 0 };
+    entry.investedInPaise += invested;
+    entry.currentValueInPaise += current;
+    entry.count++;
+    invTypeMap.set(inv.type, entry);
+  }
+  const activeFDs = userFDs.filter((f) => f.status === "Active");
+  const fdTotalPrincipalPaise = activeFDs.reduce((s, f) => s + (Number(f.principalInPaise) || 0), 0);
+  const fdTotalMaturityPaise = activeFDs.reduce((s, f) => s + (Number(f.maturityAmountInPaise) || 0), 0);
+  const activeBanks = allBanks.filter((b) => b.isActive !== false && b.status !== "Closed");
+  const totalBankPaise = activeBanks.reduce((s, b) => s + (Number(b.balanceInPaise) || 0), 0);
+  const totalCashPaise = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
+  let cashInflowPaise = 0;
+  let cashOutflowPaise = 0;
+  for (const t of activeTxs) {
+    const amt = Number(t.amountInPaise) || 0;
+    if (t.type === "cash_withdrawal" || t.type === "income" && t.paymentMethod === "Cash") {
+      cashInflowPaise += amt;
+    } else if (t.type === "cash_deposit" || t.paymentMethod === "Cash" && (isOrdinaryExpenseTransaction(t) || t.type === "investment_deposit" || t.type === "emergency_deposit")) {
+      cashOutflowPaise += amt;
+    }
+  }
+  const accountHoldings = [
+    ...activeBanks.map((b) => {
+      const flow = accountFlowMap.get(b.id) || { inflowPaise: 0, outflowPaise: 0 };
+      return {
+        id: b.id,
+        name: b.bankName.replace(/\s+Bank$/i, ""),
+        fullName: `${b.bankName} (${b.accountNickname})`,
+        accountType: b.accountType,
+        balanceInPaise: Number(b.balanceInPaise) || 0,
+        periodInflowPaise: flow.inflowPaise,
+        periodOutflowPaise: flow.outflowPaise
+      };
+    }),
+    {
+      id: cashWallet?.id || "cash-wallet",
+      name: "Physical Cash",
+      fullName: "Physical Cash Wallet",
+      accountType: "Cash",
+      balanceInPaise: totalCashPaise,
+      periodInflowPaise: cashInflowPaise,
+      periodOutflowPaise: cashOutflowPaise
+    }
+  ];
+  return {
+    selectedMonthYear: monthBounds.monthYear,
+    year: monthBounds.year,
+    month: monthBounds.month,
+    period,
+    dateRange: {
+      startDate: activeStartDate,
+      endDate: activeEndDate,
+      daysInMonth: monthBounds.daysInMonth
+    },
+    summary: {
+      totalIncomePaise,
+      totalExpensePaise,
+      netSurplusPaise,
+      savingsRatePercent,
+      transactionCount: activeTxs.length,
+      incomeCount,
+      expenseCount,
+      investmentDepositPaise,
+      ccSpendPaise,
+      ccPaymentPaise,
+      transferPaise
+    },
+    expenseByMainCategory,
+    expenseBySubCategory,
+    incomeBySource,
+    paymentMethodBreakdown,
+    spendingTimeline,
+    yearlyMonthlySeries,
+    budgetAnalytics: {
+      selectedMonthYear: budgetReport.selectedMonthYear,
+      totalBudgetPaise: budgetReport.totalBudgetPaise,
+      totalPlannedAllocationPaise: budgetReport.totalPlannedAllocationPaise,
+      eligibleExpensesPaise: budgetReport.eligibleExpensesPaise,
+      remainingBudgetPaise: Math.max(0, budgetReport.remainingBudgetPaise),
+      exceededPaise: Math.max(0, budgetReport.eligibleExpensesPaise - budgetReport.totalBudgetPaise),
+      utilizationPercent: budgetReport.budgetUtilizationPercent,
+      buckets: budgetBuckets
+    },
+    creditCardAnalytics: {
+      cards: cardItems,
+      activeCount: activeCards.length,
+      totalLimitPaise: activeCards.reduce((s, c) => s + (Number(c.creditLimitInPaise) || 0), 0),
+      totalOutstandingPaise: allCards.reduce((s, c) => s + (Number(c.outstandingBalanceInPaise) || 0), 0),
+      totalAvailablePaise: activeCards.reduce((s, c) => s + Math.max(0, Number(c.availableCreditInPaise) || 0), 0),
+      periodSpendPaise: ccSpendPaise,
+      periodPaymentPaise: ccPaymentPaise
+    },
+    investmentAnalytics: {
+      byType: Array.from(invTypeMap.values()).map((v) => ({
+        ...v,
+        gainLossInPaise: v.currentValueInPaise - v.investedInPaise,
+        returnPercentage: v.investedInPaise > 0 ? Number(((v.currentValueInPaise - v.investedInPaise) / v.investedInPaise * 100).toFixed(2)) : 0
+      })),
+      holdingsCount: userInvestments.length,
+      totalInvestedInPaise,
+      totalCurrentValueInPaise,
+      totalGainLossInPaise: totalCurrentValueInPaise - totalInvestedInPaise,
+      returnPercentage: totalInvestedInPaise > 0 ? Number(((totalCurrentValueInPaise - totalInvestedInPaise) / totalInvestedInPaise * 100).toFixed(2)) : 0,
+      periodInvestmentDepositPaise: investmentDepositPaise,
+      fixedDeposits: {
+        count: activeFDs.length,
+        totalPrincipalPaise: fdTotalPrincipalPaise,
+        totalMaturityPaise: fdTotalMaturityPaise
+      }
+    },
+    accountBalanceAnalytics: {
+      holdings: accountHoldings,
+      activeBankCount: activeBanks.length,
+      totalBankPaise,
+      totalCashPaise,
+      totalLiquidPaise: totalBankPaise + totalCashPaise
+    }
+  };
+}
 
 // backend/services/emailService.ts
 import nodemailer from "nodemailer";
@@ -2539,21 +3483,13 @@ router.get("/system/atlas-diagnostics", async (req, res) => {
       console.error("Atlas diagnostics count error:", err);
     }
   }
-  let migrationStatus = null;
-  if (mongoStatus.connected) {
-    try {
-      migrationStatus = await MigrationModel.findOne({ version: 1 }).lean();
-    } catch {}
-  }
-  if (!migrationStatus && db.migrations) {
-    migrationStatus = db.migrations.find((m) => m.version === 1) || null;
-  }
-  const canonicalUser = await findUserByEmail("rjrajeshpal30062003@gmail.com");
+  const migration = await MigrationModel.findOne({ version: 1 }).lean().catch(() => null);
+  const canonicalRajesh = await findUserByEmail("rjrajeshpal30062003@gmail.com");
   res.json({
     status: "ok",
     database: mongoStatus,
-    migration: migrationStatus,
-    canonicalUser: canonicalUser ? { id: canonicalUser.id, email: canonicalUser.email, name: canonicalUser.name } : null,
+    migration,
+    canonicalUser: canonicalRajesh ? { id: canonicalRajesh.id, name: canonicalRajesh.name, email: canonicalRajesh.email } : null,
     atlasCounts,
     memoryDbCounts: {
       users: db.users.length,
@@ -2615,9 +3551,7 @@ function authenticate(req, res, next) {
   const token = authHeader.split(" ")[1];
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    if (decoded && decoded.id) {
-      decoded.id = getEffectiveUserId(decoded.id, decoded.email);
-    }
+    decoded.id = getEffectiveUserId(decoded.id, decoded.email);
     req.user = decoded;
     next();
   } catch (err) {
@@ -2822,8 +3756,7 @@ router.post("/auth/login", async (req, res) => {
     user.failedLoginAttempts = 0;
     user.lockUntil = null;
     await persistUser(user);
-    const effectiveUserId = getEffectiveUserId(user.id, user.email);
-    user.id = effectiveUserId;
+    user.id = getEffectiveUserId(user.id, user.email);
     const accessToken = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: "15m" });
     const refreshToken = jwt.sign(
       { id: user.id, email: user.email, jti: crypto.randomUUID() },
@@ -2886,8 +3819,7 @@ router.post("/auth/refresh", async (req, res) => {
       return res.status(401).json({ error: "User account not active" });
     }
     await revokeRefreshToken(tokenHash);
-    const effectiveUserId = getEffectiveUserId(user.id, user.email);
-    user.id = effectiveUserId;
+    user.id = getEffectiveUserId(user.id, user.email);
     const newAccessToken = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: "15m" });
     const newRefreshToken = jwt.sign(
       { id: user.id, email: user.email, jti: crypto.randomUUID() },
@@ -3040,95 +3972,52 @@ router.put("/auth/profile", authenticate, async (req, res) => {
   const { passwordHash, ...safeUser } = user;
   res.json({ message: "Profile updated successfully", user: safeUser });
 });
-router.get("/dashboard/summary", authenticate, (req, res) => {
-  const db = getDb();
-  const userId = req.user.id;
-  const now = /* @__PURE__ */ new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  const userBanks = db.bankAccounts.filter((b) => isOwner(b.userId, userId) && b.isActive !== false && b.status !== "Closed");
-  const totalBankPaise = userBanks.reduce((sum, b) => sum + b.balanceInPaise, 0);
-  const cashWallet = db.cashWallets.find((w) => isOwner(w.userId, userId));
-  const totalCashPaise = cashWallet ? cashWallet.balanceInPaise : 0;
-  const totalAvailableMoneyPaise = totalBankPaise + totalCashPaise;
-  const userCardsWithDebt = db.creditCards.filter((c) => isOwner(c.userId, userId) && c.outstandingBalanceInPaise > 0);
-  const totalCCOutstandingPaise = userCardsWithDebt.reduce((sum, c) => sum + c.outstandingBalanceInPaise, 0);
-  const activeCards = db.creditCards.filter((c) => isOwner(c.userId, userId) && c.isActive !== false && c.status !== "Closed");
-  const totalAvailableCreditPaise = activeCards.reduce((sum, c) => sum + Math.max(0, c.availableCreditInPaise), 0);
-  const totalCreditLimitPaise = activeCards.reduce((sum, c) => sum + c.creditLimitInPaise, 0);
-  const userTxs = db.transactions.filter((t) => isOwner(t.userId, userId));
-  const monthTxs = userTxs.filter((t) => t.date.startsWith(currentMonthYear));
-  const totalMonthlyIncomePaise = monthTxs.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const totalMonthlyExpensesPaise = monthTxs.filter((t) => t.type === "expense" || t.type === "credit_card_expense").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const userInvestments = db.investments.filter((i) => isOwner(i.userId, userId));
-  const totalInvestedPaise = userInvestments.reduce((sum, i) => sum + i.investedAmountInPaise, 0);
-  const totalCurrentInvestmentsPaise = userInvestments.reduce((sum, i) => sum + i.currentValueInPaise, 0);
-  const ef = db.emergencyFunds.find((e) => isOwner(e.userId, userId));
-  const emergencyFundBalancePaise = ef ? ef.currentBalanceInPaise : 0;
-  const emergencyFundTargetPaise = ef ? ef.targetAmountInPaise : 1e7;
-  const userSavings = db.savingsGoals.filter((s) => isOwner(s.userId, userId));
-  const totalSavingsPaise = userSavings.reduce((sum, s) => sum + s.savedAmountInPaise, 0);
-  const user = db.users.find((u) => isOwner(u.id, userId));
-  const currentAllocation = db.budgetAllocations.find((b) => isOwner(b.userId, userId) && b.monthYear === currentMonthYear);
-  const monthlyBudgetPaise = currentAllocation?.totalBudgetInPaise || user?.monthlyBudgetInPaise || 4e6;
-  const remainingBudgetPaise = Math.max(0, monthlyBudgetPaise - totalMonthlyExpensesPaise);
-  const budgetUtilizationPercent = monthlyBudgetPaise > 0 ? Math.round(totalMonthlyExpensesPaise / monthlyBudgetPaise * 100) : 0;
-  const totalPlannedAllocationPaise = currentAllocation ? currentAllocation.essentialBudgetInPaise + currentAllocation.funBudgetInPaise + currentAllocation.investmentBudgetInPaise + currentAllocation.emergencyBudgetInPaise + currentAllocation.savingsBudgetInPaise : 32e5;
-  const unallocatedBudgetPaise = monthlyBudgetPaise - totalPlannedAllocationPaise;
-  const unallocatedCushionPaise = totalMonthlyIncomePaise - totalPlannedAllocationPaise;
-  const upcomingBills = userCardsWithDebt.map((c) => ({
-    cardId: c.id,
-    cardName: c.cardName,
-    lastFourDigits: c.lastFourDigits,
-    outstandingPaise: c.outstandingBalanceInPaise,
-    dueDay: c.dueDay
-  }));
-  const userFDs = db.fixedDeposits.filter((f) => isOwner(f.userId, userId) && f.status === "Active");
-  const upcomingFDs = userFDs.map((f) => {
-    const diffDays = Math.ceil((new Date(f.maturityDate).getTime() - Date.now()) / (1e3 * 60 * 60 * 24));
-    return {
-      fdId: f.id,
-      fdName: f.fdName,
-      bankName: f.bankName,
-      principalPaise: f.principalInPaise,
-      maturityAmountPaise: f.maturityAmountInPaise,
-      maturityDate: f.maturityDate,
-      daysRemaining: diffDays
-    };
-  });
-  const recentTransactions = [...userTxs].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()).slice(0, 8);
-  const essentialExpensePaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Essential").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const funExpensePaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Fun").reduce((sum, t) => sum + t.amountInPaise, 0);
-  res.json({
-    totalAvailableMoneyPaise,
-    totalBankPaise,
-    totalCashPaise,
-    totalCCOutstandingPaise,
-    totalAvailableCreditPaise,
-    totalCreditLimitPaise,
-    activeBankCount: userBanks.length,
-    activeCardCount: activeCards.length,
-    totalMonthlyIncomePaise,
-    totalMonthlyExpensesPaise,
-    totalInvestedPaise,
-    totalCurrentInvestmentsPaise,
-    emergencyFundBalancePaise,
-    emergencyFundTargetPaise,
-    totalSavingsPaise,
-    monthlyBudgetPaise,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    unallocatedCushionPaise,
-    upcomingBills,
-    upcomingFDs,
-    recentTransactions,
-    monthlySpendingSummary: {
-      essentialPaise: essentialExpensePaise,
-      funPaise: funExpensePaise,
-      otherPaise: totalMonthlyExpensesPaise - (essentialExpensePaise + funExpensePaise)
-    }
-  });
+router.get("/dashboard/summary", authenticate, async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    const summary = await getDashboardSummaryReport(
+      req.user.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum
+    );
+    return res.json(summary);
+  } catch (err) {
+    console.error("Dashboard summary error:", err);
+    return res.status(500).json({ error: err.message || "Failed to compute dashboard summary" });
+  }
+});
+router.get("/analytics/overview", authenticate, async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    const overview = await getAnalyticsOverview(
+      req.user.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum,
+      req.query.period
+    );
+    return res.json(overview);
+  } catch (err) {
+    console.error("Analytics overview error:", err);
+    return res.status(500).json({ error: err.message || "Failed to compute analytics overview" });
+  }
+});
+router.get("/analytics", authenticate, async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    const overview = await getAnalyticsOverview(
+      req.user.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum,
+      req.query.period
+    );
+    return res.json(overview);
+  } catch (err) {
+    console.error("Analytics error:", err);
+    return res.status(500).json({ error: err.message || "Failed to compute analytics" });
+  }
 });
 router.get("/accounts", authenticate, (req, res) => {
   const db = getDb();
@@ -3253,7 +4142,8 @@ router.post("/accounts/reset-financial-setup", authenticate, async (req, res) =>
   }
 });
 router.post("/settings/reset-bank-card-setup", authenticate, async (req, res) => {
-  return router.handle({ ...req, url: "/accounts/reset-financial-setup" }, res, () => {});
+  return router.handle({ ...req, url: "/accounts/reset-financial-setup" }, res, () => {
+  });
 });
 router.get("/cash", authenticate, async (req, res) => {
   const db = getDb();
@@ -3275,7 +4165,13 @@ router.get("/cash", authenticate, async (req, res) => {
     }
   }
   if (!wallet) {
-    wallet = { id: `cash-${Date.now()}`, userId: req.user.id, balanceInPaise: 0, notes: "Physical cash on hand", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    wallet = {
+      id: `cash-${Date.now()}`,
+      userId: req.user.id,
+      balanceInPaise: 0,
+      notes: "Physical cash on hand",
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
     db.cashWallets.push(wallet);
     saveDatabase();
     await persistCashWallet(wallet);
@@ -3291,7 +4187,13 @@ router.post("/cash/adjust", authenticate, async (req, res) => {
   }
   let wallet = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
   if (!wallet) {
-    wallet = { id: `cash-${Date.now()}`, userId: req.user.id, balanceInPaise: 0, notes: "Physical cash on hand", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    wallet = {
+      id: `cash-${Date.now()}`,
+      userId: req.user.id,
+      balanceInPaise: 0,
+      notes: "Physical cash on hand",
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
     db.cashWallets.push(wallet);
   }
   wallet.balanceInPaise = Math.round(parsedAmt);
@@ -3337,19 +4239,62 @@ router.post("/credit-cards", authenticate, async (req, res) => {
 router.put("/credit-cards/:id", authenticate, async (req, res) => {
   const db = getDb();
   const card = db.creditCards.find((c) => c.id === req.params.id && isOwner(c.userId, req.user.id));
-  if (!card) return res.status(404).json({ error: "Credit card not found" });
-  const { cardName, bankName, cardNickname, notes, isActive, status } = req.body;
-  if (cardName) card.cardName = cardName;
-  if (bankName) card.bankName = bankName;
-  if (cardNickname) card.cardNickname = cardNickname;
+  if (!card) return res.status(404).json({ error: "Credit card not found or unauthorized" });
+  const { cardName, bankName, cardNickname, notes, isActive, status, creditLimitInPaise } = req.body;
+  if (cardName) card.cardName = cardName.trim();
+  if (bankName) card.bankName = bankName.trim();
+  if (cardNickname) card.cardNickname = cardNickname.trim();
   if (notes !== void 0) card.notes = notes;
   if (isActive !== void 0) card.isActive = isActive;
   if (status !== void 0) card.status = status;
   else if (isActive === false) card.status = "Closed";
   else if (isActive === true) card.status = "Active";
+  if (creditLimitInPaise !== void 0) {
+    const numLimit = Math.round(Number(creditLimitInPaise));
+    if (isNaN(numLimit) || numLimit <= 0) {
+      return res.status(400).json({ error: "Credit limit must be a positive monetary value greater than zero" });
+    }
+    if (numLimit < card.outstandingBalanceInPaise) {
+      const outstandingRupees = (card.outstandingBalanceInPaise / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+      return res.status(400).json({
+        error: `Credit limit cannot be less than current outstanding debt of ${outstandingRupees}`
+      });
+    }
+    card.creditLimitInPaise = numLimit;
+    card.availableCreditInPaise = numLimit - card.outstandingBalanceInPaise;
+  }
   saveDatabase();
   await persistCreditCard(card);
   res.json(card);
+});
+router.put("/credit-cards/:id/limit", authenticate, async (req, res) => {
+  try {
+    const db = getDb();
+    const card = db.creditCards.find((c) => c.id === req.params.id && isOwner(c.userId, req.user.id));
+    if (!card) return res.status(404).json({ error: "Credit card not found or unauthorized" });
+    const { creditLimitInPaise } = req.body;
+    if (creditLimitInPaise === void 0 || creditLimitInPaise === null) {
+      return res.status(400).json({ error: "Credit limit is required" });
+    }
+    const numLimit = Math.round(Number(creditLimitInPaise));
+    if (isNaN(numLimit) || numLimit <= 0) {
+      return res.status(400).json({ error: "Credit limit must be a positive monetary value greater than zero" });
+    }
+    if (numLimit < card.outstandingBalanceInPaise) {
+      const outstandingRupees = (card.outstandingBalanceInPaise / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+      const newLimitRupees = (numLimit / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+      return res.status(400).json({
+        error: `Cannot reduce credit limit to ${newLimitRupees}. The new limit cannot be lower than the current outstanding balance of ${outstandingRupees}.`
+      });
+    }
+    card.creditLimitInPaise = numLimit;
+    card.availableCreditInPaise = numLimit - card.outstandingBalanceInPaise;
+    saveDatabase();
+    await persistCreditCard(card);
+    return res.json(card);
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Failed to update credit limit" });
+  }
 });
 router.delete("/credit-cards/:id", authenticate, async (req, res) => {
   const db = getDb();
@@ -3430,12 +4375,21 @@ router.post("/credit-cards/pay-bill", authenticate, async (req, res) => {
   }
 });
 router.get("/transactions", authenticate, (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   const db = getDb();
-  let txs = db.transactions.filter((t) => isOwner(t.userId, req.user.id));
-  const { search, category, paymentMethod, type, startDate, endDate } = req.query;
+  let txs = db.transactions.filter((t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t));
+  const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
+  if (month && typeof month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
+    const parsed = parseMonthYear(month.trim());
+    const bounds = getMonthBounds(parsed.year, parsed.month);
+    txs = txs.filter((t) => isDateInRange(t.date, bounds.startDate, bounds.endDate));
+  } else if (year && /^\d{4}$/.test(String(year).trim())) {
+    const yBounds = getYearBounds(parseInt(String(year).trim(), 10));
+    txs = txs.filter((t) => isDateInRange(t.date, yBounds.startDate, yBounds.endDate));
+  }
   if (search) {
     const q = search.toLowerCase();
-    txs = txs.filter((t) => t.description.toLowerCase().includes(q) || t.subCategory.toLowerCase().includes(q));
+    txs = txs.filter((t) => (t.description || "").toLowerCase().includes(q) || (t.subCategory || "").toLowerCase().includes(q));
   }
   if (category) {
     txs = txs.filter((t) => t.mainCategory === category);
@@ -3446,11 +4400,10 @@ router.get("/transactions", authenticate, (req, res) => {
   if (type) {
     txs = txs.filter((t) => t.type === type);
   }
-  if (startDate) {
-    txs = txs.filter((t) => t.date >= startDate);
-  }
-  if (endDate) {
-    txs = txs.filter((t) => t.date <= endDate);
+  if (startDate || endDate) {
+    const startCal = startDate ? String(startDate).slice(0, 10) : "1900-01-01";
+    const endCal = endDate ? String(endDate).slice(0, 10) : "2100-12-31";
+    txs = txs.filter((t) => isDateInRange(t.date, startCal, endCal));
   }
   txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   res.json(txs);
@@ -3540,11 +4493,12 @@ router.post("/transactions", authenticate, async (req, res) => {
       }
     } else if (paymentMethod === "Cash") {
     }
+    const resolvedType = mainCategory === "Investment" ? "investment_deposit" : paymentMethod === "Credit Card" ? "credit_card_expense" : type;
     const tx = {
       id: `tx-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       userId: req.user.id,
-      date: date || (/* @__PURE__ */ new Date()).toISOString(),
-      type: paymentMethod === "Credit Card" ? "credit_card_expense" : type,
+      date: normalizeTransactionDate(date),
+      type: resolvedType,
       mainCategory: mainCategory || "Other",
       subCategory: customSubCategory || subCategory || "General",
       customSubCategory,
@@ -3590,9 +4544,19 @@ router.put("/transactions/:id", authenticate, async (req, res) => {
     if (existingIndex === -1) return res.status(404).json({ error: "Transaction not found" });
     const existingTx = db.transactions[existingIndex];
     LedgerService.reverseTransaction(existingTx);
+    const incomingDate = req.body.date !== void 0 ? normalizeTransactionDate(req.body.date) : existingTx.date;
+    const nextMainCategory = req.body.mainCategory ?? existingTx.mainCategory;
+    const nextPaymentMethod = req.body.paymentMethod ?? existingTx.paymentMethod;
+    const requestedType = req.body.type ?? existingTx.type;
+    const nextType = nextMainCategory === "Investment" ? "investment_deposit" : nextPaymentMethod === "Credit Card" && requestedType === "expense" ? "credit_card_expense" : nextPaymentMethod !== "Credit Card" && requestedType === "credit_card_expense" ? "expense" : requestedType;
     const updatedTx = {
       ...existingTx,
       ...req.body,
+      date: incomingDate,
+      type: nextType,
+      mainCategory: nextMainCategory,
+      paymentMethod: nextPaymentMethod,
+      amountInPaise: req.body.amountInPaise !== void 0 ? Math.round(Number(req.body.amountInPaise)) : existingTx.amountInPaise,
       id: existingTx.id,
       userId: existingTx.userId
     };
@@ -3600,23 +4564,22 @@ router.put("/transactions/:id", authenticate, async (req, res) => {
     db.transactions[existingIndex] = updatedTx;
     saveDatabase();
     await persistTransaction(updatedTx);
-    if (updatedTx.creditCardId) {
-      const card = db.creditCards.find((c) => c.id === updatedTx.creditCardId);
+    const affectedCardIds = new Set([existingTx.creditCardId, updatedTx.creditCardId].filter(Boolean));
+    for (const cid of affectedCardIds) {
+      const card = db.creditCards.find((c) => c.id === cid);
       if (card) await persistCreditCard(card);
     }
-    if (updatedTx.sourceAccountId) {
-      const bank = db.bankAccounts.find((b) => b.id === updatedTx.sourceAccountId);
+    const affectedBankIds = new Set([
+      existingTx.sourceAccountId,
+      existingTx.destinationAccountId,
+      updatedTx.sourceAccountId,
+      updatedTx.destinationAccountId
+    ].filter(Boolean));
+    for (const bid of affectedBankIds) {
+      const bank = db.bankAccounts.find((b) => b.id === bid);
       if (bank) await persistBankAccount(bank);
     }
-    if (updatedTx.destinationAccountId) {
-      const bank = db.bankAccounts.find((b) => b.id === updatedTx.destinationAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (
-      updatedTx.paymentMethod === "Cash" || existingTx.paymentMethod === "Cash" ||
-      updatedTx.type === "cash_withdrawal" || updatedTx.type === "cash_deposit" ||
-      existingTx.type === "cash_withdrawal" || existingTx.type === "cash_deposit"
-    ) {
+    if (updatedTx.paymentMethod === "Cash" || existingTx.paymentMethod === "Cash" || updatedTx.type === "cash_withdrawal" || updatedTx.type === "cash_deposit" || existingTx.type === "cash_withdrawal" || existingTx.type === "cash_deposit") {
       const userCash = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
       if (userCash) await persistCashWallet(userCash);
     }
@@ -3678,95 +4641,20 @@ router.get("/transactions/export/csv", authenticate, (req, res) => {
   res.setHeader("Content-Disposition", "attachment; filename=finpulse_transactions.csv");
   res.send(csvContent);
 });
-router.get("/budget", authenticate, (req, res) => {
-  const db = getDb();
-  const userId = req.user.id;
-  const now = /* @__PURE__ */ new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  const targetMonthYear = req.query.month || currentMonthYear;
-  const user = db.users.find((u) => isOwner(u.id, userId));
-  const userDefaultBudget = user?.monthlyBudgetInPaise || 4e6;
-  let allocation = db.budgetAllocations.find((b) => isOwner(b.userId, userId) && b.monthYear === targetMonthYear);
-  if (!allocation) {
-    allocation = {
-      id: `budget-${userId}-${targetMonthYear}`,
-      userId,
-      monthYear: targetMonthYear,
-      totalBudgetInPaise: userDefaultBudget,
-      essentialBudgetInPaise: 18e5,
-      funBudgetInPaise: 4e5,
-      investmentBudgetInPaise: 8e5,
-      emergencyBudgetInPaise: 5e5,
-      savingsBudgetInPaise: 5e5,
-      carryForwardEnabled: false
-    };
-    db.budgetAllocations.push(allocation);
-    saveDatabase();
-  } else if (!allocation.totalBudgetInPaise) {
-    allocation.totalBudgetInPaise = userDefaultBudget;
+router.get("/budget", authenticate, async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    const report = await getBudgetReport(
+      req.user.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum
+    );
+    return res.json(report);
+  } catch (err) {
+    console.error("Budget fetch error:", err);
+    return res.status(500).json({ error: err.message || "Failed to fetch budget allocation" });
   }
-  const monthTxs = db.transactions.filter((t) => isOwner(t.userId, userId) && t.date.startsWith(targetMonthYear));
-  const essentialSpentPaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Essential").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const funSpentPaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Fun").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const investmentSpentPaise = monthTxs.filter((t) => t.type === "investment_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const emergencySpentPaise = monthTxs.filter((t) => t.type === "emergency_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const savingsSpentPaise = monthTxs.filter((t) => t.type === "savings_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const totalBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
-  const totalPlannedAllocationPaise = allocation.essentialBudgetInPaise + allocation.funBudgetInPaise + allocation.investmentBudgetInPaise + allocation.emergencyBudgetInPaise + allocation.savingsBudgetInPaise;
-  const unallocatedBudgetPaise = totalBudgetPaise - totalPlannedAllocationPaise;
-  const eligibleExpensesPaise = essentialSpentPaise + funSpentPaise;
-  const remainingBudgetPaise = totalBudgetPaise - eligibleExpensesPaise;
-  const budgetUtilizationPercent = totalBudgetPaise > 0 ? Math.round(eligibleExpensesPaise / totalBudgetPaise * 100) : 0;
-  const monthlyInflowPaise = monthTxs.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const unallocatedCushionPaise = monthlyInflowPaise - totalPlannedAllocationPaise;
-  res.json({
-    allocation,
-    selectedMonthYear: targetMonthYear,
-    totalBudgetPaise,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    isOverAllocated: totalPlannedAllocationPaise > totalBudgetPaise,
-    shortfallPaise: Math.max(0, totalPlannedAllocationPaise - totalBudgetPaise),
-    eligibleExpensesPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    monthlyInflowPaise,
-    unallocatedCushionPaise,
-    actuals: {
-      Essential: {
-        budgetPaise: allocation.essentialBudgetInPaise,
-        spentPaise: essentialSpentPaise,
-        remainingPaise: Math.max(0, allocation.essentialBudgetInPaise - essentialSpentPaise),
-        utilizationPercent: allocation.essentialBudgetInPaise > 0 ? Math.round(essentialSpentPaise / allocation.essentialBudgetInPaise * 100) : 0,
-        exceededPaise: Math.max(0, essentialSpentPaise - allocation.essentialBudgetInPaise)
-      },
-      Fun: {
-        budgetPaise: allocation.funBudgetInPaise,
-        spentPaise: funSpentPaise,
-        remainingPaise: Math.max(0, allocation.funBudgetInPaise - funSpentPaise),
-        utilizationPercent: allocation.funBudgetInPaise > 0 ? Math.round(funSpentPaise / allocation.funBudgetInPaise * 100) : 0,
-        exceededPaise: Math.max(0, funSpentPaise - allocation.funBudgetInPaise)
-      },
-      Investment: {
-        budgetPaise: allocation.investmentBudgetInPaise,
-        spentPaise: investmentSpentPaise,
-        remainingPaise: Math.max(0, allocation.investmentBudgetInPaise - investmentSpentPaise),
-        utilizationPercent: allocation.investmentBudgetInPaise > 0 ? Math.round(investmentSpentPaise / allocation.investmentBudgetInPaise * 100) : 0
-      },
-      EmergencyFund: {
-        budgetPaise: allocation.emergencyBudgetInPaise,
-        spentPaise: emergencySpentPaise,
-        remainingPaise: Math.max(0, allocation.emergencyBudgetInPaise - emergencySpentPaise),
-        utilizationPercent: allocation.emergencyBudgetInPaise > 0 ? Math.round(emergencySpentPaise / allocation.emergencyBudgetInPaise * 100) : 0
-      },
-      Savings: {
-        budgetPaise: allocation.savingsBudgetInPaise,
-        spentPaise: savingsSpentPaise,
-        remainingPaise: Math.max(0, allocation.savingsBudgetInPaise - savingsSpentPaise),
-        utilizationPercent: allocation.savingsBudgetInPaise > 0 ? Math.round(savingsSpentPaise / allocation.savingsBudgetInPaise * 100) : 0
-      }
-    }
-  });
 });
 router.post("/budget", authenticate, async (req, res) => {
   const db = getDb();
@@ -3853,159 +4741,260 @@ router.post("/budget/total", authenticate, async (req, res) => {
   } else {
     allocation.totalBudgetInPaise = numBudget;
   }
-  const user = db.users.find((u) => u.id === userId);
+  const user = db.users.find((u) => isOwner(u.id, userId));
   if (user) {
     user.monthlyBudgetInPaise = numBudget;
     await persistUser(user);
   }
   saveDatabase();
   await persistBudgetAllocation(allocation);
-  const monthTxs = db.transactions.filter((t) => isOwner(t.userId, userId) && t.date.startsWith(targetMonthYear));
-  const essentialSpentPaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Essential").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const funSpentPaise = monthTxs.filter((t) => (t.type === "expense" || t.type === "credit_card_expense") && t.mainCategory === "Fun").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const investmentSpentPaise = monthTxs.filter((t) => t.type === "investment_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const emergencySpentPaise = monthTxs.filter((t) => t.type === "emergency_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const savingsSpentPaise = monthTxs.filter((t) => t.type === "savings_deposit").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const totalPlannedAllocationPaise = allocation.essentialBudgetInPaise + allocation.funBudgetInPaise + allocation.investmentBudgetInPaise + allocation.emergencyBudgetInPaise + allocation.savingsBudgetInPaise;
-  const unallocatedBudgetPaise = numBudget - totalPlannedAllocationPaise;
-  const eligibleExpensesPaise = essentialSpentPaise + funSpentPaise;
-  const remainingBudgetPaise = numBudget - eligibleExpensesPaise;
-  const budgetUtilizationPercent = numBudget > 0 ? Math.round(eligibleExpensesPaise / numBudget * 100) : 0;
-  const monthlyInflowPaise = monthTxs.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amountInPaise, 0);
-  const unallocatedCushionPaise = monthlyInflowPaise - totalPlannedAllocationPaise;
+  const report = await getBudgetReport(userId, targetMonthYear);
   return res.json({
     message: "Total monthly budget updated successfully",
-    allocation,
-    selectedMonthYear: targetMonthYear,
-    totalBudgetPaise: numBudget,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    isOverAllocated: totalPlannedAllocationPaise > numBudget,
-    shortfallPaise: Math.max(0, totalPlannedAllocationPaise - numBudget),
-    eligibleExpensesPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    monthlyInflowPaise,
-    unallocatedCushionPaise,
-    actuals: {
-      Essential: {
-        budgetPaise: allocation.essentialBudgetInPaise,
-        spentPaise: essentialSpentPaise,
-        remainingPaise: Math.max(0, allocation.essentialBudgetInPaise - essentialSpentPaise),
-        utilizationPercent: allocation.essentialBudgetInPaise > 0 ? Math.round(essentialSpentPaise / allocation.essentialBudgetInPaise * 100) : 0,
-        exceededPaise: Math.max(0, essentialSpentPaise - allocation.essentialBudgetInPaise)
-      },
-      Fun: {
-        budgetPaise: allocation.funBudgetInPaise,
-        spentPaise: funSpentPaise,
-        remainingPaise: Math.max(0, allocation.funBudgetInPaise - funSpentPaise),
-        utilizationPercent: allocation.funBudgetInPaise > 0 ? Math.round(funSpentPaise / allocation.funBudgetInPaise * 100) : 0,
-        exceededPaise: Math.max(0, funSpentPaise - allocation.funBudgetInPaise)
-      },
-      Investment: {
-        budgetPaise: allocation.investmentBudgetInPaise,
-        spentPaise: investmentSpentPaise,
-        remainingPaise: Math.max(0, allocation.investmentBudgetInPaise - investmentSpentPaise),
-        utilizationPercent: allocation.investmentBudgetInPaise > 0 ? Math.round(investmentSpentPaise / allocation.investmentBudgetInPaise * 100) : 0
-      },
-      EmergencyFund: {
-        budgetPaise: allocation.emergencyBudgetInPaise,
-        spentPaise: emergencySpentPaise,
-        remainingPaise: Math.max(0, allocation.emergencyBudgetInPaise - emergencySpentPaise),
-        utilizationPercent: allocation.emergencyBudgetInPaise > 0 ? Math.round(emergencySpentPaise / allocation.emergencyBudgetInPaise * 100) : 0
-      },
-      Savings: {
-        budgetPaise: allocation.savingsBudgetInPaise,
-        spentPaise: savingsSpentPaise,
-        remainingPaise: Math.max(0, allocation.savingsBudgetInPaise - savingsSpentPaise),
-        utilizationPercent: allocation.savingsBudgetInPaise > 0 ? Math.round(savingsSpentPaise / allocation.savingsBudgetInPaise * 100) : 0
-      }
-    }
+    ...report
   });
 });
 router.get("/investments", authenticate, (req, res) => {
   const db = getDb();
   const investments = db.investments.filter((i) => isOwner(i.userId, req.user.id));
-  const totalInvested = investments.reduce((sum, i) => sum + i.investedAmountInPaise, 0);
-  const totalCurrent = investments.reduce((sum, i) => sum + i.currentValueInPaise, 0);
+  const totalInvested = investments.reduce((sum, i) => sum + (Number(i.investedAmountInPaise) || 0), 0);
+  const totalCurrent = investments.reduce((sum, i) => sum + (Number(i.currentValueInPaise) || 0), 0);
   const totalGainLoss = totalCurrent - totalInvested;
-  const returnPercentage = totalInvested > 0 ? (totalGainLoss / totalInvested * 100).toFixed(2) : "0.00";
+  const returnPercentage = totalInvested > 0 ? Number((totalGainLoss / totalInvested * 100).toFixed(2)) : 0;
+  const enrichedInvestments = investments.map((inv) => {
+    const invested = Number(inv.investedAmountInPaise) || 0;
+    const current = Number(inv.currentValueInPaise) || 0;
+    const gainLoss = current - invested;
+    const retPct = invested > 0 ? Number((gainLoss / invested * 100).toFixed(2)) : 0;
+    return {
+      ...inv,
+      gainLossInPaise: gainLoss,
+      returnPercentage: retPct
+    };
+  });
   res.json({
-    investments,
+    investments: enrichedInvestments,
     totalInvestedInPaise: totalInvested,
     totalCurrentValueInPaise: totalCurrent,
     totalGainLossInPaise: totalGainLoss,
-    returnPercentage: Number(returnPercentage)
+    returnPercentage
   });
 });
 router.post("/investments", authenticate, async (req, res) => {
-  const db = getDb();
-  const { name, type, investedAmountInPaise, currentValueInPaise, investmentDate, expectedReturnRate, riskLevel, notes, sourceAccountId } = req.body;
-  if (!name || !type || !investedAmountInPaise) {
-    return res.status(400).json({ error: "Name, type, and invested amount are required" });
-  }
-  const newInv = {
-    id: `inv-${Date.now()}`,
-    userId: req.user.id,
-    name,
-    type,
-    investedAmountInPaise: Number(investedAmountInPaise),
-    currentValueInPaise: Number(currentValueInPaise || investedAmountInPaise),
-    investmentDate: investmentDate || (/* @__PURE__ */ new Date()).toISOString(),
-    expectedReturnRate: expectedReturnRate ? Number(expectedReturnRate) : void 0,
-    riskLevel: riskLevel || "Moderate Risk",
-    notes
-  };
-  db.investments.push(newInv);
-  if (sourceAccountId) {
-    const bank = db.bankAccounts.find((b) => b.id === sourceAccountId && isOwner(b.userId, req.user.id));
-    if (!bank) return res.status(404).json({ error: "Source bank account not found or unauthorized" });
-    if (bank.isActive === false || bank.status === "Closed") {
-      return res.status(400).json({ error: "Cannot fund investment using a closed bank account" });
+  try {
+    const db = getDb();
+    const {
+      name,
+      type,
+      investedAmountInPaise,
+      currentValueInPaise,
+      units,
+      buyPriceInPaise,
+      currentPriceInPaise,
+      investmentDate,
+      expectedReturnRate,
+      riskLevel,
+      notes,
+      sourceAccountId
+    } = req.body;
+    if (!name || typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({ error: "Asset name is required" });
     }
-    const tx = {
-      id: `tx-inv-${Date.now()}`,
+    if (!type) {
+      return res.status(400).json({ error: "Investment type is required" });
+    }
+    const parsedUnits = units !== void 0 && units !== null && !isNaN(Number(units)) ? Number(units) : void 0;
+    const parsedBuyPrice = buyPriceInPaise !== void 0 && buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) ? Math.round(Number(buyPriceInPaise)) : void 0;
+    const parsedCurrPrice = currentPriceInPaise !== void 0 && currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) ? Math.round(Number(currentPriceInPaise)) : void 0;
+    let invAmount = Number(investedAmountInPaise);
+    if ((isNaN(invAmount) || invAmount <= 0) && parsedUnits && parsedBuyPrice) {
+      invAmount = Math.round(parsedUnits * parsedBuyPrice);
+    }
+    if (isNaN(invAmount) || invAmount <= 0) {
+      return res.status(400).json({ error: "Invested principal must be a positive number greater than zero" });
+    }
+    let currVal = currentValueInPaise !== void 0 && currentValueInPaise !== null ? Number(currentValueInPaise) : void 0;
+    if (currVal === void 0 && parsedUnits && parsedCurrPrice) {
+      currVal = Math.round(parsedUnits * parsedCurrPrice);
+    }
+    if (currVal === void 0) {
+      currVal = invAmount;
+    }
+    if (isNaN(currVal) || currVal < 0) {
+      return res.status(400).json({ error: "Current market value must be a non-negative number" });
+    }
+    const newInv = {
+      id: `inv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       userId: req.user.id,
-      date: (/* @__PURE__ */ new Date()).toISOString(),
-      type: "investment_deposit",
-      mainCategory: "Investment",
-      subCategory: type,
-      amountInPaise: Number(investedAmountInPaise),
-      paymentMethod: "Bank Account",
-      sourceAccountId,
-      description: `Investment purchase: ${name}`,
-      status: "Completed",
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      name: name.trim(),
+      type,
+      investedAmountInPaise: Math.round(invAmount),
+      currentValueInPaise: Math.round(currVal),
+      units: parsedUnits,
+      buyPriceInPaise: parsedBuyPrice,
+      currentPriceInPaise: parsedCurrPrice,
+      investmentDate: investmentDate || (/* @__PURE__ */ new Date()).toISOString(),
+      expectedReturnRate: expectedReturnRate !== void 0 && expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : void 0,
+      riskLevel: riskLevel || "Moderate Risk",
+      notes: notes ? String(notes).trim() : void 0
     };
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    await persistTransaction(tx);
-    await persistBankAccount(bank);
+    db.investments.push(newInv);
+    if (sourceAccountId) {
+      const bank = db.bankAccounts.find((b) => b.id === sourceAccountId && isOwner(b.userId, req.user.id));
+      if (!bank) return res.status(404).json({ error: "Source bank account not found or unauthorized" });
+      if (bank.isActive === false || bank.status === "Closed") {
+        return res.status(400).json({ error: "Cannot fund investment using a closed bank account" });
+      }
+      const tx = {
+        id: `tx-inv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        userId: req.user.id,
+        date: newInv.investmentDate,
+        type: "investment_deposit",
+        mainCategory: "Investment",
+        subCategory: type,
+        amountInPaise: newInv.investedAmountInPaise,
+        paymentMethod: "Bank Account",
+        sourceAccountId,
+        description: `Investment asset purchase: ${newInv.name}`,
+        status: "Completed",
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      LedgerService.applyTransaction(tx);
+      db.transactions.unshift(tx);
+      await persistTransaction(tx);
+      await persistBankAccount(bank);
+    }
+    saveDatabase();
+    await persistInvestment(newInv);
+    const gainLoss = newInv.currentValueInPaise - newInv.investedAmountInPaise;
+    const retPct = newInv.investedAmountInPaise > 0 ? Number((gainLoss / newInv.investedAmountInPaise * 100).toFixed(2)) : 0;
+    return res.status(201).json({
+      ...newInv,
+      gainLossInPaise: gainLoss,
+      returnPercentage: retPct
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to create investment" });
   }
-  saveDatabase();
-  await persistInvestment(newInv);
-  res.status(201).json(newInv);
 });
-router.put("/investments/:id/valuation", authenticate, async (req, res) => {
-  const db = getDb();
-  const inv = db.investments.find((i) => i.id === req.params.id && isOwner(i.userId, req.user.id));
-  if (!inv) return res.status(404).json({ error: "Investment not found" });
-  const { currentValueInPaise } = req.body;
-  if (currentValueInPaise !== void 0) {
-    inv.currentValueInPaise = Number(currentValueInPaise);
+router.put("/investments/:id", authenticate, async (req, res) => {
+  try {
+    const db = getDb();
+    const inv = db.investments.find((i) => i.id === req.params.id && isOwner(i.userId, req.user.id));
+    if (!inv) return res.status(404).json({ error: "Investment not found or unauthorized" });
+    const {
+      name,
+      type,
+      investedAmountInPaise,
+      currentValueInPaise,
+      units,
+      buyPriceInPaise,
+      currentPriceInPaise,
+      investmentDate,
+      expectedReturnRate,
+      riskLevel,
+      notes
+    } = req.body;
+    if (name !== void 0) {
+      if (typeof name !== "string" || !name.trim()) {
+        return res.status(400).json({ error: "Asset name cannot be empty" });
+      }
+      inv.name = name.trim();
+    }
+    if (type !== void 0) {
+      inv.type = type;
+    }
+    if (units !== void 0) {
+      inv.units = units !== null && !isNaN(Number(units)) && Number(units) >= 0 ? Number(units) : void 0;
+    }
+    if (buyPriceInPaise !== void 0) {
+      inv.buyPriceInPaise = buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) && Number(buyPriceInPaise) >= 0 ? Math.round(Number(buyPriceInPaise)) : void 0;
+    }
+    if (currentPriceInPaise !== void 0) {
+      inv.currentPriceInPaise = currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) && Number(currentPriceInPaise) >= 0 ? Math.round(Number(currentPriceInPaise)) : void 0;
+    }
+    if (investedAmountInPaise !== void 0) {
+      const numInv = Math.round(Number(investedAmountInPaise));
+      if (isNaN(numInv) || numInv < 0) {
+        return res.status(400).json({ error: "Invested principal must be a non-negative number" });
+      }
+      inv.investedAmountInPaise = numInv;
+    } else if ((units !== void 0 || buyPriceInPaise !== void 0) && inv.units && inv.buyPriceInPaise) {
+      inv.investedAmountInPaise = Math.round(inv.units * inv.buyPriceInPaise);
+    }
+    if (currentValueInPaise !== void 0) {
+      const numCurr = Math.round(Number(currentValueInPaise));
+      if (isNaN(numCurr) || numCurr < 0) {
+        return res.status(400).json({ error: "Current market value must be a non-negative number" });
+      }
+      inv.currentValueInPaise = numCurr;
+      if (inv.units && inv.units > 0) {
+        inv.currentPriceInPaise = Math.round(numCurr / inv.units);
+      }
+    } else if ((units !== void 0 || currentPriceInPaise !== void 0) && inv.units && inv.currentPriceInPaise) {
+      inv.currentValueInPaise = Math.round(inv.units * inv.currentPriceInPaise);
+    }
+    if (investmentDate !== void 0) inv.investmentDate = investmentDate;
+    if (expectedReturnRate !== void 0) {
+      inv.expectedReturnRate = expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : void 0;
+    }
+    if (riskLevel !== void 0) inv.riskLevel = riskLevel;
+    if (notes !== void 0) inv.notes = notes ? String(notes).trim() : void 0;
     saveDatabase();
     await persistInvestment(inv);
+    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
+    const retPct = inv.investedAmountInPaise > 0 ? Number((gainLoss / inv.investedAmountInPaise * 100).toFixed(2)) : 0;
+    return res.json({
+      ...inv,
+      gainLossInPaise: gainLoss,
+      returnPercentage: retPct
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to update investment" });
   }
-  res.json(inv);
+});
+router.put("/investments/:id/valuation", authenticate, async (req, res) => {
+  try {
+    const db = getDb();
+    const inv = db.investments.find((i) => i.id === req.params.id && isOwner(i.userId, req.user.id));
+    if (!inv) return res.status(404).json({ error: "Investment not found or unauthorized" });
+    const { currentValueInPaise } = req.body;
+    if (currentValueInPaise === void 0 || currentValueInPaise === null) {
+      return res.status(400).json({ error: "Current market value is required" });
+    }
+    const numVal = Math.round(Number(currentValueInPaise));
+    if (isNaN(numVal) || numVal < 0) {
+      return res.status(400).json({ error: "Current valuation must be a non-negative number" });
+    }
+    inv.currentValueInPaise = numVal;
+    if (inv.units && inv.units > 0) {
+      inv.currentPriceInPaise = Math.round(numVal / inv.units);
+    }
+    saveDatabase();
+    await persistInvestment(inv);
+    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
+    const retPct = inv.investedAmountInPaise > 0 ? Number((gainLoss / inv.investedAmountInPaise * 100).toFixed(2)) : 0;
+    return res.json({
+      ...inv,
+      gainLossInPaise: gainLoss,
+      returnPercentage: retPct
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to update valuation" });
+  }
 });
 router.delete("/investments/:id", authenticate, async (req, res) => {
-  const db = getDb();
-  const idx = db.investments.findIndex((i) => i.id === req.params.id && isOwner(i.userId, req.user.id));
-  if (idx === -1) return res.status(404).json({ error: "Investment not found" });
-  db.investments.splice(idx, 1);
-  saveDatabase();
-  await deleteInvestment(req.params.id, req.user.id);
-  res.json({ message: "Investment removed" });
+  try {
+    const db = getDb();
+    const idx = db.investments.findIndex((i) => i.id === req.params.id && isOwner(i.userId, req.user.id));
+    if (idx === -1) return res.status(404).json({ error: "Investment not found or unauthorized" });
+    const deletedInv = db.investments.splice(idx, 1)[0];
+    saveDatabase();
+    await deleteInvestment(req.params.id, req.user.id);
+    return res.json({ message: "Investment asset record removed successfully", id: req.params.id, investment: deletedInv });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Failed to delete investment" });
+  }
 });
 router.get("/fixed-deposits", authenticate, (req, res) => {
   const db = getDb();
@@ -4298,11 +5287,12 @@ router.post("/notifications/trigger-check", authenticate, async (req, res) => {
 });
 router.post("/scenarios/reset", authenticate, async (req, res) => {
   try {
-    const userId = req.user?.id;
-    if (userId === "user-rjrajeshpal30" || userId === "user-1794473436793-0d16c1" || req.user?.email?.includes("rjrajeshpal")) {
-      return res.status(403).json({ error: "Reset is disabled for the primary production user to protect financial records." });
+    const userId = req.user?.id || "demo-user-id";
+    const email = req.user?.email || "";
+    if (email.toLowerCase().includes("rjrajeshpal") || userId === getEffectiveUserId(userId, email)) {
+      return res.status(403).json({ error: "Resetting scenario data is disabled for primary production accounts to preserve actual financial records." });
     }
-    await seedDemoUserAndScenarios(userId || "demo-user-id");
+    await seedDemoUserAndScenarios(userId);
     res.json({ message: "Database reset to comprehensive demo suite with all 9 scenarios initialized." });
   } catch (err) {
     res.status(500).json({ error: err.message });

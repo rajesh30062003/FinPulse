@@ -44,6 +44,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
     activeTab,
     setActiveTab,
     setIsAddTxOpen,
+    setEditingTransaction,
     setIsScenarioModalOpen,
     unreadNotificationsCount
   } = useFinancial();
@@ -145,6 +146,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
                       key={item.id}
                       onClick={() => {
                         if (item.isAction) {
+                          setEditingTransaction(null);
                           setIsAddTxOpen(true);
                         } else {
                           setActiveTab(item.id);

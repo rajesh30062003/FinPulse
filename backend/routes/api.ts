@@ -49,6 +49,19 @@ import {
   SavingsGoalModel
 } from '../db.js';
 import { LedgerService } from '../services/ledgerService.js';
+import {
+  getDashboardSummaryReport,
+  getBudgetReport,
+  getAnalyticsOverview,
+  isActiveTransaction
+} from '../services/analyticsService.js';
+import {
+  parseMonthYear,
+  getMonthBounds,
+  getYearBounds,
+  isDateInRange,
+  normalizeTransactionDate
+} from '../utils/dateUtils.js';
 import { EmailService, maskEmail } from '../services/emailService.js';
 import { SchedulerService } from '../services/scheduler.js';
 import {
@@ -58,6 +71,7 @@ import {
   ICashWallet,
   IBudgetAllocation,
   IEmergencyFund,
+  IInvestment,
   IRefreshToken,
   IEmailVerification
 } from '../types.js';
@@ -789,149 +803,56 @@ router.put('/auth/profile', authenticate, async (req: AuthRequest, res: Response
   res.json({ message: 'Profile updated successfully', user: safeUser });
 });
 
-// ================= DASHBOARD AGGREGATE ================= //
+// ================= DASHBOARD AGGREGATE & ANALYTICS ================= //
 
-router.get('/dashboard/summary', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const userId = req.user!.id;
-  const now = new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+router.get('/dashboard/summary', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const summary = await getDashboardSummaryReport(
+      req.user!.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum
+    );
+    return res.json(summary);
+  } catch (err: any) {
+    console.error('Dashboard summary error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to compute dashboard summary' });
+  }
+});
 
-  // 1. Bank balances (ONLY active bank accounts)
-  const userBanks = db.bankAccounts.filter(b => isOwner(b.userId, userId) && b.isActive !== false && b.status !== 'Closed');
-  const totalBankPaise = userBanks.reduce((sum, b) => sum + b.balanceInPaise, 0);
+router.get('/analytics/overview', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const overview = await getAnalyticsOverview(
+      req.user!.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum,
+      req.query.period
+    );
+    return res.json(overview);
+  } catch (err: any) {
+    console.error('Analytics overview error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to compute analytics overview' });
+  }
+});
 
-  // 2. Cash balance
-  const cashWallet = db.cashWallets.find(w => isOwner(w.userId, userId));
-  const totalCashPaise = cashWallet ? cashWallet.balanceInPaise : 0;
-
-  // 3. Total Available Money = Bank balance + Cash balance (CRITICAL: Do NOT add credit card outstanding or investments)
-  const totalAvailableMoneyPaise = totalBankPaise + totalCashPaise;
-
-  // 4. Credit Card Outstanding (includes closed cards with remaining debt)
-  const userCardsWithDebt = db.creditCards.filter(c => isOwner(c.userId, userId) && c.outstandingBalanceInPaise > 0);
-  const totalCCOutstandingPaise = userCardsWithDebt.reduce((sum, c) => sum + c.outstandingBalanceInPaise, 0);
-
-  // Active cards available credit & limit
-  const activeCards = db.creditCards.filter(c => isOwner(c.userId, userId) && c.isActive !== false && c.status !== 'Closed');
-  const totalAvailableCreditPaise = activeCards.reduce((sum, c) => sum + Math.max(0, c.availableCreditInPaise), 0);
-  const totalCreditLimitPaise = activeCards.reduce((sum, c) => sum + c.creditLimitInPaise, 0);
-
-  // 5 & 6. Monthly Income and Expenses
-  const userTxs = db.transactions.filter(t => isOwner(t.userId, userId));
-  const monthTxs = userTxs.filter(t => t.date.startsWith(currentMonthYear));
-
-  const totalMonthlyIncomePaise = monthTxs
-    .filter(t => t.type === 'income')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  // Ordinary monthly expenses include cash/bank expenses and credit card purchases (strictly excludes cc bill payments, transfers, and investment asset allocations)
-  const totalMonthlyExpensesPaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory !== 'Investment' && t.type !== 'investment_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  // 7. Investments total
-  const userInvestments = db.investments.filter(i => isOwner(i.userId, userId));
-  const totalInvestedPaise = userInvestments.reduce((sum, i) => sum + i.investedAmountInPaise, 0);
-  const totalCurrentInvestmentsPaise = userInvestments.reduce((sum, i) => sum + i.currentValueInPaise, 0);
-
-  // 8. Emergency fund
-  const ef = db.emergencyFunds.find(e => isOwner(e.userId, userId));
-  const emergencyFundBalancePaise = ef ? ef.currentBalanceInPaise : 0;
-  const emergencyFundTargetPaise = ef ? ef.targetAmountInPaise : 10000000;
-
-  // 9. Savings goals total saved
-  const userSavings = db.savingsGoals.filter(s => isOwner(s.userId, userId));
-  const totalSavingsPaise = userSavings.reduce((sum, s) => sum + s.savedAmountInPaise, 0);
-
-  // 10. Budget and remaining
-  const user = db.users.find(u => isOwner(u.id, userId));
-  const currentAllocation = db.budgetAllocations.find(b => isOwner(b.userId, userId) && b.monthYear === currentMonthYear);
-  const monthlyBudgetPaise = currentAllocation?.totalBudgetInPaise || user?.monthlyBudgetInPaise || 4000000;
-  const remainingBudgetPaise = Math.max(0, monthlyBudgetPaise - totalMonthlyExpensesPaise);
-  const budgetUtilizationPercent = monthlyBudgetPaise > 0 ? Math.round((totalMonthlyExpensesPaise / monthlyBudgetPaise) * 100) : 0;
-
-  const totalPlannedAllocationPaise = currentAllocation ? (
-    currentAllocation.essentialBudgetInPaise +
-    currentAllocation.funBudgetInPaise +
-    currentAllocation.investmentBudgetInPaise +
-    currentAllocation.emergencyBudgetInPaise +
-    currentAllocation.savingsBudgetInPaise
-  ) : 3200000;
-
-  const unallocatedBudgetPaise = monthlyBudgetPaise - totalPlannedAllocationPaise;
-  const unallocatedCushionPaise = totalMonthlyIncomePaise - totalPlannedAllocationPaise;
-
-  // 11. Upcoming CC bills (includes any card with outstanding debt)
-  const upcomingBills = userCardsWithDebt
-    .map(c => ({
-      cardId: c.id,
-      cardName: c.cardName,
-      lastFourDigits: c.lastFourDigits,
-      outstandingPaise: c.outstandingBalanceInPaise,
-      dueDay: c.dueDay
-    }));
-
-  // 12. Upcoming FD maturities
-  const userFDs = db.fixedDeposits.filter(f => isOwner(f.userId, userId) && f.status === 'Active');
-  const upcomingFDs = userFDs.map(f => {
-    const diffDays = Math.ceil((new Date(f.maturityDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24));
-    return {
-      fdId: f.id,
-      fdName: f.fdName,
-      bankName: f.bankName,
-      principalPaise: f.principalInPaise,
-      maturityAmountPaise: f.maturityAmountInPaise,
-      maturityDate: f.maturityDate,
-      daysRemaining: diffDays
-    };
-  });
-
-  // 13. Recent Transactions (last 8)
-  const recentTransactions = [...userTxs]
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-    .slice(0, 8);
-
-  // 14. Monthly Spending breakdown
-  const essentialExpensePaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Essential')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const funExpensePaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Fun')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  res.json({
-    totalAvailableMoneyPaise,
-    totalBankPaise,
-    totalCashPaise,
-    totalCCOutstandingPaise,
-    totalAvailableCreditPaise,
-    totalCreditLimitPaise,
-    activeBankCount: userBanks.length,
-    activeCardCount: activeCards.length,
-    totalMonthlyIncomePaise,
-    totalMonthlyExpensesPaise,
-    totalInvestedPaise,
-    totalCurrentInvestmentsPaise,
-    emergencyFundBalancePaise,
-    emergencyFundTargetPaise,
-    totalSavingsPaise,
-    monthlyBudgetPaise,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    unallocatedCushionPaise,
-    upcomingBills,
-    upcomingFDs,
-    recentTransactions,
-    monthlySpendingSummary: {
-      essentialPaise: essentialExpensePaise,
-      funPaise: funExpensePaise,
-      otherPaise: totalMonthlyExpensesPaise - (essentialExpensePaise + funExpensePaise)
-    }
-  });
+router.get('/analytics', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const overview = await getAnalyticsOverview(
+      req.user!.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum,
+      req.query.period
+    );
+    return res.json(overview);
+  } catch (err: any) {
+    console.error('Analytics error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to compute analytics' });
+  }
 });
 
 // ================= BANK ACCOUNTS ================= //
@@ -1085,7 +1006,7 @@ router.post('/accounts/reset-financial-setup', authenticate, async (req: AuthReq
 });
 
 router.post('/settings/reset-bank-card-setup', authenticate, async (req: AuthRequest, res: Response) => {
-  return router.handle({ ...req, url: '/accounts/reset-financial-setup' } as any, res, () => {});
+  return (router as any).handle({ ...req, url: '/accounts/reset-financial-setup' } as any, res, () => {});
 });
 
 // ================= CASH WALLET ================= //
@@ -1365,14 +1286,24 @@ router.post('/credit-cards/pay-bill', authenticate, async (req: AuthRequest, res
 // ================= TRANSACTIONS (CRUD & LEDGER) ================= //
 
 router.get('/transactions', authenticate, (req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const db = getDb();
-  let txs = db.transactions.filter(t => isOwner(t.userId, req.user!.id));
+  let txs = db.transactions.filter(t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any));
 
-  const { search, category, paymentMethod, type, startDate, endDate } = req.query;
+  const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
+
+  if (month && typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
+    const parsed = parseMonthYear(month.trim());
+    const bounds = getMonthBounds(parsed.year, parsed.month);
+    txs = txs.filter(t => isDateInRange(t.date, bounds.startDate, bounds.endDate));
+  } else if (year && /^\d{4}$/.test(String(year).trim())) {
+    const yBounds = getYearBounds(parseInt(String(year).trim(), 10));
+    txs = txs.filter(t => isDateInRange(t.date, yBounds.startDate, yBounds.endDate));
+  }
 
   if (search) {
     const q = (search as string).toLowerCase();
-    txs = txs.filter(t => t.description.toLowerCase().includes(q) || t.subCategory.toLowerCase().includes(q));
+    txs = txs.filter(t => (t.description || '').toLowerCase().includes(q) || (t.subCategory || '').toLowerCase().includes(q));
   }
   if (category) {
     txs = txs.filter(t => t.mainCategory === category);
@@ -1383,11 +1314,10 @@ router.get('/transactions', authenticate, (req: AuthRequest, res: Response) => {
   if (type) {
     txs = txs.filter(t => t.type === type);
   }
-  if (startDate) {
-    txs = txs.filter(t => t.date >= (startDate as string));
-  }
-  if (endDate) {
-    txs = txs.filter(t => t.date <= (endDate as string));
+  if (startDate || endDate) {
+    const startCal = startDate ? String(startDate).slice(0, 10) : '1900-01-01';
+    const endCal = endDate ? String(endDate).slice(0, 10) : '2100-12-31';
+    txs = txs.filter(t => isDateInRange(t.date, startCal, endCal));
   }
 
   txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -1500,7 +1430,7 @@ router.post('/transactions', authenticate, async (req: AuthRequest, res: Respons
     const tx: ITransaction = {
       id: `tx-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       userId: req.user!.id,
-      date: date || new Date().toISOString(),
+      date: normalizeTransactionDate(date),
       type: resolvedType,
       mainCategory: mainCategory || 'Other',
       subCategory: customSubCategory || subCategory || 'General',
@@ -1557,9 +1487,27 @@ router.put('/transactions/:id', authenticate, async (req: AuthRequest, res: Resp
     LedgerService.reverseTransaction(existingTx);
 
     // 2. Build updated transaction object
+    const incomingDate = req.body.date !== undefined ? normalizeTransactionDate(req.body.date) : existingTx.date;
+    const nextMainCategory = req.body.mainCategory ?? existingTx.mainCategory;
+    const nextPaymentMethod = req.body.paymentMethod ?? existingTx.paymentMethod;
+    const requestedType = req.body.type ?? existingTx.type;
+    const nextType =
+      nextMainCategory === 'Investment'
+        ? 'investment_deposit'
+        : nextPaymentMethod === 'Credit Card' && requestedType === 'expense'
+        ? 'credit_card_expense'
+        : nextPaymentMethod !== 'Credit Card' && requestedType === 'credit_card_expense'
+        ? 'expense'
+        : requestedType;
+
     const updatedTx: ITransaction = {
       ...existingTx,
       ...req.body,
+      date: incomingDate,
+      type: nextType,
+      mainCategory: nextMainCategory,
+      paymentMethod: nextPaymentMethod,
+      amountInPaise: req.body.amountInPaise !== undefined ? Math.round(Number(req.body.amountInPaise)) : existingTx.amountInPaise,
       id: existingTx.id,
       userId: existingTx.userId
     };
@@ -1570,16 +1518,19 @@ router.put('/transactions/:id', authenticate, async (req: AuthRequest, res: Resp
     saveDatabase();
 
     await persistTransaction(updatedTx);
-    if (updatedTx.creditCardId) {
-      const card = db.creditCards.find(c => c.id === updatedTx.creditCardId);
+    const affectedCardIds = new Set([existingTx.creditCardId, updatedTx.creditCardId].filter(Boolean) as string[]);
+    for (const cid of affectedCardIds) {
+      const card = db.creditCards.find(c => c.id === cid);
       if (card) await persistCreditCard(card);
     }
-    if (updatedTx.sourceAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === updatedTx.sourceAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (updatedTx.destinationAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === updatedTx.destinationAccountId);
+    const affectedBankIds = new Set([
+      existingTx.sourceAccountId,
+      existingTx.destinationAccountId,
+      updatedTx.sourceAccountId,
+      updatedTx.destinationAccountId
+    ].filter(Boolean) as string[]);
+    for (const bid of affectedBankIds) {
+      const bank = db.bankAccounts.find(b => b.id === bid);
       if (bank) await persistBankAccount(bank);
     }
     if (
@@ -1661,126 +1612,20 @@ router.get('/transactions/export/csv', authenticate, (req: AuthRequest, res: Res
 
 // ================= BUDGET ALLOCATION ================= //
 
-router.get('/budget', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const userId = req.user!.id;
-  const now = new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const targetMonthYear = (req.query.month as string) || currentMonthYear;
-
-  const user = db.users.find(u => isOwner(u.id, userId));
-  const userDefaultBudget = user?.monthlyBudgetInPaise || 4000000;
-
-  let allocation = db.budgetAllocations.find(b => isOwner(b.userId, userId) && b.monthYear === targetMonthYear);
-  if (!allocation) {
-    allocation = {
-      id: `budget-${userId}-${targetMonthYear}`,
-      userId,
-      monthYear: targetMonthYear,
-      totalBudgetInPaise: userDefaultBudget,
-      essentialBudgetInPaise: 1800000,
-      funBudgetInPaise: 400000,
-      investmentBudgetInPaise: 800000,
-      emergencyBudgetInPaise: 500000,
-      savingsBudgetInPaise: 500000,
-      carryForwardEnabled: false
-    };
-    db.budgetAllocations.push(allocation);
-    saveDatabase();
-  } else if (!allocation.totalBudgetInPaise) {
-    allocation.totalBudgetInPaise = userDefaultBudget;
+router.get('/budget', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const report = await getBudgetReport(
+      req.user!.id,
+      req.query.month,
+      req.query.year,
+      req.query.monthNum
+    );
+    return res.json(report);
+  } catch (err: any) {
+    console.error('Budget fetch error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to fetch budget allocation' });
   }
-
-  // Calculate actual spending in categories for target month
-  const monthTxs = db.transactions.filter(t => isOwner(t.userId, userId) && t.date.startsWith(targetMonthYear));
-
-  const essentialSpentPaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Essential')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const funSpentPaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Fun')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const investmentSpentPaise = monthTxs
-    .filter(t => t.type === 'investment_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const emergencySpentPaise = monthTxs
-    .filter(t => t.type === 'emergency_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const savingsSpentPaise = monthTxs
-    .filter(t => t.type === 'savings_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const totalBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
-  const totalPlannedAllocationPaise =
-    allocation.essentialBudgetInPaise +
-    allocation.funBudgetInPaise +
-    allocation.investmentBudgetInPaise +
-    allocation.emergencyBudgetInPaise +
-    allocation.savingsBudgetInPaise;
-
-  const unallocatedBudgetPaise = totalBudgetPaise - totalPlannedAllocationPaise;
-  const eligibleExpensesPaise = essentialSpentPaise + funSpentPaise;
-  const remainingBudgetPaise = totalBudgetPaise - eligibleExpensesPaise;
-  const budgetUtilizationPercent = totalBudgetPaise > 0 ? Math.round((eligibleExpensesPaise / totalBudgetPaise) * 100) : 0;
-
-  const monthlyInflowPaise = monthTxs
-    .filter(t => t.type === 'income')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const unallocatedCushionPaise = monthlyInflowPaise - totalPlannedAllocationPaise;
-
-  res.json({
-    allocation,
-    selectedMonthYear: targetMonthYear,
-    totalBudgetPaise,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    isOverAllocated: totalPlannedAllocationPaise > totalBudgetPaise,
-    shortfallPaise: Math.max(0, totalPlannedAllocationPaise - totalBudgetPaise),
-    eligibleExpensesPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    monthlyInflowPaise,
-    unallocatedCushionPaise,
-    actuals: {
-      Essential: {
-        budgetPaise: allocation.essentialBudgetInPaise,
-        spentPaise: essentialSpentPaise,
-        remainingPaise: Math.max(0, allocation.essentialBudgetInPaise - essentialSpentPaise),
-        utilizationPercent: allocation.essentialBudgetInPaise > 0 ? Math.round((essentialSpentPaise / allocation.essentialBudgetInPaise) * 100) : 0,
-        exceededPaise: Math.max(0, essentialSpentPaise - allocation.essentialBudgetInPaise)
-      },
-      Fun: {
-        budgetPaise: allocation.funBudgetInPaise,
-        spentPaise: funSpentPaise,
-        remainingPaise: Math.max(0, allocation.funBudgetInPaise - funSpentPaise),
-        utilizationPercent: allocation.funBudgetInPaise > 0 ? Math.round((funSpentPaise / allocation.funBudgetInPaise) * 100) : 0,
-        exceededPaise: Math.max(0, funSpentPaise - allocation.funBudgetInPaise)
-      },
-      Investment: {
-        budgetPaise: allocation.investmentBudgetInPaise,
-        spentPaise: investmentSpentPaise,
-        remainingPaise: Math.max(0, allocation.investmentBudgetInPaise - investmentSpentPaise),
-        utilizationPercent: allocation.investmentBudgetInPaise > 0 ? Math.round((investmentSpentPaise / allocation.investmentBudgetInPaise) * 100) : 0
-      },
-      EmergencyFund: {
-        budgetPaise: allocation.emergencyBudgetInPaise,
-        spentPaise: emergencySpentPaise,
-        remainingPaise: Math.max(0, allocation.emergencyBudgetInPaise - emergencySpentPaise),
-        utilizationPercent: allocation.emergencyBudgetInPaise > 0 ? Math.round((emergencySpentPaise / allocation.emergencyBudgetInPaise) * 100) : 0
-      },
-      Savings: {
-        budgetPaise: allocation.savingsBudgetInPaise,
-        spentPaise: savingsSpentPaise,
-        remainingPaise: Math.max(0, allocation.savingsBudgetInPaise - savingsSpentPaise),
-        utilizationPercent: allocation.savingsBudgetInPaise > 0 ? Math.round((savingsSpentPaise / allocation.savingsBudgetInPaise) * 100) : 0
-      }
-    }
-  });
 });
 
 router.post('/budget', authenticate, async (req: AuthRequest, res: Response) => {
@@ -1880,7 +1725,7 @@ router.post('/budget/total', authenticate, async (req: AuthRequest, res: Respons
     allocation.totalBudgetInPaise = numBudget;
   }
 
-  const user = db.users.find(u => u.id === userId);
+  const user = db.users.find(u => isOwner(u.id, userId));
   if (user) {
     user.monthlyBudgetInPaise = numBudget;
     await persistUser(user);
@@ -1889,95 +1734,10 @@ router.post('/budget/total', authenticate, async (req: AuthRequest, res: Respons
   saveDatabase();
   await persistBudgetAllocation(allocation);
 
-  // Recalculate metrics for target month
-  const monthTxs = db.transactions.filter(t => isOwner(t.userId, userId) && t.date.startsWith(targetMonthYear));
-
-  const essentialSpentPaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Essential')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const funSpentPaise = monthTxs
-    .filter(t => (t.type === 'expense' || t.type === 'credit_card_expense') && t.mainCategory === 'Fun')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const investmentSpentPaise = monthTxs
-    .filter(t => t.type === 'investment_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const emergencySpentPaise = monthTxs
-    .filter(t => t.type === 'emergency_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const savingsSpentPaise = monthTxs
-    .filter(t => t.type === 'savings_deposit')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const totalPlannedAllocationPaise =
-    allocation.essentialBudgetInPaise +
-    allocation.funBudgetInPaise +
-    allocation.investmentBudgetInPaise +
-    allocation.emergencyBudgetInPaise +
-    allocation.savingsBudgetInPaise;
-
-  const unallocatedBudgetPaise = numBudget - totalPlannedAllocationPaise;
-  const eligibleExpensesPaise = essentialSpentPaise + funSpentPaise;
-  const remainingBudgetPaise = numBudget - eligibleExpensesPaise;
-  const budgetUtilizationPercent = numBudget > 0 ? Math.round((eligibleExpensesPaise / numBudget) * 100) : 0;
-
-  const monthlyInflowPaise = monthTxs
-    .filter(t => t.type === 'income')
-    .reduce((sum, t) => sum + t.amountInPaise, 0);
-
-  const unallocatedCushionPaise = monthlyInflowPaise - totalPlannedAllocationPaise;
-
+  const report = await getBudgetReport(userId, targetMonthYear);
   return res.json({
     message: 'Total monthly budget updated successfully',
-    allocation,
-    selectedMonthYear: targetMonthYear,
-    totalBudgetPaise: numBudget,
-    totalPlannedAllocationPaise,
-    unallocatedBudgetPaise,
-    isOverAllocated: totalPlannedAllocationPaise > numBudget,
-    shortfallPaise: Math.max(0, totalPlannedAllocationPaise - numBudget),
-    eligibleExpensesPaise,
-    remainingBudgetPaise,
-    budgetUtilizationPercent,
-    monthlyInflowPaise,
-    unallocatedCushionPaise,
-    actuals: {
-      Essential: {
-        budgetPaise: allocation.essentialBudgetInPaise,
-        spentPaise: essentialSpentPaise,
-        remainingPaise: Math.max(0, allocation.essentialBudgetInPaise - essentialSpentPaise),
-        utilizationPercent: allocation.essentialBudgetInPaise > 0 ? Math.round((essentialSpentPaise / allocation.essentialBudgetInPaise) * 100) : 0,
-        exceededPaise: Math.max(0, essentialSpentPaise - allocation.essentialBudgetInPaise)
-      },
-      Fun: {
-        budgetPaise: allocation.funBudgetInPaise,
-        spentPaise: funSpentPaise,
-        remainingPaise: Math.max(0, allocation.funBudgetInPaise - funSpentPaise),
-        utilizationPercent: allocation.funBudgetInPaise > 0 ? Math.round((funSpentPaise / allocation.funBudgetInPaise) * 100) : 0,
-        exceededPaise: Math.max(0, funSpentPaise - allocation.funBudgetInPaise)
-      },
-      Investment: {
-        budgetPaise: allocation.investmentBudgetInPaise,
-        spentPaise: investmentSpentPaise,
-        remainingPaise: Math.max(0, allocation.investmentBudgetInPaise - investmentSpentPaise),
-        utilizationPercent: allocation.investmentBudgetInPaise > 0 ? Math.round((investmentSpentPaise / allocation.investmentBudgetInPaise) * 100) : 0
-      },
-      EmergencyFund: {
-        budgetPaise: allocation.emergencyBudgetInPaise,
-        spentPaise: emergencySpentPaise,
-        remainingPaise: Math.max(0, allocation.emergencyBudgetInPaise - emergencySpentPaise),
-        utilizationPercent: allocation.emergencyBudgetInPaise > 0 ? Math.round((emergencySpentPaise / allocation.emergencyBudgetInPaise) * 100) : 0
-      },
-      Savings: {
-        budgetPaise: allocation.savingsBudgetInPaise,
-        spentPaise: savingsSpentPaise,
-        remainingPaise: Math.max(0, allocation.savingsBudgetInPaise - savingsSpentPaise),
-        utilizationPercent: allocation.savingsBudgetInPaise > 0 ? Math.round((savingsSpentPaise / allocation.savingsBudgetInPaise) * 100) : 0
-      }
-    }
+    ...report
   });
 });
 

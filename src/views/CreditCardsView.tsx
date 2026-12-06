@@ -1,11 +1,22 @@
-import React, { useState } from 'react';
-import { CreditCard, Plus, CheckCircle2, ShieldCheck, AlertCircle, ArrowUpRight, RotateCcw, Trash2, Sliders, X } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { CreditCard, Plus, CheckCircle2, ShieldCheck, AlertCircle, ArrowUpRight, RotateCcw, Trash2, Sliders, X, BarChart3 } from 'lucide-react';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer
+} from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
 import { api, formatINR } from '../services/api';
 import { ICreditCard } from '../types';
+import { formatMonthYearLabel } from '../utils/dateUtils';
 
 export const CreditCardsView: React.FC = () => {
-  const { creditCards, refreshAll, setIsPayBillOpen, setSelectedCardForBill } = useFinancial();
+  const { creditCards, analyticsData, selectedMonthYear, refreshAll, setIsPayBillOpen, setSelectedCardForBill } = useFinancial();
 
   const [isAddCardOpen, setIsAddCardOpen] = useState(false);
   const [cardToClose, setCardToClose] = useState<ICreditCard | null>(null);
@@ -117,6 +128,24 @@ export const CreditCardsView: React.FC = () => {
   const totalLimitPaise = activeCards.reduce((sum, c) => sum + c.creditLimitInPaise, 0);
   const totalAvailablePaise = activeCards.reduce((sum, c) => sum + Math.max(0, c.availableCreditInPaise), 0);
 
+  const ccChartData = useMemo(() => {
+    const analyticsCards = analyticsData?.creditCardAnalytics?.cards;
+    if (analyticsCards && analyticsCards.length > 0) {
+      return analyticsCards.map(c => ({
+        name: `${c.cardName} (••${c.lastFourDigits})`,
+        Outstanding: c.outstandingBalanceInPaise / 100,
+        Available: c.availableCreditInPaise / 100,
+        MonthSpend: c.periodSpendPaise / 100
+      }));
+    }
+    return activeCards.map(c => ({
+      name: `${c.cardName} (••${c.lastFourDigits})`,
+      Outstanding: c.outstandingBalanceInPaise / 100,
+      Available: Math.max(0, c.availableCreditInPaise) / 100,
+      MonthSpend: 0
+    }));
+  }, [analyticsData, activeCards]);
+
   return (
     <div className="p-4 lg:p-8 space-y-6 max-w-7xl mx-auto">
       {/* Header */}
@@ -184,6 +213,35 @@ export const CreditCardsView: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {/* Credit Card Utilization & Monthly Spend Chart */}
+      {ccChartData.length > 0 && (
+        <div key={`cc-chart-${selectedMonthYear}`} className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-red-500" />
+              Credit Card Limit Utilization &amp; {formatMonthYearLabel(selectedMonthYear)} Spend
+            </h3>
+            <span className="text-xs font-mono text-slate-500">
+              Month Spend: {formatINR(analyticsData?.creditCardAnalytics?.periodSpendPaise || 0)}
+            </span>
+          </div>
+          <div className="h-56 min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={210}>
+              <BarChart data={ccChartData}>
+                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                <YAxis tickFormatter={v => (v >= 1000 ? `₹${Math.round(v / 1000)}k` : `₹${v}`)} tick={{ fontSize: 11 }} />
+                <Tooltip formatter={(value: any) => [`₹${Number(value).toLocaleString('en-IN')}`, '']} />
+                <Legend />
+                <Bar dataKey="Outstanding" fill="#dc2626" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                <Bar dataKey="Available" fill="#16a34a" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                <Bar dataKey="MonthSpend" name="Month Spend" fill="#f59e0b" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
 
       {/* Card List - Active */}
       <div>

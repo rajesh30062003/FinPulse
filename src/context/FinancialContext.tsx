@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   IDashboardSummary,
+  IAnalyticsOverview,
   IBankAccount,
   ICashWallet,
   ICreditCard,
@@ -12,9 +13,19 @@ import {
 } from '../types';
 import { api } from '../services/api';
 import { useAuth } from './AuthContext';
+import {
+  getCurrentMonthYear,
+  isValidMonthYear,
+  parseMonthYear,
+  shiftMonthYear,
+  formatMonthYearParts
+} from '../utils/dateUtils';
+
+export type AnalyticsPeriod = 'monthly' | 'weekly' | 'yearly';
 
 interface FinancialContextType {
   summary: IDashboardSummary | null;
+  analyticsData: IAnalyticsOverview | null;
   accounts: IBankAccount[];
   cash: ICashWallet | null;
   creditCards: ICreditCard[];
@@ -28,10 +39,28 @@ interface FinancialContextType {
   unreadNotificationsCount: number;
   activeTab: string;
   setActiveTab: (tab: string) => void;
+
+  // Global Month / Year / Period synchronization
+  selectedMonthYear: string;
+  selectedYear: number;
+  selectedMonth: number;
+  loadedMonthYear: string | null;
+  analyticsPeriod: AnalyticsPeriod;
+  setAnalyticsPeriod: (period: AnalyticsPeriod) => void;
+  setSelectedMonthYear: (monthYear: string) => void;
+  setMonthAndYear: (year: number, month: number) => void;
+  goToPrevMonth: () => void;
+  goToNextMonth: () => void;
+  goToCurrentMonth: () => void;
+  isMonthLoading: boolean;
+
+  // Modals
   isAddTxOpen: boolean;
   setIsAddTxOpen: (open: boolean) => void;
   addTxDefaultType?: string;
   setAddTxDefaultType: (type?: string) => void;
+  editingTransaction: ITransaction | null;
+  setEditingTransaction: (tx: ITransaction | null) => void;
   isPayBillOpen: boolean;
   setIsPayBillOpen: (open: boolean) => void;
   selectedCardForBill: ICreditCard | null;
@@ -40,6 +69,7 @@ interface FinancialContextType {
   setIsScenarioModalOpen: (open: boolean) => void;
   isAuthModalOpen: boolean;
   setIsAuthModalOpen: (open: boolean) => void;
+
   refreshAll: () => Promise<void>;
   clearFinancialData: () => void;
   isLoading: boolean;
@@ -48,10 +78,26 @@ interface FinancialContextType {
 
 const FinancialContext = createContext<FinancialContextType | undefined>(undefined);
 
+function getInitialMonthYear(): string {
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get('month');
+    if (isValidMonthYear(fromUrl)) {
+      return fromUrl.trim();
+    }
+  }
+  return getCurrentMonthYear();
+}
+
 export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { sessionState, isAuthenticated } = useAuth();
 
+  const [selectedMonthYear, setSelectedMonthYearState] = useState<string>(getInitialMonthYear);
+  const [analyticsPeriod, setAnalyticsPeriod] = useState<AnalyticsPeriod>('monthly');
+  const [loadedMonthYear, setLoadedMonthYear] = useState<string | null>(null);
+
   const [summary, setSummary] = useState<IDashboardSummary | null>(null);
+  const [analyticsData, setAnalyticsData] = useState<IAnalyticsOverview | null>(null);
   const [accounts, setAccounts] = useState<IBankAccount[]>([]);
   const [cash, setCash] = useState<ICashWallet | null>(null);
   const [creditCards, setCreditCards] = useState<ICreditCard[]>([]);
@@ -65,18 +111,81 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isLoading, setIsLoading] = useState(false);
+  const [isMonthLoading, setIsMonthLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
   // Modals
   const [isAddTxOpen, setIsAddTxOpen] = useState(false);
   const [addTxDefaultType, setAddTxDefaultType] = useState<string | undefined>(undefined);
+  const [editingTransaction, setEditingTransaction] = useState<ITransaction | null>(null);
   const [isPayBillOpen, setIsPayBillOpen] = useState(false);
   const [selectedCardForBill, setSelectedCardForBill] = useState<ICreditCard | null>(null);
   const [isScenarioModalOpen, setIsScenarioModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
+  // Request sequencing & cancellation refs to prevent race conditions during rapid month switching
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const { year: selectedYear, month: selectedMonth } = useMemo(
+    () => parseMonthYear(selectedMonthYear),
+    [selectedMonthYear]
+  );
+
+  const setSelectedMonthYear = useCallback((monthYear: string) => {
+    const parsed = parseMonthYear(monthYear);
+    setSelectedMonthYearState(parsed.monthYear);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('month', parsed.monthYear);
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, []);
+
+  const setMonthAndYear = useCallback(
+    (year: number, month: number) => {
+      setSelectedMonthYear(formatMonthYearParts(year, month));
+    },
+    [setSelectedMonthYear]
+  );
+
+  const goToPrevMonth = useCallback(() => {
+    setSelectedMonthYearState(prev => {
+      const next = shiftMonthYear(prev, -1);
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        url.searchParams.set('month', next);
+        window.history.replaceState({}, '', url.toString());
+      }
+      return next;
+    });
+  }, []);
+
+  const goToNextMonth = useCallback(() => {
+    setSelectedMonthYearState(prev => {
+      const next = shiftMonthYear(prev, 1);
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        url.searchParams.set('month', next);
+        window.history.replaceState({}, '', url.toString());
+      }
+      return next;
+    });
+  }, []);
+
+  const goToCurrentMonth = useCallback(() => {
+    setSelectedMonthYear(getCurrentMonthYear());
+  }, [setSelectedMonthYear]);
+
   const clearFinancialData = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    requestSeqRef.current++;
     setSummary(null);
+    setAnalyticsData(null);
+    setLoadedMonthYear(null);
     setAccounts([]);
     setCash(null);
     setCreditCards([]);
@@ -89,6 +198,8 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setNotifications([]);
     setUnreadNotificationsCount(0);
     setFetchError(null);
+    setIsLoading(false);
+    setIsMonthLoading(false);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -97,22 +208,43 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return;
     }
 
+    // Abort any older in-flight fetch so slower earlier responses cannot overwrite newer months
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++requestSeqRef.current;
+    const targetMonth = selectedMonthYear;
+    const targetPeriod = analyticsPeriod;
+
     try {
       setIsLoading(true);
+      setIsMonthLoading(true);
       let errorOccurred = false;
+      let monthScopedError = false;
 
-      const safeFetch = async <T,>(fn: () => Promise<T>, name: string): Promise<T | null> => {
+      const safeFetch = async <T,>(
+        fn: () => Promise<T>,
+        name: string,
+        isMonthScoped = false
+      ): Promise<T | null> => {
         try {
           return await fn();
         } catch (err: any) {
+          if (err?.name === 'AbortError' || controller.signal.aborted) {
+            return null;
+          }
           console.error(`Failed to fetch ${name}:`, err);
           errorOccurred = true;
+          if (isMonthScoped) monthScopedError = true;
           return null;
         }
       };
 
       const [
         sumData,
+        analyticsRes,
         accData,
         cashData,
         ccData,
@@ -124,12 +256,17 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         saveData,
         notifData
       ] = await Promise.all([
-        safeFetch(() => api.getDashboardSummary(), 'dashboard summary'),
+        safeFetch(() => api.getDashboardSummary(targetMonth, controller.signal), 'dashboard summary', true),
+        safeFetch(
+          () => api.getAnalyticsOverview({ month: targetMonth, period: targetPeriod }, controller.signal),
+          'analytics overview',
+          true
+        ),
         safeFetch(() => api.getAccounts(), 'bank accounts'),
         safeFetch(() => api.getCash(), 'cash wallet'),
         safeFetch(() => api.getCreditCards(), 'credit cards'),
-        safeFetch(() => api.getTransactions(), 'transactions'),
-        safeFetch(() => api.getBudget(), 'budget'),
+        safeFetch(() => api.getTransactions(undefined, controller.signal), 'transactions'),
+        safeFetch(() => api.getBudget(targetMonth, controller.signal), 'budget', true),
         safeFetch(() => api.getInvestments(), 'investments'),
         safeFetch(() => api.getFixedDeposits(), 'fixed deposits'),
         safeFetch(() => api.getEmergencyFund(), 'emergency fund'),
@@ -137,15 +274,19 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         safeFetch(() => api.getNotifications(), 'notifications')
       ]);
 
+      // Ignore stale or aborted responses
+      if (reqId !== requestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+
       if (errorOccurred) {
-        setFetchError('Some financial services could not be reached. Retaining existing records.');
+        setFetchError('Some financial services could not be reached. Please retry or check your connection.');
       } else {
         setFetchError(null);
       }
 
-      // CRITICAL: Only update state if data was successfully fetched (not null)!
-      // Do NOT convert failed API calls or database errors into empty arrays!
       if (sumData !== null) setSummary(sumData);
+      if (analyticsRes !== null) setAnalyticsData(analyticsRes);
       if (accData !== null) setAccounts(accData);
       if (cashData !== null) setCash(cashData);
       if (ccData !== null) setCreditCards(ccData);
@@ -159,15 +300,27 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setNotifications(notifData.notifications || []);
         setUnreadNotificationsCount(notifData.unreadCount || 0);
       }
-    } catch (err) {
-      console.error('Error fetching financial datasets:', err);
-      setFetchError('An unexpected error occurred while synchronizing financial records.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [isAuthenticated, clearFinancialData]);
 
-  // Sync state when session state changes
+      if (!monthScopedError && (sumData !== null || analyticsRes !== null || bgData !== null)) {
+        setLoadedMonthYear(targetMonth);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
+      console.error('Error fetching financial datasets:', err);
+      if (reqId === requestSeqRef.current) {
+        setFetchError('An unexpected error occurred while synchronizing financial records.');
+      }
+    } finally {
+      if (reqId === requestSeqRef.current) {
+        setIsLoading(false);
+        setIsMonthLoading(false);
+      }
+    }
+  }, [isAuthenticated, selectedMonthYear, analyticsPeriod, clearFinancialData]);
+
+  // Sync state when session state, selected month/year, or analytics period changes
   useEffect(() => {
     if (sessionState === 'authenticated') {
       refreshAll();
@@ -176,10 +329,19 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [sessionState, refreshAll, clearFinancialData]);
 
+  useEffect(() => {
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, []);
+
   return (
     <FinancialContext.Provider
       value={{
         summary,
+        analyticsData,
         accounts,
         cash,
         creditCards,
@@ -193,10 +355,24 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         unreadNotificationsCount,
         activeTab,
         setActiveTab,
+        selectedMonthYear,
+        selectedYear,
+        selectedMonth,
+        loadedMonthYear,
+        analyticsPeriod,
+        setAnalyticsPeriod,
+        setSelectedMonthYear,
+        setMonthAndYear,
+        goToPrevMonth,
+        goToNextMonth,
+        goToCurrentMonth,
+        isMonthLoading,
         isAddTxOpen,
         setIsAddTxOpen,
         addTxDefaultType,
         setAddTxDefaultType,
+        editingTransaction,
+        setEditingTransaction,
         isPayBillOpen,
         setIsPayBillOpen,
         selectedCardForBill,

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Wallet, ArrowDownRight, ArrowUpRight, RotateCcw, CheckCircle2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { api, formatINR } from '../services/api';
+import { formatDisplayDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
 
 export const CashManagementView: React.FC = () => {
   const { cash, accounts, refreshAll, transactions } = useFinancial();
@@ -33,7 +34,7 @@ export const CashManagementView: React.FC = () => {
         paymentMethod: 'Bank Account',
         sourceAccountId: bankId,
         description: 'ATM / Branch cash withdrawal',
-        date: new Date().toISOString()
+        date: toNoonUtcIso(getLocalDateString())
       });
       await refreshAll();
       setIsWithdrawOpen(false);
@@ -58,7 +59,7 @@ export const CashManagementView: React.FC = () => {
         paymentMethod: 'Cash',
         destinationAccountId: bankId,
         description: 'Branch cash deposit into account',
-        date: new Date().toISOString()
+        date: toNoonUtcIso(getLocalDateString())
       });
       await refreshAll();
       setIsDepositOpen(false);
@@ -195,7 +196,7 @@ export const CashManagementView: React.FC = () => {
                   return (
                     <tr key={t.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
                       <td className="py-2.5 font-mono text-slate-400">
-                        {new Date(t.date).toLocaleDateString()}
+                        {formatDisplayDate(t.date)}
                       </td>
                       <td className="py-2.5 text-slate-700 dark:text-slate-300 font-medium capitalize">
                         {t.type.replace('_', ' ')}

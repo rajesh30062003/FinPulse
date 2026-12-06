@@ -95,6 +95,7 @@ export interface ITransaction {
   description: string;
   notes?: string;
   status: 'Completed' | 'Pending' | 'Reversed';
+  isDeleted?: boolean;
   createdAt: string;
 }
 
@@ -204,12 +205,21 @@ export interface IEmailLog {
 }
 
 export interface IDashboardSummary {
+  selectedMonthYear?: string;
+  year?: number;
+  month?: number;
+  monthTransactionCount?: number;
   totalAvailableMoneyPaise: number;
   totalBankPaise: number;
   totalCashPaise: number;
   totalCCOutstandingPaise: number;
+  totalAvailableCreditPaise?: number;
+  totalCreditLimitPaise?: number;
+  activeBankCount?: number;
+  activeCardCount?: number;
   totalMonthlyIncomePaise: number;
   totalMonthlyExpensesPaise: number;
+  totalMonthlyInvestmentDepositsPaise?: number;
   totalInvestedPaise: number;
   totalCurrentInvestmentsPaise: number;
   emergencyFundBalancePaise: number;
@@ -242,5 +252,145 @@ export interface IDashboardSummary {
     essentialPaise: number;
     funPaise: number;
     otherPaise: number;
+  };
+}
+
+export interface IAnalyticsOverview {
+  selectedMonthYear: string;
+  year: number;
+  month: number;
+  period: 'monthly' | 'weekly' | 'yearly';
+  dateRange: {
+    startDate: string;
+    endDate: string;
+    daysInMonth: number;
+  };
+  summary: {
+    totalIncomePaise: number;
+    totalExpensePaise: number;
+    netSurplusPaise: number;
+    savingsRatePercent: number;
+    transactionCount: number;
+    incomeCount: number;
+    expenseCount: number;
+    investmentDepositPaise: number;
+    ccSpendPaise: number;
+    ccPaymentPaise: number;
+    transferPaise: number;
+  };
+  expenseByMainCategory: Array<{
+    category: string;
+    amountInPaise: number;
+    count: number;
+    percentage: number;
+  }>;
+  expenseBySubCategory: Array<{
+    mainCategory: string;
+    subCategory: string;
+    amountInPaise: number;
+    count: number;
+    percentage: number;
+  }>;
+  incomeBySource: Array<{
+    source: string;
+    amountInPaise: number;
+    count: number;
+    percentage: number;
+  }>;
+  paymentMethodBreakdown: Array<{
+    method: string;
+    amountInPaise: number;
+    count: number;
+    percentage: number;
+  }>;
+  spendingTimeline: Array<{
+    label: string;
+    date: string;
+    expensePaise: number;
+    incomePaise: number;
+  }>;
+  yearlyMonthlySeries: Array<{
+    month: number;
+    monthYear: string;
+    label: string;
+    incomePaise: number;
+    expensePaise: number;
+    investmentPaise: number;
+    netPaise: number;
+    txCount: number;
+    isSelectedMonth: boolean;
+  }>;
+  budgetAnalytics: {
+    selectedMonthYear: string;
+    totalBudgetPaise: number;
+    totalPlannedAllocationPaise: number;
+    eligibleExpensesPaise: number;
+    remainingBudgetPaise: number;
+    exceededPaise: number;
+    utilizationPercent: number;
+    buckets: Array<{
+      category: string;
+      budgetPaise: number;
+      actualPaise: number;
+      remainingPaise: number;
+      utilizationPercent: number;
+    }>;
+  };
+  creditCardAnalytics: {
+    cards: Array<{
+      cardId: string;
+      cardName: string;
+      bankName: string;
+      lastFourDigits: string;
+      isActive: boolean;
+      creditLimitInPaise: number;
+      outstandingBalanceInPaise: number;
+      availableCreditInPaise: number;
+      utilizationPercent: number;
+      periodSpendPaise: number;
+      periodPaymentPaise: number;
+    }>;
+    activeCount: number;
+    totalLimitPaise: number;
+    totalOutstandingPaise: number;
+    totalAvailablePaise: number;
+    periodSpendPaise: number;
+    periodPaymentPaise: number;
+  };
+  investmentAnalytics: {
+    byType: Array<{
+      type: string;
+      investedInPaise: number;
+      currentValueInPaise: number;
+      gainLossInPaise: number;
+      returnPercentage: number;
+      count: number;
+    }>;
+    holdingsCount: number;
+    totalInvestedInPaise: number;
+    totalCurrentValueInPaise: number;
+    totalGainLossInPaise: number;
+    returnPercentage: number;
+    periodInvestmentDepositPaise: number;
+    fixedDeposits: {
+      count: number;
+      totalPrincipalPaise: number;
+      totalMaturityPaise: number;
+    };
+  };
+  accountBalanceAnalytics: {
+    holdings: Array<{
+      id: string;
+      name: string;
+      fullName: string;
+      accountType: string;
+      balanceInPaise: number;
+      periodInflowPaise: number;
+      periodOutflowPaise: number;
+    }>;
+    activeBankCount: number;
+    totalBankPaise: number;
+    totalCashPaise: number;
+    totalLiquidPaise: number;
   };
 }
