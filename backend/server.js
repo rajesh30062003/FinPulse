@@ -378,6 +378,15 @@ async function initDatabase() {
       }
     }
     await runIdempotentMigrations();
+    if (memoryDb.transactions && memoryDb.transactions.length > 0) {
+      const seenTxIds = /* @__PURE__ */ new Set();
+      memoryDb.transactions = memoryDb.transactions.filter((t) => {
+        if (!t?.id) return true;
+        if (seenTxIds.has(t.id)) return false;
+        seenTxIds.add(t.id);
+        return true;
+      });
+    }
     if (!memoryDb.users || memoryDb.users.length === 0) {
       await seedDemoUserAndScenarios();
     } else {
@@ -1801,7 +1810,8 @@ function parseMonthYear(monthParam, yearParam, monthNumParam) {
     }
   }
   const parsedYear = yearParam !== void 0 ? parseInt(String(yearParam), 10) : NaN;
-  const parsedMonth = monthNumParam !== void 0 ? parseInt(String(monthNumParam), 10) : NaN;
+  const rawMonthCandidate = monthNumParam !== void 0 ? monthNumParam : monthParam;
+  const parsedMonth = rawMonthCandidate !== void 0 ? parseInt(String(rawMonthCandidate), 10) : NaN;
   if (!isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 && !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
     return {
       year: parsedYear,
@@ -1884,24 +1894,59 @@ function normalizeTransactionDate(dateInput) {
 
 // backend/services/analyticsService.ts
 var NON_ORDINARY_EXPENSE_CATEGORIES = /* @__PURE__ */ new Set([
-  "Investment",
-  "Transfer",
-  "Liability Settlement",
-  "Emergency Fund",
-  "Savings"
+  "investment",
+  "transfer",
+  "liability settlement",
+  "emergency fund",
+  "savings"
+]);
+var NON_ORDINARY_EXPENSE_SUBCATEGORIES = /* @__PURE__ */ new Set([
+  "credit card bill payment",
+  "bank to bank transfer",
+  "emergency fund deposit",
+  "emergency cushion deposit",
+  "emergency cushion withdrawal",
+  "savings contribution"
 ]);
 function isActiveTransaction(tx) {
-  return tx.status !== "Reversed" && tx.isDeleted !== true;
+  const statusNorm = String(tx.status || "").trim().toLowerCase();
+  return statusNorm !== "reversed" && tx.isDeleted !== true;
 }
 function isOrdinaryExpenseTransaction(tx) {
   if (!isActiveTransaction(tx)) return false;
   if (tx.type !== "expense" && tx.type !== "credit_card_expense") return false;
-  if (tx.mainCategory && NON_ORDINARY_EXPENSE_CATEGORIES.has(tx.mainCategory)) return false;
+  const amount = Number(tx.amountInPaise);
+  if (!Number.isFinite(amount) || amount <= 0) return false;
+  const mainNorm = String(tx.mainCategory || "").trim().toLowerCase();
+  if (mainNorm && NON_ORDINARY_EXPENSE_CATEGORIES.has(mainNorm)) return false;
+  const subNorm = String(tx.subCategory || "").trim().toLowerCase();
+  if (subNorm && NON_ORDINARY_EXPENSE_SUBCATEGORIES.has(subNorm)) return false;
   return true;
 }
 function isInvestmentDepositTransaction(tx) {
   if (!isActiveTransaction(tx)) return false;
-  return tx.type === "investment_deposit" || tx.type === "expense" && tx.mainCategory === "Investment";
+  const mainNorm = String(tx.mainCategory || "").trim().toLowerCase();
+  return tx.type === "investment_deposit" || tx.type === "expense" && mainNorm === "investment";
+}
+function deduplicateTransactions(txs) {
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const t of txs) {
+    if (t.id) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+    }
+    result.push(t);
+  }
+  return result;
+}
+function resolveExpenseCategoryLabels(tx) {
+  const rawMain = String(tx.mainCategory || "").trim();
+  const mainCategory = rawMain || "Uncategorized";
+  const rawCustom = String(tx.customSubCategory || "").trim();
+  const rawSub = String(tx.subCategory || "").trim();
+  const subCategory = rawSub && rawSub.toLowerCase() !== "other" ? rawSub : rawCustom || rawSub || (rawMain ? rawMain : "Uncategorized");
+  return { mainCategory, subCategory };
 }
 function isMongoReady() {
   return getMongoStatus().connected && mongoose2.connection.readyState === 1;
@@ -1915,89 +1960,117 @@ async function fetchUserTransactionsInRange(userId, startDate, endDate) {
   if (isMongoReady()) {
     try {
       const ownerFilter = getOwnerFilter(userId);
-      const startIso = startDate;
-      const endIso = `${endDate}T23:59:59.999Z`;
-      const docs = await TransactionModel.find({
-        userId: ownerFilter,
-        status: { $ne: "Reversed" },
-        isDeleted: { $ne: true },
-        date: { $gte: startIso, $lte: endIso }
-      }).sort({ date: -1 }).lean();
-      return docs.map((d) => stripMongoDoc(d));
+      const docs = await TransactionModel.aggregate([
+        {
+          $match: {
+            userId: ownerFilter,
+            isDeleted: { $ne: true },
+            status: { $not: /^reversed$/i }
+          }
+        },
+        {
+          $addFields: {
+            _calDate: { $substrCP: [{ $toString: "$date" }, 0, 10] }
+          }
+        },
+        {
+          $match: {
+            _calDate: { $gte: startDate, $lte: endDate }
+          }
+        },
+        { $sort: { date: -1 } },
+        {
+          $group: {
+            _id: "$id",
+            doc: { $first: "$$ROOT" }
+          }
+        },
+        { $replaceRoot: { newRoot: "$doc" } },
+        { $sort: { date: -1 } }
+      ]);
+      return deduplicateTransactions(docs.map((d) => stripMongoDoc(d)));
     } catch (err) {
       console.warn("[AnalyticsService] MongoDB range query fallback to memoryDb:", err);
     }
   }
   const db = getDb();
-  return db.transactions.filter(
+  const filtered = db.transactions.filter(
     (t) => isOwner(t.userId, userId) && isActiveTransaction(t) && isDateInRange(t.date, startDate, endDate)
   ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  return deduplicateTransactions(filtered);
 }
 async function aggregatePeriodMetrics(userId, startDate, endDate) {
   if (isMongoReady()) {
     try {
       const ownerFilter = getOwnerFilter(userId);
-      const startIso = startDate;
-      const endIso = `${endDate}T23:59:59.999Z`;
       const excludedCategories = Array.from(NON_ORDINARY_EXPENSE_CATEGORIES);
+      const excludedSubcategories = Array.from(NON_ORDINARY_EXPENSE_SUBCATEGORIES);
+      const basePipeline = [
+        {
+          $match: {
+            userId: ownerFilter,
+            isDeleted: { $ne: true },
+            status: { $not: /^reversed$/i }
+          }
+        },
+        {
+          $addFields: {
+            _calDate: { $substrCP: [{ $toString: "$date" }, 0, 10] }
+          }
+        },
+        {
+          $match: {
+            _calDate: { $gte: startDate, $lte: endDate }
+          }
+        },
+        { $sort: { date: -1 } },
+        {
+          $group: {
+            _id: "$id",
+            doc: { $first: "$$ROOT" }
+          }
+        },
+        { $replaceRoot: { newRoot: "$doc" } },
+        {
+          $addFields: {
+            _mainNorm: { $toLower: { $trim: { input: { $ifNull: ["$mainCategory", ""] } } } },
+            _subNorm: { $toLower: { $trim: { input: { $ifNull: ["$subCategory", ""] } } } },
+            _amt: { $cond: [{ $isNumber: "$amountInPaise" }, "$amountInPaise", 0] }
+          }
+        }
+      ];
+      const isOrdinaryExpenseExpr = {
+        $and: [
+          { $in: ["$type", ["expense", "credit_card_expense"]] },
+          { $gt: ["$_amt", 0] },
+          { $not: [{ $in: ["$_mainNorm", excludedCategories] }] },
+          { $not: [{ $in: ["$_subNorm", excludedSubcategories] }] }
+        ]
+      };
       const [aggResult, docs] = await Promise.all([
         TransactionModel.aggregate([
-          {
-            $match: {
-              userId: ownerFilter,
-              status: { $ne: "Reversed" },
-              isDeleted: { $ne: true },
-              date: { $gte: startIso, $lte: endIso }
-            }
-          },
+          ...basePipeline,
           {
             $group: {
               _id: null,
               transactionCount: { $sum: 1 },
               totalIncomePaise: {
-                $sum: { $cond: [{ $eq: ["$type", "income"] }, "$amountInPaise", 0] }
+                $sum: { $cond: [{ $eq: ["$type", "income"] }, "$_amt", 0] }
               },
               incomeCount: {
                 $sum: { $cond: [{ $eq: ["$type", "income"] }, 1, 0] }
               },
               totalExpensePaise: {
-                $sum: {
-                  $cond: [
-                    {
-                      $and: [
-                        { $in: ["$type", ["expense", "credit_card_expense"]] },
-                        { $not: [{ $in: ["$mainCategory", excludedCategories] }] }
-                      ]
-                    },
-                    "$amountInPaise",
-                    0
-                  ]
-                }
+                $sum: { $cond: [isOrdinaryExpenseExpr, "$_amt", 0] }
               },
               expenseCount: {
-                $sum: {
-                  $cond: [
-                    {
-                      $and: [
-                        { $in: ["$type", ["expense", "credit_card_expense"]] },
-                        { $not: [{ $in: ["$mainCategory", excludedCategories] }] }
-                      ]
-                    },
-                    1,
-                    0
-                  ]
-                }
+                $sum: { $cond: [isOrdinaryExpenseExpr, 1, 0] }
               },
               essentialExpensePaise: {
                 $sum: {
                   $cond: [
-                    {
-                      $and: [
-                        { $in: ["$type", ["expense", "credit_card_expense"]] },
-                        { $eq: ["$mainCategory", "Essential"] }
-                      ]
-                    },
-                    "$amountInPaise",
+                    { $and: [isOrdinaryExpenseExpr, { $eq: ["$_mainNorm", "essential"] }] },
+                    "$_amt",
                     0
                   ]
                 }
@@ -2005,13 +2078,8 @@ async function aggregatePeriodMetrics(userId, startDate, endDate) {
               funExpensePaise: {
                 $sum: {
                   $cond: [
-                    {
-                      $and: [
-                        { $in: ["$type", ["expense", "credit_card_expense"]] },
-                        { $eq: ["$mainCategory", "Fun"] }
-                      ]
-                    },
-                    "$amountInPaise",
+                    { $and: [isOrdinaryExpenseExpr, { $eq: ["$_mainNorm", "fun"] }] },
+                    "$_amt",
                     0
                   ]
                 }
@@ -2025,33 +2093,39 @@ async function aggregatePeriodMetrics(userId, startDate, endDate) {
                         {
                           $and: [
                             { $eq: ["$type", "expense"] },
-                            { $eq: ["$mainCategory", "Investment"] }
+                            { $eq: ["$_mainNorm", "investment"] }
                           ]
                         }
                       ]
                     },
-                    "$amountInPaise",
+                    "$_amt",
                     0
                   ]
                 }
               },
               emergencyDepositPaise: {
-                $sum: { $cond: [{ $eq: ["$type", "emergency_deposit"] }, "$amountInPaise", 0] }
+                $sum: { $cond: [{ $eq: ["$type", "emergency_deposit"] }, "$_amt", 0] }
               },
               savingsDepositPaise: {
-                $sum: { $cond: [{ $eq: ["$type", "savings_deposit"] }, "$amountInPaise", 0] }
+                $sum: { $cond: [{ $eq: ["$type", "savings_deposit"] }, "$_amt", 0] }
               },
               ccSpendPaise: {
-                $sum: { $cond: [{ $eq: ["$type", "credit_card_expense"] }, "$amountInPaise", 0] }
+                $sum: {
+                  $cond: [
+                    { $and: [isOrdinaryExpenseExpr, { $eq: ["$type", "credit_card_expense"] }] },
+                    "$_amt",
+                    0
+                  ]
+                }
               },
               ccPaymentPaise: {
-                $sum: { $cond: [{ $eq: ["$type", "credit_card_payment"] }, "$amountInPaise", 0] }
+                $sum: { $cond: [{ $eq: ["$type", "credit_card_payment"] }, "$_amt", 0] }
               },
               transferPaise: {
                 $sum: {
                   $cond: [
                     { $in: ["$type", ["transfer", "cash_withdrawal", "cash_deposit"]] },
-                    "$amountInPaise",
+                    "$_amt",
                     0
                   ]
                 }
@@ -2059,12 +2133,7 @@ async function aggregatePeriodMetrics(userId, startDate, endDate) {
             }
           }
         ]),
-        TransactionModel.find({
-          userId: ownerFilter,
-          status: { $ne: "Reversed" },
-          isDeleted: { $ne: true },
-          date: { $gte: startIso, $lte: endIso }
-        }).sort({ date: -1 }).lean()
+        TransactionModel.aggregate([...basePipeline, { $sort: { date: -1 } }])
       ]);
       const row = aggResult[0] || {};
       return {
@@ -2081,7 +2150,7 @@ async function aggregatePeriodMetrics(userId, startDate, endDate) {
         incomeCount: row.incomeCount || 0,
         expenseCount: row.expenseCount || 0,
         transactionCount: row.transactionCount || 0,
-        transactions: docs.map((d) => stripMongoDoc(d))
+        transactions: deduplicateTransactions(docs.map((d) => stripMongoDoc(d)))
       };
     } catch (err) {
       console.warn("[AnalyticsService] MongoDB aggregate fallback to memoryDb:", err);
@@ -2194,15 +2263,7 @@ async function resolveUserDefaultBudget(userId) {
   const user = db.users.find((u) => isOwner(u.id, userId));
   return user?.monthlyBudgetInPaise || 4e6;
 }
-async function getBudgetReport(userId, monthParam, yearParam, monthNumParam) {
-  const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
-  const bounds = getMonthBounds(parsed.year, parsed.month);
-  const userDefaultBudget = await resolveUserDefaultBudget(userId);
-  const [{ allocation, isDefault }, metrics] = await Promise.all([
-    resolveBudgetForMonth(userId, bounds.monthYear, userDefaultBudget),
-    aggregatePeriodMetrics(userId, bounds.startDate, bounds.endDate)
-  ]);
-  const totalBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
+function buildBudgetReportResponse(allocation, isDefault, selectedMonthYear, year, month, totalBudgetPaise, metrics) {
   const totalPlannedAllocationPaise = allocation.essentialBudgetInPaise + allocation.funBudgetInPaise + allocation.investmentBudgetInPaise + allocation.emergencyBudgetInPaise + allocation.savingsBudgetInPaise;
   const unallocatedBudgetPaise = totalBudgetPaise - totalPlannedAllocationPaise;
   const eligibleExpensesPaise = metrics.totalExpensePaise;
@@ -2213,9 +2274,9 @@ async function getBudgetReport(userId, monthParam, yearParam, monthNumParam) {
   return {
     allocation,
     isDefaultAllocation: isDefault,
-    selectedMonthYear: bounds.monthYear,
-    year: bounds.year,
-    month: bounds.month,
+    selectedMonthYear,
+    year,
+    month,
     totalBudgetPaise,
     totalPlannedAllocationPaise,
     unallocatedBudgetPaise,
@@ -2261,6 +2322,52 @@ async function getBudgetReport(userId, monthParam, yearParam, monthNumParam) {
       }
     }
   };
+}
+async function getBudgetReport(userId, monthParam, yearParam, monthNumParam) {
+  const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
+  const bounds = getMonthBounds(parsed.year, parsed.month);
+  const userDefaultBudget = await resolveUserDefaultBudget(userId);
+  const [{ allocation, isDefault }, metrics] = await Promise.all([
+    resolveBudgetForMonth(userId, bounds.monthYear, userDefaultBudget),
+    aggregatePeriodMetrics(userId, bounds.startDate, bounds.endDate)
+  ]);
+  const totalBudgetPaise = allocation.totalBudgetInPaise || userDefaultBudget;
+  return buildBudgetReportResponse(allocation, isDefault, bounds.monthYear, bounds.year, bounds.month, totalBudgetPaise, metrics);
+}
+async function getYearlyBudgetReport(userId, year, yearBounds) {
+  const userDefaultBudget = await resolveUserDefaultBudget(userId);
+  const monthKeys = Array.from({ length: 12 }, (_, idx) => `${year}-${String(idx + 1).padStart(2, "0")}`);
+  const [monthBudgets, metrics] = await Promise.all([
+    Promise.all(monthKeys.map((my) => resolveBudgetForMonth(userId, my, userDefaultBudget))),
+    aggregatePeriodMetrics(userId, yearBounds.startDate, yearBounds.endDate)
+  ]);
+  let totalBudgetPaise = 0;
+  let essentialBudgetInPaise = 0;
+  let funBudgetInPaise = 0;
+  let investmentBudgetInPaise = 0;
+  let emergencyBudgetInPaise = 0;
+  let savingsBudgetInPaise = 0;
+  for (const { allocation } of monthBudgets) {
+    totalBudgetPaise += allocation.totalBudgetInPaise || userDefaultBudget;
+    essentialBudgetInPaise += allocation.essentialBudgetInPaise || 0;
+    funBudgetInPaise += allocation.funBudgetInPaise || 0;
+    investmentBudgetInPaise += allocation.investmentBudgetInPaise || 0;
+    emergencyBudgetInPaise += allocation.emergencyBudgetInPaise || 0;
+    savingsBudgetInPaise += allocation.savingsBudgetInPaise || 0;
+  }
+  const annualAllocation = {
+    id: `budget-${userId}-${year}`,
+    userId,
+    monthYear: String(year),
+    totalBudgetInPaise: totalBudgetPaise,
+    essentialBudgetInPaise,
+    funBudgetInPaise,
+    investmentBudgetInPaise,
+    emergencyBudgetInPaise,
+    savingsBudgetInPaise,
+    carryForwardEnabled: false
+  };
+  return buildBudgetReportResponse(annualAllocation, false, String(year), year, 1, totalBudgetPaise, metrics);
 }
 async function getDashboardSummaryReport(userId, monthParam, yearParam, monthNumParam) {
   const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
@@ -2421,7 +2528,7 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
   }
   const [yearTxs, budgetReport] = await Promise.all([
     fetchUserTransactionsInRange(userId, yearBounds.startDate, yearBounds.endDate),
-    getBudgetReport(userId, monthBounds.monthYear)
+    period === "yearly" ? getYearlyBudgetReport(userId, parsed.year, yearBounds) : getBudgetReport(userId, monthBounds.monthYear)
   ]);
   const activeTxs = period === "yearly" ? yearTxs : yearTxs.filter((t) => isDateInRange(t.date, activeStartDate, activeEndDate));
   let totalIncomePaise = 0;
@@ -2453,30 +2560,32 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
     if (t.type === "income") {
       totalIncomePaise += amt;
       incomeCount++;
-      const src = t.subCategory || "Other";
-      const existing = incomeSourceMap.get(src) || { source: src, amountInPaise: 0, count: 0 };
+      const src = String(t.subCategory || "").trim() || "Other";
+      const srcKey = src.toLowerCase();
+      const existing = incomeSourceMap.get(srcKey) || { source: src, amountInPaise: 0, count: 0 };
       existing.amountInPaise += amt;
       existing.count++;
-      incomeSourceMap.set(src, existing);
+      incomeSourceMap.set(srcKey, existing);
     } else if (isOrdinaryExpenseTransaction(t)) {
       totalExpensePaise += amt;
       expenseCount++;
-      const mainCat = t.mainCategory || "Other";
-      const mcEntry = mainCatMap.get(mainCat) || { amountInPaise: 0, count: 0 };
+      const { mainCategory, subCategory } = resolveExpenseCategoryLabels(t);
+      const mainKey = mainCategory.toLowerCase();
+      const mcEntry = mainCatMap.get(mainKey) || { category: mainCategory, amountInPaise: 0, count: 0 };
       mcEntry.amountInPaise += amt;
       mcEntry.count++;
-      mainCatMap.set(mainCat, mcEntry);
-      const subCat = t.subCategory || mainCat;
-      const scKey = `${mainCat}::${subCat}`;
-      const scEntry = subCatMap.get(scKey) || { mainCategory: mainCat, subCategory: subCat, amountInPaise: 0, count: 0 };
+      mainCatMap.set(mainKey, mcEntry);
+      const scKey = subCategory.toLowerCase();
+      const scEntry = subCatMap.get(scKey) || { mainCategory, subCategory, amountInPaise: 0, count: 0 };
       scEntry.amountInPaise += amt;
       scEntry.count++;
       subCatMap.set(scKey, scEntry);
-      const method = t.paymentMethod || "Other";
-      const pmEntry = paymentMethodMap.get(method) || { method, amountInPaise: 0, count: 0 };
+      const method = String(t.paymentMethod || "").trim() || "Other";
+      const pmKey = method.toLowerCase();
+      const pmEntry = paymentMethodMap.get(pmKey) || { method, amountInPaise: 0, count: 0 };
       pmEntry.amountInPaise += amt;
       pmEntry.count++;
-      paymentMethodMap.set(method, pmEntry);
+      paymentMethodMap.set(pmKey, pmEntry);
       if (t.type === "credit_card_expense") {
         ccSpendPaise += amt;
         if (t.creditCardId) {
@@ -2500,8 +2609,8 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
   }
   const netSurplusPaise = totalIncomePaise - totalExpensePaise;
   const savingsRatePercent = totalIncomePaise > 0 ? Math.round(netSurplusPaise / totalIncomePaise * 100) : 0;
-  const expenseByMainCategory = Array.from(mainCatMap.entries()).map(([category, v]) => ({
-    category,
+  const expenseByMainCategory = Array.from(mainCatMap.values()).map((v) => ({
+    category: v.category,
     amountInPaise: v.amountInPaise,
     count: v.count,
     percentage: totalExpensePaise > 0 ? Number((v.amountInPaise / totalExpensePaise * 100).toFixed(1)) : 0
@@ -4377,7 +4486,9 @@ router.post("/credit-cards/pay-bill", authenticate, async (req, res) => {
 router.get("/transactions", authenticate, (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   const db = getDb();
-  let txs = db.transactions.filter((t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t));
+  let txs = deduplicateTransactions(
+    db.transactions.filter((t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t))
+  );
   const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
   if (month && typeof month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
     const parsed = parseMonthYear(month.trim());

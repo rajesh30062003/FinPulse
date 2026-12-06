@@ -53,7 +53,8 @@ import {
   getDashboardSummaryReport,
   getBudgetReport,
   getAnalyticsOverview,
-  isActiveTransaction
+  isActiveTransaction,
+  deduplicateTransactions
 } from '../services/analyticsService.js';
 import {
   parseMonthYear,
@@ -1288,7 +1289,9 @@ router.post('/credit-cards/pay-bill', authenticate, async (req: AuthRequest, res
 router.get('/transactions', authenticate, (req: AuthRequest, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const db = getDb();
-  let txs = db.transactions.filter(t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any));
+  let txs = deduplicateTransactions(
+    db.transactions.filter(t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any))
+  );
 
   const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
 

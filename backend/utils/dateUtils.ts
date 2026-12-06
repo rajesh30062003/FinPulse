@@ -46,7 +46,8 @@ export function parseMonthYear(
   }
 
   const parsedYear = yearParam !== undefined ? parseInt(String(yearParam), 10) : NaN;
-  const parsedMonth = monthNumParam !== undefined ? parseInt(String(monthNumParam), 10) : NaN;
+  const rawMonthCandidate = monthNumParam !== undefined ? monthNumParam : monthParam;
+  const parsedMonth = rawMonthCandidate !== undefined ? parseInt(String(rawMonthCandidate), 10) : NaN;
   if (!isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 && !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
     return {
       year: parsedYear,

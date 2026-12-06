@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
   PieChart as PieIcon,
@@ -7,11 +7,14 @@ import {
   Printer,
   CreditCard,
   Landmark,
-  Wallet,
   Receipt,
   RefreshCw,
   AlertCircle,
-  Inbox
+  Inbox,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  Calendar
 } from 'lucide-react';
 import {
   PieChart,
@@ -30,7 +33,12 @@ import {
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
 import { api, formatINR } from '../services/api';
-import { formatMonthYearLabel } from '../utils/dateUtils';
+import {
+  extractMonthYear,
+  formatMonthYearLabel,
+  getCurrentMonthYear,
+  getMonthNames
+} from '../utils/dateUtils';
 
 const COLORS = ['#2563eb', '#9333ea', '#059669', '#d97706', '#dc2626', '#0284c7', '#4f46e5', '#64748b'];
 
@@ -54,13 +62,43 @@ export const AnalyticsView: React.FC = () => {
     analyticsData,
     selectedMonthYear,
     selectedYear,
-    loadedMonthYear,
+    selectedMonth,
+    setMonthAndYear,
+    goToPrevMonth,
+    goToNextMonth,
+    goToCurrentMonth,
     analyticsPeriod,
     setAnalyticsPeriod,
     isMonthLoading,
     fetchError,
-    refreshAll
+    refreshAll,
+    transactions
   } = useFinancial();
+
+  const [categoryViewMode, setCategoryViewMode] = useState<'sub' | 'main'>('sub');
+  const monthNames = useMemo(() => getMonthNames(), []);
+  const currentMonthYear = getCurrentMonthYear();
+  const currentYear = new Date().getFullYear();
+  const isCurrentMonth = selectedMonthYear === currentMonthYear;
+  const isCurrentYear = selectedYear === currentYear;
+
+  const yearOptions = useMemo(() => {
+    const minYear = Math.min(2020, currentYear - 10);
+    const maxYear = currentYear + 5;
+    const years = new Set<number>();
+    for (let y = minYear; y <= maxYear; y++) {
+      years.add(y);
+    }
+    years.add(selectedYear);
+    for (const tx of transactions) {
+      const my = extractMonthYear(tx.date);
+      if (my) {
+        const y = parseInt(my.slice(0, 4), 10);
+        if (!isNaN(y) && y >= 1900 && y <= 2100) years.add(y);
+      }
+    }
+    return Array.from(years).sort((a, b) => a - b);
+  }, [transactions, selectedYear, currentYear]);
 
   const periodLabel =
     analyticsPeriod === 'yearly'
@@ -69,29 +107,93 @@ export const AnalyticsView: React.FC = () => {
       ? `${formatMonthYearLabel(selectedMonthYear)} (Weekly)`
       : formatMonthYearLabel(selectedMonthYear);
 
-  const isStaleMonth =
-    isMonthLoading && (!analyticsData || loadedMonthYear !== selectedMonthYear || analyticsData.period !== analyticsPeriod);
+  const isDataSynced = Boolean(
+    analyticsData &&
+      analyticsData.period === analyticsPeriod &&
+      (analyticsPeriod === 'yearly'
+        ? analyticsData.year === selectedYear
+        : analyticsData.selectedMonthYear === selectedMonthYear)
+  );
 
-  // 1. Category-wise Expense Breakdown (top 6 + Other bucket)
-  const expensePieData = useMemo(() => {
-    const subs = analyticsData?.expenseBySubCategory || [];
-    if (subs.length === 0) return [];
-    const top = subs.slice(0, 6).map(item => ({
-      name: item.subCategory,
-      value: Math.round(item.amountInPaise) / 100,
-      percentage: item.percentage
-    }));
-    if (subs.length > 6) {
-      const otherPaise = subs.slice(6).reduce((s, item) => s + item.amountInPaise, 0);
-      const totalExp = analyticsData?.summary.totalExpensePaise || 0;
-      top.push({
-        name: 'Other',
-        value: Math.round(otherPaise) / 100,
-        percentage: totalExp > 0 ? Number(((otherPaise / totalExp) * 100).toFixed(1)) : 0
-      });
+  const isStaleMonth = !isDataSynced && !(fetchError && !isMonthLoading);
+
+  // 1. Category-wise Expense Breakdown (mathematically aligned with summary.totalExpensePaise)
+  const { expensePieData, allCategoryRows, categorySumPaise } = useMemo(() => {
+    if (!analyticsData || !isDataSynced) {
+      return { expensePieData: [], allCategoryRows: [], categorySumPaise: 0 };
     }
-    return top.filter(d => d.value > 0);
-  }, [analyticsData]);
+    const totalExpPaise = Number(analyticsData.summary?.totalExpensePaise) || 0;
+    if (totalExpPaise <= 0) {
+      return { expensePieData: [], allCategoryRows: [], categorySumPaise: 0 };
+    }
+
+    const rawItems =
+      categoryViewMode === 'main'
+        ? (analyticsData.expenseByMainCategory || []).map(item => ({
+            name: (item.category || '').trim() || 'Uncategorized',
+            amountInPaise: Number(item.amountInPaise) || 0,
+            count: Number(item.count) || 0
+          }))
+        : (analyticsData.expenseBySubCategory || []).map(item => ({
+            name: (item.subCategory || item.mainCategory || '').trim() || 'Uncategorized',
+            amountInPaise: Number(item.amountInPaise) || 0,
+            count: Number(item.count) || 0
+          }));
+
+    // Merge defensively by normalized lowercase name to guarantee zero duplicate slices
+    const mergedMap = new Map<string, { name: string; amountInPaise: number; count: number }>();
+    for (const item of rawItems) {
+      if (item.amountInPaise <= 0) continue;
+      const key = item.name.toLowerCase();
+      const existing = mergedMap.get(key);
+      if (existing) {
+        existing.amountInPaise += item.amountInPaise;
+        existing.count += item.count;
+      } else {
+        mergedMap.set(key, { ...item });
+      }
+    }
+
+    const sorted = Array.from(mergedMap.values())
+      .sort((a, b) => b.amountInPaise - a.amountInPaise)
+      .map(item => ({
+        name: item.name,
+        value: item.amountInPaise / 100,
+        amountInPaise: item.amountInPaise,
+        count: item.count,
+        percentage: Number(((item.amountInPaise / totalExpPaise) * 100).toFixed(1))
+      }));
+
+    if (sorted.length === 0) {
+      return { expensePieData: [], allCategoryRows: [], categorySumPaise: 0 };
+    }
+
+    const sumPaise = sorted.reduce((s, r) => s + r.amountInPaise, 0);
+
+    if (sorted.length <= 7) {
+      return { expensePieData: sorted, allCategoryRows: sorted, categorySumPaise: sumPaise };
+    }
+
+    const top = sorted.slice(0, 7);
+    const rest = sorted.slice(7);
+    const otherPaise = rest.reduce((s, r) => s + r.amountInPaise, 0);
+    const otherCount = rest.reduce((s, r) => s + r.count, 0);
+    const hasOtherAlready = top.some(t => t.name.toLowerCase() === 'other');
+    const bucketName = hasOtherAlready ? 'Other Categories' : 'Other';
+
+    const pieSlices = [
+      ...top,
+      {
+        name: bucketName,
+        value: otherPaise / 100,
+        amountInPaise: otherPaise,
+        count: otherCount,
+        percentage: Number(((otherPaise / totalExpPaise) * 100).toFixed(1))
+      }
+    ];
+
+    return { expensePieData: pieSlices, allCategoryRows: sorted, categorySumPaise: sumPaise };
+  }, [analyticsData, isDataSynced, categoryViewMode]);
 
   // 2. Income vs Expense vs Investments for selected period
   const incomeVsExpenseData = useMemo(() => {
@@ -228,7 +330,8 @@ export const AnalyticsView: React.FC = () => {
   };
 
   const summary = analyticsData?.summary;
-  const chartKey = `${selectedMonthYear}-${analyticsPeriod}`;
+  const chartKey = `${selectedMonthYear}-${selectedYear}-${analyticsPeriod}`;
+  const budgetPeriodLabel = analyticsPeriod === 'yearly' ? String(selectedYear) : formatMonthYearLabel(selectedMonthYear);
 
   return (
     <div className="p-4 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -284,6 +387,144 @@ export const AnalyticsView: React.FC = () => {
         </div>
       </div>
 
+      {/* Period-Aware Date Selection Controls */}
+      <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+          <Calendar className="w-4 h-4 text-blue-600 shrink-0" />
+          <span className="font-medium">
+            {analyticsPeriod === 'yearly'
+              ? 'Selected Analytics Year:'
+              : analyticsPeriod === 'weekly'
+              ? 'Selected Weekly Period:'
+              : 'Selected Analytics Month:'}
+          </span>
+          <strong className="text-slate-900 dark:text-white" data-testid="analytics-active-period">
+            {periodLabel}
+          </strong>
+          {isMonthLoading && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 font-medium">
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              <span>Refreshing...</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {analyticsPeriod === 'yearly' ? (
+            <>
+              <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMonthAndYear(selectedYear - 1, selectedMonth)}
+                  aria-label="Previous Year"
+                  title="Previous Year"
+                  data-testid="analytics-prev-year-btn"
+                  className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <select
+                  aria-label="Analytics Select Year"
+                  data-testid="analytics-yearly-year-select"
+                  value={selectedYear}
+                  onChange={e => setMonthAndYear(parseInt(e.target.value, 10), selectedMonth)}
+                  className="px-2.5 py-1 text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 bg-transparent focus:outline-hidden cursor-pointer"
+                >
+                  {yearOptions.map(y => (
+                    <option key={y} value={y} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                      {y}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setMonthAndYear(selectedYear + 1, selectedMonth)}
+                  aria-label="Next Year"
+                  title="Next Year"
+                  data-testid="analytics-next-year-btn"
+                  className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+              {!isCurrentYear && (
+                <button
+                  type="button"
+                  onClick={goToCurrentMonth}
+                  data-testid="analytics-current-year-btn"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Current Year</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-0.5">
+                <button
+                  type="button"
+                  onClick={goToPrevMonth}
+                  aria-label="Previous Month"
+                  title="Previous Month"
+                  data-testid="analytics-prev-month-btn"
+                  className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <select
+                  aria-label="Analytics Select Month"
+                  data-testid="analytics-month-select"
+                  value={selectedMonth}
+                  onChange={e => setMonthAndYear(selectedYear, parseInt(e.target.value, 10))}
+                  className="px-2.5 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-transparent focus:outline-hidden cursor-pointer"
+                >
+                  {monthNames.map(m => (
+                    <option key={m.value} value={m.value} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Analytics Select Year"
+                  data-testid="analytics-year-select"
+                  value={selectedYear}
+                  onChange={e => setMonthAndYear(parseInt(e.target.value, 10), selectedMonth)}
+                  className="px-2.5 py-1 text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 bg-transparent border-l border-slate-200 dark:border-slate-700 focus:outline-hidden cursor-pointer"
+                >
+                  {yearOptions.map(y => (
+                    <option key={y} value={y} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                      {y}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={goToNextMonth}
+                  aria-label="Next Month"
+                  title="Next Month"
+                  data-testid="analytics-next-month-btn"
+                  className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+              {!isCurrentMonth && (
+                <button
+                  type="button"
+                  onClick={goToCurrentMonth}
+                  data-testid="analytics-current-month-btn"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Current Month</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
       {/* Error State */}
       {fetchError && (
         <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">
@@ -301,7 +542,7 @@ export const AnalyticsView: React.FC = () => {
         </div>
       )}
 
-      {/* Loading Skeleton when switching months */}
+      {/* Loading Skeleton when switching months or prevent stale rendering */}
       {isStaleMonth ? (
         <div className="space-y-6 animate-pulse" data-testid="analytics-loading">
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
@@ -315,6 +556,8 @@ export const AnalyticsView: React.FC = () => {
             ))}
           </div>
         </div>
+      ) : !isDataSynced ? (
+        <EmptyChartState message={`Unable to load analytics for ${periodLabel}. Click Retry above.`} />
       ) : (
         <>
           {/* Period KPI Summary Strip */}
@@ -411,31 +654,63 @@ export const AnalyticsView: React.FC = () => {
             </div>
 
             {/* Chart 2: Category-wise Expense Breakdown (Pie Chart) */}
-            <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <PieIcon className="w-4 h-4 text-purple-600" />
-                  Category-wise Expense Breakdown
-                </h3>
-                <span className="text-xs text-slate-500 font-mono">
-                  Total: {formatINR(summary?.totalExpensePaise || 0)}
-                </span>
+            <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0" data-testid="category-expense-breakdown-card">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <PieIcon className="w-4 h-4 text-purple-600" />
+                    Category-wise Expense Breakdown
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    {periodLabel} · {summary?.expenseCount || 0} eligible expense{summary?.expenseCount === 1 ? '' : 's'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md text-[11px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setCategoryViewMode('sub')}
+                      className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                        categoryViewMode === 'sub'
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-2xs font-semibold'
+                          : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Categories
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCategoryViewMode('main')}
+                      className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                        categoryViewMode === 'main'
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-2xs font-semibold'
+                          : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Buckets
+                    </button>
+                  </div>
+                  <span className="text-xs text-slate-600 dark:text-slate-300 font-mono font-semibold" data-testid="category-expense-total">
+                    Total: {formatINR(summary?.totalExpensePaise || 0)}
+                  </span>
+                </div>
               </div>
 
               {expensePieData.length === 0 ? (
                 <EmptyChartState message={`No ordinary expenses recorded for ${periodLabel}.`} />
               ) : (
                 <>
-                  <div className="h-64 min-w-0">
-                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={240}>
+                  <div className="h-56 min-w-0">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={215}>
                       <PieChart>
                         <Pie
                           data={expensePieData}
                           cx="50%"
-                          cy="46%"
-                          outerRadius={74}
-                          innerRadius={36}
+                          cy="50%"
+                          outerRadius={76}
+                          innerRadius={38}
                           dataKey="value"
+                          nameKey="name"
                           isAnimationActive={false}
                           label={false}
                         >
@@ -443,11 +718,67 @@ export const AnalyticsView: React.FC = () => {
                             <Cell key={`exp-cell-${entry.name}-${index}`} fill={COLORS[index % COLORS.length]} />
                           ))}
                         </Pie>
-                        <Tooltip formatter={(value: any) => [`₹${Number(value).toLocaleString('en-IN')}`, 'Amount']} />
-                        <Legend wrapperStyle={{ fontSize: '11px' }} />
+                        <Tooltip
+                          content={({ active, payload }) => {
+                            if (!active || !payload || !payload.length) return null;
+                            const d = payload[0].payload as {
+                              name: string;
+                              amountInPaise: number;
+                              percentage: number;
+                              count: number;
+                            };
+                            return (
+                              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2 shadow-md text-xs">
+                                <div className="font-bold text-slate-900 dark:text-white">{d.name}</div>
+                                <div className="font-mono text-slate-700 dark:text-slate-200 mt-0.5">
+                                  {formatINR(d.amountInPaise, true)} ({d.percentage}%)
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {d.count} transaction{d.count === 1 ? '' : 's'}
+                                </div>
+                              </div>
+                            );
+                          }}
+                        />
+                        <Legend
+                          wrapperStyle={{ fontSize: '11px' }}
+                          formatter={(value: string, entry: any) => {
+                            const p = entry?.payload;
+                            return p ? `${value} (${p.percentage}%)` : value;
+                          }}
+                        />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
+
+                  {/* Detailed Category Legend & Percentage Breakdown */}
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 max-h-40 overflow-y-auto" data-testid="category-expense-legend">
+                    {allCategoryRows.map((cat, idx) => (
+                      <div key={cat.name} className="flex items-center justify-between text-xs py-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: COLORS[(idx < 7 ? idx : 7) % COLORS.length] }}
+                          />
+                          <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{cat.name}</span>
+                          <span className="text-[10px] text-slate-400 shrink-0">({cat.count})</span>
+                        </div>
+                        <div className="flex items-center gap-2.5 font-mono shrink-0">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {formatINR(cat.amountInPaise, cat.amountInPaise % 100 !== 0)}
+                          </span>
+                          <span className="text-[11px] text-slate-500 w-12 text-right">{cat.percentage}%</span>
+                        </div>
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-slate-100 dark:border-slate-800 text-slate-500 font-mono">
+                      <span>Sum of Categories</span>
+                      <span>
+                        {formatINR(categorySumPaise, categorySumPaise % 100 !== 0)} (100%)
+                      </span>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap gap-2 pt-1">
                     {(analyticsData?.expenseByMainCategory || []).map(mc => (
                       <span
@@ -587,7 +918,7 @@ export const AnalyticsView: React.FC = () => {
             <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Budget Ceiling Utilization ({formatMonthYearLabel(selectedMonthYear)})
+                  Budget Ceiling Utilization ({budgetPeriodLabel})
                 </h3>
                 <span className="text-xs font-mono text-slate-500">
                   {analyticsData?.budgetAnalytics?.utilizationPercent || 0}% used
@@ -595,7 +926,7 @@ export const AnalyticsView: React.FC = () => {
               </div>
 
               {budgetDonutData.length === 0 ? (
-                <EmptyChartState message={`No monthly budget configured for ${formatMonthYearLabel(selectedMonthYear)}.`} />
+                <EmptyChartState message={`No budget configured for ${budgetPeriodLabel}.`} />
               ) : (
                 <div className="h-64 min-w-0">
                   <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={240}>
@@ -626,7 +957,7 @@ export const AnalyticsView: React.FC = () => {
             <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Budget vs Actual Allocation ({formatMonthYearLabel(selectedMonthYear)})
+                  Budget vs Actual Allocation ({budgetPeriodLabel})
                 </h3>
                 <span className="text-xs font-mono text-slate-500">
                   Ceiling: {formatINR(analyticsData?.budgetAnalytics?.totalBudgetPaise || 0)}
@@ -634,7 +965,7 @@ export const AnalyticsView: React.FC = () => {
               </div>
 
               {budgetBucketBarData.length === 0 ? (
-                <EmptyChartState message={`No budget bucket data for ${formatMonthYearLabel(selectedMonthYear)}.`} />
+                <EmptyChartState message={`No budget bucket data for ${budgetPeriodLabel}.`} />
               ) : (
                 <div className="h-64 min-w-0">
                   <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={240}>
@@ -690,9 +1021,14 @@ export const AnalyticsView: React.FC = () => {
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                   Investment Portfolio Diversification
                 </h3>
-                <span className="text-xs font-mono text-blue-600 dark:text-blue-400">
-                  Value: {formatINR(analyticsData?.investmentAnalytics?.totalCurrentValueInPaise || 0)}
-                </span>
+                <div className="text-right font-mono">
+                  <span className="text-xs text-blue-600 dark:text-blue-400 block">
+                    Value: {formatINR(analyticsData?.investmentAnalytics?.totalCurrentValueInPaise || 0)}
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {periodLabel} deposits: {formatINR(analyticsData?.investmentAnalytics?.periodInvestmentDepositPaise || 0)}
+                  </span>
+                </div>
               </div>
 
               {invPieData.length === 0 ? (

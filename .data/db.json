@@ -26,7 +26,7 @@
       "isVerified": true,
       "monthlyBudgetInPaise": 4000000,
       "name": "Aarav Patel",
-      "passwordHash": "$2b$10$5nqGF1aEERUktvlkVY8xY.B/dBVpjNmJZFwM8vuxPMDifEwtoCAxm",
+      "passwordHash": "$2b$10$R7d7D9nkDt32F6bCoNZbCuuekdfH2TmwLYaQsqNMHY.sN5R1f2vfS",
       "reminderDayOfMonth": 25,
       "updatedAt": "2026-11-11T10:41:59.245Z",
       "failedLoginAttempts": 0,
@@ -114,15 +114,17 @@
     },
     {
       "id": "user-1794473436793-0d16c1",
-      "name": "Rajesh Sharma",
-      "email": "rjrajeshpal30@gmail.com",
+      "name": "Rajesh Pal",
+      "email": "rjrajeshpal30062003@gmail.com",
       "passwordHash": "$2b$10$UPHGT81BxF7A13TVlqitFePhdtgK7aK1ibqA3eD.apkEVeTbpB44W",
       "isVerified": true,
       "currency": "INR",
       "monthlyBudgetInPaise": 4000000,
       "reminderDayOfMonth": 25,
       "emailNotificationsEnabled": true,
-      "createdAt": "2026-11-12T10:09:44.065Z"
+      "createdAt": "2026-11-12T10:09:44.065Z",
+      "failedLoginAttempts": 0,
+      "lockUntil": null
     }
   ],
   "bankAccounts": [
@@ -141,31 +143,31 @@
     },
     {
       "id": "bank-hdfc-01",
+      "userId": "user-1794473436793-0d16c1",
+      "bankName": "HDFC Bank",
       "accountHolderName": "Rajesh Sharma",
+      "accountType": "Savings",
       "accountNickname": "HDFC Salary Account",
       "accountNumberMasked": "•••• 4892",
-      "accountType": "Savings",
+      "openingBalanceInPaise": 0,
       "balanceInPaise": 6700000,
-      "bankName": "HDFC Bank",
-      "createdAt": "2026-11-12T10:02:55.261Z",
       "isActive": true,
       "notes": "Primary salary account",
-      "openingBalanceInPaise": 0,
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-12T10:09:44.065Z"
     },
     {
       "id": "bank-sbi-01",
+      "userId": "user-1794473436793-0d16c1",
+      "bankName": "State Bank of India",
       "accountHolderName": "Rajesh Sharma",
+      "accountType": "Savings",
       "accountNickname": "SBI Savings",
       "accountNumberMasked": "•••• 7120",
-      "accountType": "Savings",
+      "openingBalanceInPaise": 1500000,
       "balanceInPaise": 1800000,
-      "bankName": "State Bank of India",
-      "createdAt": "2026-11-12T10:02:55.261Z",
       "isActive": true,
       "notes": "Secondary emergency & bill pay account",
-      "openingBalanceInPaise": 1500000,
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-12T10:09:44.065Z"
     },
     {
       "id": "bank-1794473018154",
@@ -258,34 +260,6 @@
       "notes": "",
       "openingBalanceInPaise": 0,
       "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "bank-hdfc-01",
-      "userId": "user-1794473436793-0d16c1",
-      "bankName": "HDFC Bank",
-      "accountHolderName": "Rajesh Sharma",
-      "accountType": "Savings",
-      "accountNickname": "HDFC Salary Account",
-      "accountNumberMasked": "•••• 4892",
-      "openingBalanceInPaise": 0,
-      "balanceInPaise": 6700000,
-      "isActive": true,
-      "notes": "Primary salary account",
-      "createdAt": "2026-11-12T10:09:44.065Z"
-    },
-    {
-      "id": "bank-sbi-01",
-      "userId": "user-1794473436793-0d16c1",
-      "bankName": "State Bank of India",
-      "accountHolderName": "Rajesh Sharma",
-      "accountType": "Savings",
-      "accountNickname": "SBI Savings",
-      "accountNumberMasked": "•••• 7120",
-      "openingBalanceInPaise": 1500000,
-      "balanceInPaise": 1800000,
-      "isActive": true,
-      "notes": "Secondary emergency & bill pay account",
-      "createdAt": "2026-11-12T10:09:44.065Z"
     }
   ],
   "cashWallets": [
@@ -300,7 +274,7 @@
       "balanceInPaise": 450000,
       "notes": "Physical cash on hand",
       "updatedAt": "2026-11-12T10:02:55.261Z",
-      "userId": "user-rjrajeshpal30"
+      "userId": "user-1794473436793-0d16c1"
     },
     {
       "id": "cash-1794473018297",
@@ -337,19 +311,6 @@
       "userId": "user-1794321590913"
     },
     {
-      "id": "cash-1794473437282",
-      "balanceInPaise": 0,
-      "notes": "Primary Cash Wallet",
-      "updatedAt": "2026-11-12T08:50:37.282Z",
-      "userId": "user-rjrajeshpal30"
-    },
-    {
-      "id": "cash-1794477428060",
-      "balanceInPaise": 0,
-      "updatedAt": "2026-11-12T09:57:08.060Z",
-      "userId": "user-rjrajeshpal30"
-    },
-    {
       "id": "cash-wallet-01",
       "userId": "user-rjrajeshpal30",
       "balanceInPaise": 450000,
@@ -360,21 +321,21 @@
   "creditCards": [
     {
       "id": "cc-hdfc-01",
-      "availableCreditInPaise": 14700000,
-      "bankName": "HDFC Bank",
-      "billingCycle": "16th to 15th",
+      "userId": "user-1794473436793-0d16c1",
       "cardName": "HDFC Regalia Gold",
+      "bankName": "HDFC Bank",
       "cardNickname": "HDFC Card",
-      "creditLimitInPaise": 15000000,
-      "dueDay": 5,
-      "isActive": true,
       "lastFourDigits": "9182",
-      "lastPaymentAmountInPaise": 700000,
-      "lastPaymentDate": "2026-11-10T10:02:55.261Z",
-      "notes": "Rewards on dining & travel",
+      "creditLimitInPaise": 15000000,
       "outstandingBalanceInPaise": 300000,
+      "availableCreditInPaise": 14700000,
       "statementDay": 15,
-      "userId": "user-1794473436793-0d16c1"
+      "dueDay": 5,
+      "billingCycle": "16th to 15th",
+      "notes": "Rewards on dining & travel",
+      "isActive": true,
+      "lastPaymentDate": "2026-11-10T10:09:44.065Z",
+      "lastPaymentAmountInPaise": 700000
     },
     {
       "id": "cc-1794474970150",
@@ -451,24 +412,6 @@
       "outstandingBalanceInPaise": 493750,
       "statementDay": 22,
       "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "cc-hdfc-01",
-      "userId": "user-1794473436793-0d16c1",
-      "cardName": "HDFC Regalia Gold",
-      "bankName": "HDFC Bank",
-      "cardNickname": "HDFC Card",
-      "lastFourDigits": "9182",
-      "creditLimitInPaise": 15000000,
-      "outstandingBalanceInPaise": 300000,
-      "availableCreditInPaise": 14700000,
-      "statementDay": 15,
-      "dueDay": 5,
-      "billingCycle": "16th to 15th",
-      "notes": "Rewards on dining & travel",
-      "isActive": true,
-      "lastPaymentDate": "2026-11-10T10:09:44.065Z",
-      "lastPaymentAmountInPaise": 700000
     }
   ],
   "transactions": [
@@ -556,110 +499,110 @@
     },
     {
       "id": "tx-scenario-2",
-      "amountInPaise": 50000,
-      "createdAt": "2026-11-04T10:02:55.262Z",
-      "date": "2026-11-04T10:02:55.262Z",
-      "description": "Grocery & Fresh Food Market",
-      "mainCategory": "Essential",
-      "notes": "Scenario 2: Cash expense deducts cash balance & Essential allocation",
-      "paymentMethod": "Cash",
-      "status": "Completed",
-      "subCategory": "Food",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-04T10:09:44.065Z",
       "type": "expense",
-      "userId": "user-1794473436793-0d16c1"
+      "mainCategory": "Essential",
+      "subCategory": "Food",
+      "amountInPaise": 50000,
+      "paymentMethod": "Cash",
+      "description": "Grocery & Fresh Food Market",
+      "notes": "Scenario 2: Cash expense deducts cash balance & Essential allocation",
+      "status": "Completed",
+      "createdAt": "2026-11-04T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-3",
-      "amountInPaise": 200000,
-      "createdAt": "2026-11-05T10:02:55.262Z",
-      "creditCardId": "cc-hdfc-01",
-      "date": "2026-11-05T10:02:55.262Z",
-      "description": "Supermarket Household Supplies",
-      "mainCategory": "Essential",
-      "notes": "Scenario 3: Card outstanding increases without deducting bank balance",
-      "paymentMethod": "Credit Card",
-      "status": "Completed",
-      "subCategory": "Groceries",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-05T10:09:44.066Z",
       "type": "credit_card_expense",
-      "userId": "user-1794473436793-0d16c1"
+      "mainCategory": "Essential",
+      "subCategory": "Groceries",
+      "amountInPaise": 200000,
+      "paymentMethod": "Credit Card",
+      "creditCardId": "cc-hdfc-01",
+      "description": "Supermarket Household Supplies",
+      "notes": "Scenario 3: Card outstanding increases without deducting bank balance",
+      "status": "Completed",
+      "createdAt": "2026-11-05T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-4",
-      "amountInPaise": 200000,
-      "createdAt": "2026-11-06T10:02:55.262Z",
-      "creditCardId": "cc-hdfc-01",
-      "date": "2026-11-06T10:02:55.262Z",
-      "description": "Bill Settlement for HDFC Card",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-06T10:09:44.066Z",
+      "type": "credit_card_payment",
       "mainCategory": "Liability Settlement",
-      "notes": "Scenario 4: Paid from SBI; liability settled without duplicate expense",
+      "subCategory": "Credit Card Bill Payment",
+      "amountInPaise": 200000,
       "paymentMethod": "Bank Account",
       "sourceAccountId": "bank-sbi-01",
+      "creditCardId": "cc-hdfc-01",
+      "description": "Bill Settlement for HDFC Card",
+      "notes": "Scenario 4: Paid from SBI; liability settled without duplicate expense",
       "status": "Completed",
-      "subCategory": "Credit Card Bill Payment",
-      "type": "credit_card_payment",
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-06T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-5",
-      "amountInPaise": 500000,
-      "createdAt": "2026-11-07T10:02:55.262Z",
-      "date": "2026-11-07T10:02:55.262Z",
-      "description": "Fund transfer to SBI for bill coverage",
-      "destinationAccountId": "bank-sbi-01",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-07T10:09:44.066Z",
+      "type": "transfer",
       "mainCategory": "Transfer",
-      "notes": "Scenario 5: Interbank transfer; total wealth unchanged",
+      "subCategory": "Bank to Bank Transfer",
+      "amountInPaise": 500000,
       "paymentMethod": "Bank Account",
       "sourceAccountId": "bank-hdfc-01",
+      "destinationAccountId": "bank-sbi-01",
+      "description": "Fund transfer to SBI for bill coverage",
+      "notes": "Scenario 5: Interbank transfer; total wealth unchanged",
       "status": "Completed",
-      "subCategory": "Bank to Bank Transfer",
-      "type": "transfer",
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-07T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-6",
-      "amountInPaise": 500000,
-      "createdAt": "2026-11-08T10:02:55.262Z",
-      "date": "2026-11-08T10:02:55.262Z",
-      "description": "SIP in Parag Parikh Flexi Cap",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-08T10:09:44.066Z",
+      "type": "investment_deposit",
       "mainCategory": "Investment",
-      "notes": "Scenario 6: Asset reallocation into investment holdings",
+      "subCategory": "Mutual Funds",
+      "amountInPaise": 500000,
       "paymentMethod": "Bank Account",
       "sourceAccountId": "bank-hdfc-01",
+      "description": "SIP in Parag Parikh Flexi Cap",
+      "notes": "Scenario 6: Asset reallocation into investment holdings",
       "status": "Completed",
-      "subCategory": "Mutual Funds",
-      "type": "investment_deposit",
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-08T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-7",
-      "amountInPaise": 300000,
-      "createdAt": "2026-11-09T10:02:55.262Z",
-      "date": "2026-11-09T10:02:55.262Z",
-      "description": "Monthly emergency cushion deposit",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-09T10:09:44.066Z",
+      "type": "emergency_deposit",
       "mainCategory": "Emergency Fund",
-      "notes": "Scenario 7: Dedicated reserve build without double expense",
+      "subCategory": "Emergency Fund Deposit",
+      "amountInPaise": 300000,
       "paymentMethod": "Bank Account",
       "sourceAccountId": "bank-hdfc-01",
+      "description": "Monthly emergency cushion deposit",
+      "notes": "Scenario 7: Dedicated reserve build without double expense",
       "status": "Completed",
-      "subCategory": "Emergency Fund Deposit",
-      "type": "emergency_deposit",
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-09T10:09:44.066Z"
     },
     {
       "id": "tx-scenario-8",
-      "amountInPaise": 700000,
-      "createdAt": "2026-11-10T10:02:55.262Z",
-      "creditCardId": "cc-hdfc-01",
-      "date": "2026-11-10T10:02:55.262Z",
-      "description": "Partial Bill Settlement for HDFC Card",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-10T10:09:44.066Z",
+      "type": "credit_card_payment",
       "mainCategory": "Liability Settlement",
-      "notes": "Scenario 8: Paid ₹7,000 against ₹10,000 outstanding; ₹3,000 remains",
+      "subCategory": "Credit Card Bill Payment",
+      "amountInPaise": 700000,
       "paymentMethod": "Bank Account",
       "sourceAccountId": "bank-hdfc-01",
+      "creditCardId": "cc-hdfc-01",
+      "description": "Partial Bill Settlement for HDFC Card",
+      "notes": "Scenario 8: Paid ₹7,000 against ₹10,000 outstanding; ₹3,000 remains",
       "status": "Completed",
-      "subCategory": "Credit Card Bill Payment",
-      "type": "credit_card_payment",
-      "userId": "user-1794473436793-0d16c1"
+      "createdAt": "2026-11-10T10:09:44.066Z"
     },
     {
       "id": "tx-1794475727617-3dfh",
@@ -843,18 +786,18 @@
     },
     {
       "id": "tx-scenario-1",
-      "amountInPaise": 4000000,
-      "createdAt": "2026-11-02T10:02:55.262Z",
-      "date": "2026-11-02T10:02:55.262Z",
-      "description": "Monthly Salary Credit",
-      "destinationAccountId": "bank-hdfc-01",
-      "mainCategory": "Essential",
-      "notes": "Scenario 1: Verified salary inflow directly to HDFC",
-      "paymentMethod": "Bank Account",
-      "status": "Completed",
-      "subCategory": "Salary",
+      "userId": "user-1794473436793-0d16c1",
+      "date": "2026-11-02T10:09:44.065Z",
       "type": "income",
-      "userId": "user-1794473436793-0d16c1"
+      "mainCategory": "Essential",
+      "subCategory": "Salary",
+      "amountInPaise": 4000000,
+      "paymentMethod": "Bank Account",
+      "destinationAccountId": "bank-hdfc-01",
+      "description": "Monthly Salary Credit",
+      "notes": "Scenario 1: Verified salary inflow directly to HDFC",
+      "status": "Completed",
+      "createdAt": "2026-11-02T10:09:44.065Z"
     },
     {
       "id": "tx-1794477686443-t0fd",
@@ -883,128 +826,6 @@
       "subCategory": "Fixed Deposit",
       "type": "investment_deposit",
       "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "tx-scenario-1",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-02T10:09:44.065Z",
-      "type": "income",
-      "mainCategory": "Essential",
-      "subCategory": "Salary",
-      "amountInPaise": 4000000,
-      "paymentMethod": "Bank Account",
-      "destinationAccountId": "bank-hdfc-01",
-      "description": "Monthly Salary Credit",
-      "notes": "Scenario 1: Verified salary inflow directly to HDFC",
-      "status": "Completed",
-      "createdAt": "2026-11-02T10:09:44.065Z"
-    },
-    {
-      "id": "tx-scenario-2",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-04T10:09:44.065Z",
-      "type": "expense",
-      "mainCategory": "Essential",
-      "subCategory": "Food",
-      "amountInPaise": 50000,
-      "paymentMethod": "Cash",
-      "description": "Grocery & Fresh Food Market",
-      "notes": "Scenario 2: Cash expense deducts cash balance & Essential allocation",
-      "status": "Completed",
-      "createdAt": "2026-11-04T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-3",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-05T10:09:44.066Z",
-      "type": "credit_card_expense",
-      "mainCategory": "Essential",
-      "subCategory": "Groceries",
-      "amountInPaise": 200000,
-      "paymentMethod": "Credit Card",
-      "creditCardId": "cc-hdfc-01",
-      "description": "Supermarket Household Supplies",
-      "notes": "Scenario 3: Card outstanding increases without deducting bank balance",
-      "status": "Completed",
-      "createdAt": "2026-11-05T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-4",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-06T10:09:44.066Z",
-      "type": "credit_card_payment",
-      "mainCategory": "Liability Settlement",
-      "subCategory": "Credit Card Bill Payment",
-      "amountInPaise": 200000,
-      "paymentMethod": "Bank Account",
-      "sourceAccountId": "bank-sbi-01",
-      "creditCardId": "cc-hdfc-01",
-      "description": "Bill Settlement for HDFC Card",
-      "notes": "Scenario 4: Paid from SBI; liability settled without duplicate expense",
-      "status": "Completed",
-      "createdAt": "2026-11-06T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-5",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-07T10:09:44.066Z",
-      "type": "transfer",
-      "mainCategory": "Transfer",
-      "subCategory": "Bank to Bank Transfer",
-      "amountInPaise": 500000,
-      "paymentMethod": "Bank Account",
-      "sourceAccountId": "bank-hdfc-01",
-      "destinationAccountId": "bank-sbi-01",
-      "description": "Fund transfer to SBI for bill coverage",
-      "notes": "Scenario 5: Interbank transfer; total wealth unchanged",
-      "status": "Completed",
-      "createdAt": "2026-11-07T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-6",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-08T10:09:44.066Z",
-      "type": "investment_deposit",
-      "mainCategory": "Investment",
-      "subCategory": "Mutual Funds",
-      "amountInPaise": 500000,
-      "paymentMethod": "Bank Account",
-      "sourceAccountId": "bank-hdfc-01",
-      "description": "SIP in Parag Parikh Flexi Cap",
-      "notes": "Scenario 6: Asset reallocation into investment holdings",
-      "status": "Completed",
-      "createdAt": "2026-11-08T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-7",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-09T10:09:44.066Z",
-      "type": "emergency_deposit",
-      "mainCategory": "Emergency Fund",
-      "subCategory": "Emergency Fund Deposit",
-      "amountInPaise": 300000,
-      "paymentMethod": "Bank Account",
-      "sourceAccountId": "bank-hdfc-01",
-      "description": "Monthly emergency cushion deposit",
-      "notes": "Scenario 7: Dedicated reserve build without double expense",
-      "status": "Completed",
-      "createdAt": "2026-11-09T10:09:44.066Z"
-    },
-    {
-      "id": "tx-scenario-8",
-      "userId": "user-1794473436793-0d16c1",
-      "date": "2026-11-10T10:09:44.066Z",
-      "type": "credit_card_payment",
-      "mainCategory": "Liability Settlement",
-      "subCategory": "Credit Card Bill Payment",
-      "amountInPaise": 700000,
-      "paymentMethod": "Bank Account",
-      "sourceAccountId": "bank-hdfc-01",
-      "creditCardId": "cc-hdfc-01",
-      "description": "Partial Bill Settlement for HDFC Card",
-      "notes": "Scenario 8: Paid ₹7,000 against ₹10,000 outstanding; ₹3,000 remains",
-      "status": "Completed",
-      "createdAt": "2026-11-10T10:09:44.066Z"
     }
   ],
   "budgetAllocations": [
@@ -1102,30 +923,6 @@
   "investments": [
     {
       "id": "inv-mf-01",
-      "currentValueInPaise": 545000,
-      "expectedReturnRate": 14.5,
-      "investedAmountInPaise": 500000,
-      "investmentDate": "2026-10-28T10:02:55.261Z",
-      "name": "Parag Parikh Flexi Cap Fund",
-      "notes": "Monthly SIP",
-      "riskLevel": "Moderate Risk",
-      "type": "Mutual Funds",
-      "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "inv-stocks-01",
-      "currentValueInPaise": 2820000,
-      "expectedReturnRate": 12,
-      "investedAmountInPaise": 2500000,
-      "investmentDate": "2026-08-14T10:02:55.261Z",
-      "name": "NIFTY 50 Index Basket",
-      "notes": "Long-term equity allocation",
-      "riskLevel": "Moderate Risk",
-      "type": "Stocks",
-      "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "inv-mf-01",
       "userId": "user-1794473436793-0d16c1",
       "name": "Parag Parikh Flexi Cap Fund",
       "type": "Mutual Funds",
@@ -1152,22 +949,22 @@
   "fixedDeposits": [
     {
       "id": "fd-hdfc-01",
-      "autoRenewal": false,
+      "userId": "user-1794473436793-0d16c1",
       "bankName": "HDFC Bank",
-      "compoundingFrequency": "Quarterly",
-      "durationMonths": 12,
       "fdName": "HDFC High Yield FD 1-Year",
-      "interestEarnedInPaise": 385679,
-      "interestRate": 7.5,
-      "maturityAmountInPaise": 5385679,
-      "maturityDate": "2026-12-12T10:02:55.261Z",
       "principalInPaise": 5000000,
+      "interestRate": 7.5,
+      "compoundingFrequency": "Quarterly",
+      "startDate": "2025-12-12T10:09:44.065Z",
+      "maturityDate": "2026-12-12T10:09:44.065Z",
+      "durationMonths": 12,
+      "maturityAmountInPaise": 5385679,
+      "interestEarnedInPaise": 385679,
+      "autoRenewal": false,
+      "status": "Active",
       "remindersSent": [
         "30d"
-      ],
-      "startDate": "2025-12-12T10:02:55.261Z",
-      "status": "Active",
-      "userId": "user-1794473436793-0d16c1"
+      ]
     },
     {
       "id": "fd-1794478147227",
@@ -1185,25 +982,6 @@
       "startDate": "2026-11-12T10:09:07.227Z",
       "status": "Active",
       "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "fd-hdfc-01",
-      "userId": "user-1794473436793-0d16c1",
-      "bankName": "HDFC Bank",
-      "fdName": "HDFC High Yield FD 1-Year",
-      "principalInPaise": 5000000,
-      "interestRate": 7.5,
-      "compoundingFrequency": "Quarterly",
-      "startDate": "2025-12-12T10:09:44.065Z",
-      "maturityDate": "2026-12-12T10:09:44.065Z",
-      "durationMonths": 12,
-      "maturityAmountInPaise": 5385679,
-      "interestEarnedInPaise": 385679,
-      "autoRenewal": false,
-      "status": "Active",
-      "remindersSent": [
-        "30d"
-      ]
     }
   ],
   "emergencyFunds": [
@@ -1219,7 +997,7 @@
       "currentBalanceInPaise": 3300000,
       "targetAmountInPaise": 10000000,
       "updatedAt": "2026-11-12T10:02:55.261Z",
-      "userId": "user-rjrajeshpal30"
+      "userId": "user-1794473436793-0d16c1"
     },
     {
       "id": "ef-1794473018582",
@@ -1257,20 +1035,6 @@
       "userId": "user-1794321590913"
     },
     {
-      "id": "ef-1794473437757",
-      "currentBalanceInPaise": 0,
-      "targetAmountInPaise": 10000000,
-      "updatedAt": "2026-11-12T08:50:37.757Z",
-      "userId": "user-rjrajeshpal30"
-    },
-    {
-      "id": "ef-1794477428069",
-      "currentBalanceInPaise": 0,
-      "targetAmountInPaise": 10000000,
-      "updatedAt": "2026-11-12T09:57:08.069Z",
-      "userId": "user-rjrajeshpal30"
-    },
-    {
       "id": "emergency-fund-01",
       "userId": "user-rjrajeshpal30",
       "targetAmountInPaise": 10000000,
@@ -1279,26 +1043,6 @@
     }
   ],
   "savingsGoals": [
-    {
-      "id": "saving-laptop-01",
-      "monthlyContributionInPaise": 1000000,
-      "name": "MacBook Pro Upgrade",
-      "notes": "For coding and freelance projects",
-      "savedAmountInPaise": 4500000,
-      "targetAmountInPaise": 12000000,
-      "targetDate": "2027-03-31",
-      "userId": "user-1794473436793-0d16c1"
-    },
-    {
-      "id": "saving-travel-01",
-      "monthlyContributionInPaise": 500000,
-      "name": "Annual Family Vacation",
-      "notes": "Year-end holiday",
-      "savedAmountInPaise": 3000000,
-      "targetAmountInPaise": 6000000,
-      "targetDate": "2026-12-25",
-      "userId": "user-1794473436793-0d16c1"
-    },
     {
       "id": "saving-laptop-01",
       "userId": "user-1794473436793-0d16c1",
@@ -1372,34 +1116,6 @@
         "amountInPaise": 300000
       },
       "createdAt": "2026-11-12T06:09:44.066Z"
-    }
-  ],
-  "migrations": [
-    {
-      "id": "migration-v1-canonical-ownership",
-      "name": "canonical_ownership_reconciliation_v1",
-      "version": 1,
-      "status": "completed",
-      "executedAt": "2026-11-12T12:24:55.812Z",
-      "details": {
-        "canonicalUserId": "user-1794473436793-0d16c1",
-        "canonicalEmail": "rjrajeshpal30062003@gmail.com",
-        "legacyIds": [
-          "demo-user-id",
-          "user-rjrajeshpal30"
-        ],
-        "resolvedDuplicateBudgetsCount": 3,
-        "authoritativeBudgetsCount": 2,
-        "reassigned": {
-          "bankAccounts": 6,
-          "creditCards": 3,
-          "transactions": 30,
-          "investments": 4,
-          "fixedDeposits": 3,
-          "savingsGoals": 4,
-          "notifications": 4
-        }
-      }
     }
   ],
   "emailLogs": [],
@@ -1621,5 +1337,32 @@
       "createdAt": "2026-11-12T10:10:20.072Z"
     }
   ],
-  "emailVerifications": []
+  "emailVerifications": [],
+  "migrations": [
+    {
+      "id": "migration-v1-canonical-ownership",
+      "name": "canonical_ownership_reconciliation_v1",
+      "version": 1,
+      "status": "completed",
+      "executedAt": "2026-12-06T11:22:44.860Z",
+      "details": {
+        "canonicalUserId": "user-1794473436793-0d16c1",
+        "canonicalEmail": "rjrajeshpal30062003@gmail.com",
+        "legacyIds": [
+          "demo-user-id",
+          "user-rjrajeshpal30"
+        ],
+        "resolvedDuplicateBudgetsCount": 0,
+        "reassigned": {
+          "bankAccounts": 0,
+          "creditCards": 0,
+          "transactions": 0,
+          "investments": 0,
+          "fixedDeposits": 0,
+          "savingsGoals": 0,
+          "notifications": 0
+        }
+      }
+    }
+  ]
 }
