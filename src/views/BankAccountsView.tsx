@@ -3,6 +3,7 @@ import { Landmark, Plus, ArrowRightLeft, ArrowDownRight, ArrowUpRight, CheckCirc
 import { useFinancial } from '../context/FinancialContext';
 import { useAuth } from '../context/AuthContext';
 import { api, formatINR } from '../services/api';
+import { getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
 
 export const BankAccountsView: React.FC = () => {
   const { accounts, refreshAll, transactions } = useFinancial();
@@ -77,7 +78,7 @@ export const BankAccountsView: React.FC = () => {
         paymentMethod: 'Bank Account',
         destinationAccountId: depositBankId,
         description: depositDescription,
-        date: new Date().toISOString()
+        date: toNoonUtcIso(getLocalDateString())
       });
       await refreshAll();
       setIsDepositOpen(false);
@@ -107,7 +108,7 @@ export const BankAccountsView: React.FC = () => {
         sourceAccountId: transferFromId,
         destinationAccountId: transferToId,
         description: 'Inter-bank fund transfer',
-        date: new Date().toISOString()
+        date: toNoonUtcIso(getLocalDateString())
       });
       await refreshAll();
       setIsTransferOpen(false);

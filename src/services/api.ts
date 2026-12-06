@@ -106,6 +106,9 @@ export async function apiRequest<T = any>(
       headers
     });
   } catch (netErr: any) {
+    if (netErr?.name === 'AbortError') {
+      throw netErr;
+    }
     console.error('API Network Error:', fullUrl, netErr);
     throw new Error(
       `Cannot connect to FinPulse backend at "${fullUrl}". ` +
@@ -319,8 +322,22 @@ export const api = {
   },
 
   // Dashboard
-  async getDashboardSummary() {
-    return apiRequest('/dashboard/summary');
+  async getDashboardSummary(month?: string, signal?: AbortSignal) {
+    const q = month ? `?month=${encodeURIComponent(month)}` : '';
+    return apiRequest(`/dashboard/summary${q}`, { signal });
+  },
+
+  // Analytics Overview
+  async getAnalyticsOverview(
+    params: { month?: string; year?: number; period?: 'monthly' | 'weekly' | 'yearly' } = {},
+    signal?: AbortSignal
+  ) {
+    const search = new URLSearchParams();
+    if (params.month) search.set('month', params.month);
+    if (params.year) search.set('year', String(params.year));
+    if (params.period) search.set('period', params.period);
+    const q = search.toString() ? `?${search.toString()}` : '';
+    return apiRequest(`/analytics/overview${q}`, { signal });
   },
 
   // Accounts
@@ -361,7 +378,14 @@ export const api = {
   },
 
   async resetBankAndCardSetup(confirmation: string = 'RESET') {
-    return apiRequest<{ success: boolean; message: string; closedBankCount: number; closedCardCount: number }>('/accounts/reset-financial-setup', {
+    return apiRequest<{
+      success: boolean;
+      message: string;
+      closedBankCount: number;
+      closedCardCount: number;
+      closedAccountsCount?: number;
+      closedCardsCount?: number;
+    }>('/accounts/reset-financial-setup', {
       method: 'POST',
       body: JSON.stringify({ confirmation })
     });
@@ -431,9 +455,29 @@ export const api = {
   },
 
   // Transactions
-  async getTransactions(params?: Record<string, string>) {
+  async getTransactions(params?: Record<string, string>, signal?: AbortSignal) {
     const q = params ? '?' + new URLSearchParams(params).toString() : '';
-    return apiRequest(`/transactions${q}`);
+    return apiRequest(`/transactions${q}`, { signal });
+  },
+
+  async exportTransactionsCsv() {
+    const base = getApiBase();
+    const res = await fetch(`${base}/transactions/export/csv`, {
+      credentials: 'include',
+      headers: getAuthHeaders()
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to export CSV (Status ${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'finpulse_transactions.csv';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
   },
 
   async createTransaction(data: any) {
@@ -457,9 +501,9 @@ export const api = {
   },
 
   // Budget
-  async getBudget(month?: string) {
+  async getBudget(month?: string, signal?: AbortSignal) {
     const q = month ? `?month=${encodeURIComponent(month)}` : '';
-    return apiRequest(`/budget${q}`);
+    return apiRequest(`/budget${q}`, { signal });
   },
 
   async updateBudget(data: any) {

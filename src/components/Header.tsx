@@ -11,6 +11,7 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
   const {
     activeTab,
     setIsAddTxOpen,
+    setEditingTransaction,
     unreadNotificationsCount,
     setIsAuthModalOpen,
     setActiveTab
@@ -132,7 +133,10 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
 
         {/* Primary Action Button */}
         <button
-          onClick={() => setIsAddTxOpen(true)}
+          onClick={() => {
+            setEditingTransaction(null);
+            setIsAddTxOpen(true);
+          }}
           className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg shadow-xs transition-colors whitespace-nowrap shrink-0"
         >
           <Plus className="w-4 h-4" />

@@ -1,11 +1,22 @@
-import React, { useState } from 'react';
-import { TrendingUp, Plus, Edit2, Trash2, CheckCircle2, AlertCircle, X, Sliders, Check } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { TrendingUp, Plus, Edit2, Trash2, CheckCircle2, AlertCircle, X, Sliders, Check, BarChart3, Inbox } from 'lucide-react';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer
+} from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
 import { api, formatINR } from '../services/api';
 import { IInvestment } from '../types';
+import { formatMonthYearLabel } from '../utils/dateUtils';
 
 export const InvestmentsView: React.FC = () => {
-  const { investmentsData, accounts, refreshAll } = useFinancial();
+  const { investmentsData, analyticsData, selectedMonthYear, accounts, refreshAll } = useFinancial();
 
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
 
@@ -48,6 +59,18 @@ export const InvestmentsView: React.FC = () => {
   const totalCurrentPaise = investmentsData?.totalCurrentValueInPaise || 0;
   const totalGainLossPaise = investmentsData?.totalGainLossInPaise || 0;
   const returnPercentage = investmentsData?.returnPercentage || 0;
+  const monthInvestmentDepositPaise = analyticsData?.investmentAnalytics?.periodInvestmentDepositPaise || 0;
+
+  const invChartData = useMemo(() => {
+    const map: Record<string, { name: string; Invested: number; Current: number }> = {};
+    for (const inv of investments) {
+      const t = inv.type || 'Other';
+      if (!map[t]) map[t] = { name: t, Invested: 0, Current: 0 };
+      map[t].Invested += (Number(inv.investedAmountInPaise) || 0) / 100;
+      map[t].Current += (Number(inv.currentValueInPaise) || 0) / 100;
+    }
+    return Object.values(map);
+  }, [investments]);
 
   // Auto-calculate principal and current value from units in Add form
   const handleUnitsChange = (val: string) => {
@@ -336,8 +359,43 @@ export const InvestmentsView: React.FC = () => {
           <div className={`text-2xl font-bold font-mono mt-1 ${returnPercentage >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'}`}>
             {returnPercentage >= 0 ? '+' : ''}{returnPercentage}%
           </div>
-          <span className="text-[11px] text-slate-400">ROI across {investments.length} holdings</span>
+          <span className="text-[11px] text-slate-400">
+            {formatMonthYearLabel(selectedMonthYear)} deposits: {formatINR(monthInvestmentDepositPaise)}
+          </span>
         </div>
+      </div>
+
+      {/* Portfolio Allocation & Performance Chart */}
+      <div key={`inv-chart-${selectedMonthYear}-${investments.length}`} className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 min-w-0">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-indigo-600" />
+            Portfolio Invested vs Current Valuation by Asset Class
+          </h3>
+          <span className="text-xs font-mono text-slate-500">
+            {investments.length} active holding{investments.length !== 1 ? 's' : ''}
+          </span>
+        </div>
+        {invChartData.length === 0 ? (
+          <div className="h-52 flex flex-col items-center justify-center text-xs text-slate-400 bg-slate-50/70 dark:bg-slate-800/30 rounded-xl border border-dashed border-slate-200 dark:border-slate-700">
+            <Inbox className="w-6 h-6 mb-1.5 opacity-60" />
+            <span>No investment holdings recorded yet.</span>
+          </div>
+        ) : (
+          <div className="h-56 min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={210}>
+              <BarChart data={invChartData}>
+                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                <YAxis tickFormatter={v => (v >= 1000 ? `₹${Math.round(v / 1000)}k` : `₹${v}`)} tick={{ fontSize: 11 }} />
+                <Tooltip formatter={(value: any) => [`₹${Number(value).toLocaleString('en-IN')}`, '']} />
+                <Legend />
+                <Bar dataKey="Invested" fill="#6366f1" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                <Bar dataKey="Current" fill="#059669" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
       </div>
 
       {/* Investment Holdings Table */}

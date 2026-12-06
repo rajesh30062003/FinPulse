@@ -598,7 +598,7 @@ export const SettingsView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => window.location.href = `${getApiBase()}/transactions/export/csv`}
+            onClick={() => api.exportTransactionsCsv().catch(err => alert(err?.message || 'Export failed'))}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <Download className="w-3.5 h-3.5 text-emerald-500" />
