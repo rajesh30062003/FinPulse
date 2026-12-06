@@ -89,11 +89,22 @@ function getInitialMonthYear(): string {
   return getCurrentMonthYear();
 }
 
+function getInitialPeriod(): AnalyticsPeriod {
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get('period');
+    if (fromUrl === 'weekly' || fromUrl === 'monthly' || fromUrl === 'yearly') {
+      return fromUrl;
+    }
+  }
+  return 'monthly';
+}
+
 export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { sessionState, isAuthenticated } = useAuth();
 
   const [selectedMonthYear, setSelectedMonthYearState] = useState<string>(getInitialMonthYear);
-  const [analyticsPeriod, setAnalyticsPeriod] = useState<AnalyticsPeriod>('monthly');
+  const [analyticsPeriod, setAnalyticsPeriodState] = useState<AnalyticsPeriod>(getInitialPeriod);
   const [loadedMonthYear, setLoadedMonthYear] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<IDashboardSummary | null>(null);
@@ -135,11 +146,10 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const setSelectedMonthYear = useCallback((monthYear: string) => {
     const parsed = parseMonthYear(monthYear);
     setSelectedMonthYearState(parsed.monthYear);
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('month', parsed.monthYear);
-      window.history.replaceState({}, '', url.toString());
-    }
+  }, []);
+
+  const setAnalyticsPeriod = useCallback((period: AnalyticsPeriod) => {
+    setAnalyticsPeriodState(period);
   }, []);
 
   const setMonthAndYear = useCallback(
@@ -150,32 +160,34 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const goToPrevMonth = useCallback(() => {
-    setSelectedMonthYearState(prev => {
-      const next = shiftMonthYear(prev, -1);
-      if (typeof window !== 'undefined') {
-        const url = new URL(window.location.href);
-        url.searchParams.set('month', next);
-        window.history.replaceState({}, '', url.toString());
-      }
-      return next;
-    });
+    setSelectedMonthYearState(prev => shiftMonthYear(prev, -1));
   }, []);
 
   const goToNextMonth = useCallback(() => {
-    setSelectedMonthYearState(prev => {
-      const next = shiftMonthYear(prev, 1);
-      if (typeof window !== 'undefined') {
-        const url = new URL(window.location.href);
-        url.searchParams.set('month', next);
-        window.history.replaceState({}, '', url.toString());
-      }
-      return next;
-    });
+    setSelectedMonthYearState(prev => shiftMonthYear(prev, 1));
   }, []);
 
   const goToCurrentMonth = useCallback(() => {
     setSelectedMonthYear(getCurrentMonthYear());
   }, [setSelectedMonthYear]);
+
+  // Synchronize selectedMonthYear and analyticsPeriod with URL query parameters for browser refresh persistence
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    let changed = false;
+    if (url.searchParams.get('month') !== selectedMonthYear) {
+      url.searchParams.set('month', selectedMonthYear);
+      changed = true;
+    }
+    if (url.searchParams.get('period') !== analyticsPeriod) {
+      url.searchParams.set('period', analyticsPeriod);
+      changed = true;
+    }
+    if (changed) {
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, [selectedMonthYear, analyticsPeriod]);
 
   const clearFinancialData = useCallback(() => {
     if (abortControllerRef.current) {
@@ -216,6 +228,7 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     abortControllerRef.current = controller;
     const reqId = ++requestSeqRef.current;
     const targetMonth = selectedMonthYear;
+    const targetYear = selectedYear;
     const targetPeriod = analyticsPeriod;
 
     try {
@@ -258,7 +271,7 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ] = await Promise.all([
         safeFetch(() => api.getDashboardSummary(targetMonth, controller.signal), 'dashboard summary', true),
         safeFetch(
-          () => api.getAnalyticsOverview({ month: targetMonth, period: targetPeriod }, controller.signal),
+          () => api.getAnalyticsOverview({ month: targetMonth, year: targetYear, period: targetPeriod }, controller.signal),
           'analytics overview',
           true
         ),
@@ -318,7 +331,7 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setIsMonthLoading(false);
       }
     }
-  }, [isAuthenticated, selectedMonthYear, analyticsPeriod, clearFinancialData]);
+  }, [isAuthenticated, selectedMonthYear, selectedYear, analyticsPeriod, clearFinancialData]);
 
   // Sync state when session state, selected month/year, or analytics period changes
   useEffect(() => {

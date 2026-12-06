@@ -447,6 +447,17 @@ export async function initDatabase() {
     // Run safe idempotent migration ONCE (handles backup, deduplication, and canonical ownership)
     await runIdempotentMigrations();
 
+    // Always deduplicate transactions in memory by id (protects against duplicate entries in db.json)
+    if (memoryDb.transactions && memoryDb.transactions.length > 0) {
+      const seenTxIds = new Set<string>();
+      memoryDb.transactions = memoryDb.transactions.filter(t => {
+        if (!t?.id) return true;
+        if (seenTxIds.has(t.id)) return false;
+        seenTxIds.add(t.id);
+        return true;
+      });
+    }
+
     // Ensure default demo user exists only if completely empty
     if (!memoryDb.users || memoryDb.users.length === 0) {
       await seedDemoUserAndScenarios();
