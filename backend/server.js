@@ -113,6 +113,8 @@ var TransactionSchema = new mongoose.Schema({
   notes: { type: String },
   status: { type: String, default: "Completed" },
   isDeleted: { type: Boolean, default: false },
+  idempotencyKey: { type: String, index: true },
+  metadata: { type: mongoose.Schema.Types.Mixed },
   createdAt: { type: String, default: () => (/* @__PURE__ */ new Date()).toISOString() }
 });
 TransactionSchema.index({ userId: 1, date: -1 });
@@ -178,9 +180,26 @@ var FixedDepositSchema = new mongoose.Schema({
   durationMonths: { type: Number, required: true },
   maturityAmountInPaise: { type: Number, required: true },
   interestEarnedInPaise: { type: Number, required: true },
+  calculatedInterestInPaise: { type: Number },
+  isProfitCustomized: { type: Boolean, default: false },
+  profitType: { type: String, default: "estimated" },
+  notes: { type: String },
+  sourceAccountId: { type: String },
   autoRenewal: { type: Boolean, default: false },
   status: { type: String, default: "Active" },
-  remindersSent: [{ type: String }]
+  remindersSent: [{ type: String }],
+  withdrawnAt: { type: String },
+  withdrawalType: { type: String },
+  withdrawalDestinationType: { type: String },
+  withdrawalDestinationAccountId: { type: String },
+  withdrawalTransactionId: { type: String },
+  earnedInterestAtWithdrawalInPaise: { type: Number },
+  penaltyInPaise: { type: Number },
+  otherChargesInPaise: { type: Number },
+  netWithdrawalAmountInPaise: { type: Number },
+  chargesType: { type: String },
+  withdrawalProfitType: { type: String },
+  withdrawalNotes: { type: String }
 });
 var NotificationSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
@@ -1639,6 +1658,15 @@ var LedgerService = class {
           if (bank) bank.balanceInPaise += amountInPaise;
         }
         break;
+      case "fd_withdrawal":
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find((b) => b.id === destinationAccountId);
+          if (bank) bank.balanceInPaise -= amountInPaise;
+        } else if (paymentMethod === "Cash") {
+          const cash = db.cashWallets.find((w) => isOwner(w.userId, tx.userId));
+          if (cash) cash.balanceInPaise -= amountInPaise;
+        }
+        break;
     }
   }
   /**
@@ -1724,7 +1752,11 @@ var LedgerService = class {
         const depositBank = db.bankAccounts.find((b) => b.id === destinationAccountId);
         if (!depositBank) throw new Error("Destination bank account not found");
         const cashD = db.cashWallets.find((w) => isOwner(w.userId, tx.userId));
-        if (cashD) cashD.balanceInPaise -= amountInPaise;
+        if (!cashD || cashD.balanceInPaise < amountInPaise) {
+          throw new Error("Insufficient Cash in Hand balance for this transfer");
+        }
+        cashD.balanceInPaise -= amountInPaise;
+        cashD.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
         depositBank.balanceInPaise += amountInPaise;
         break;
       case "emergency_deposit":
@@ -1767,6 +1799,23 @@ var LedgerService = class {
         if (sourceAccountId) {
           const bank = db.bankAccounts.find((b) => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise -= amountInPaise;
+        }
+        break;
+      case "fd_withdrawal":
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find((b) => b.id === destinationAccountId);
+          if (!bank) throw new Error("Destination bank account not found");
+          bank.balanceInPaise += amountInPaise;
+        } else if (paymentMethod === "Cash") {
+          let cash = db.cashWallets.find((w) => isOwner(w.userId, tx.userId));
+          if (!cash) {
+            cash = { id: `cash-${Date.now()}`, userId: tx.userId, balanceInPaise: 0, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+            db.cashWallets.push(cash);
+          }
+          cash.balanceInPaise += amountInPaise;
+          cash.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        } else {
+          throw new Error("Destination bank account or Cash wallet required for FD withdrawal");
         }
         break;
     }
@@ -2789,7 +2838,7 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
     entry.count++;
     invTypeMap.set(inv.type, entry);
   }
-  const activeFDs = userFDs.filter((f) => f.status === "Active");
+  const activeFDs = userFDs.filter((f) => f.status === "Active" || f.status === "Matured");
   const fdTotalPrincipalPaise = activeFDs.reduce((s, f) => s + (Number(f.principalInPaise) || 0), 0);
   const fdTotalMaturityPaise = activeFDs.reduce((s, f) => s + (Number(f.maturityAmountInPaise) || 0), 0);
   const activeBanks = allBanks.filter((b) => b.isActive !== false && b.status !== "Closed");
@@ -2799,7 +2848,7 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
   let cashOutflowPaise = 0;
   for (const t of activeTxs) {
     const amt = Number(t.amountInPaise) || 0;
-    if (t.type === "cash_withdrawal" || t.type === "income" && t.paymentMethod === "Cash") {
+    if (t.type === "cash_withdrawal" || (t.type === "income" || t.type === "fd_withdrawal") && t.paymentMethod === "Cash") {
       cashInflowPaise += amt;
     } else if (t.type === "cash_deposit" || t.paymentMethod === "Cash" && (isOrdinaryExpenseTransaction(t) || t.type === "investment_deposit" || t.type === "emergency_deposit")) {
       cashOutflowPaise += amt;
@@ -3489,6 +3538,32 @@ var SchedulerService = class {
 };
 
 // backend/routes/api.ts
+var userLocks = /* @__PURE__ */ new Map();
+async function withUserLock(userId, fn) {
+  const key = getEffectiveUserId(userId) || userId;
+  const previous = userLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  userLocks.set(key, previous.then(() => current, () => current));
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (userLocks.get(key) === current) {
+      userLocks.delete(key);
+    }
+  }
+}
+function addMonthsIso(startDate, months) {
+  const d = new Date(startDate.getTime());
+  const wholeMonths = Math.floor(months);
+  const targetMonth = d.getMonth() + wholeMonths;
+  d.setMonth(targetMonth);
+  return d.toISOString();
+}
 var router = Router();
 var JWT_SECRET = process.env.JWT_SECRET || "finpulse_jwt_secret_dev_2026";
 var JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || `${JWT_SECRET}_refresh_token_vault_2026`;
@@ -4483,6 +4558,182 @@ router.post("/credit-cards/pay-bill", authenticate, async (req, res) => {
     res.status(500).json({ error: err.message || "Bill payment failed" });
   }
 });
+router.get("/transfers", authenticate, (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  const db = getDb();
+  const transfers = deduplicateTransactions(
+    db.transactions.filter(
+      (t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t) && (t.type === "transfer" || t.type === "cash_deposit")
+    )
+  ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  res.json(transfers);
+});
+router.post("/transfers", authenticate, async (req, res) => {
+  return withUserLock(req.user.id, async () => {
+    const db = getDb();
+    try {
+      const {
+        transferType,
+        sourceAccountId,
+        destinationAccountId,
+        amountInPaise,
+        description,
+        notes,
+        date,
+        idempotencyKey
+      } = req.body;
+      if (transferType !== "cash_to_bank" && transferType !== "bank_to_bank") {
+        return res.status(400).json({ error: "Invalid transferType. Must be cash_to_bank or bank_to_bank." });
+      }
+      const numAmount = Math.round(Number(amountInPaise));
+      if (!Number.isFinite(numAmount) || numAmount <= 0) {
+        return res.status(400).json({ error: "Valid positive transfer amount is required." });
+      }
+      const cleanKey = typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim() : void 0;
+      if (cleanKey) {
+        const dupMem = db.transactions.find(
+          (t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t) && t.idempotencyKey === cleanKey
+        );
+        if (dupMem) {
+          return res.status(409).json({
+            error: "Duplicate transfer prevented. This transfer was already processed.",
+            transaction: dupMem
+          });
+        }
+        if (getMongoStatus().connected) {
+          const dupAtlas = await TransactionModel.findOne({
+            userId: getOwnerFilter(req.user.id),
+            idempotencyKey: cleanKey,
+            isDeleted: { $ne: true }
+          }).lean();
+          if (dupAtlas) {
+            return res.status(409).json({
+              error: "Duplicate transfer prevented. This transfer was already processed."
+            });
+          }
+        }
+      }
+      if (!destinationAccountId || typeof destinationAccountId !== "string") {
+        return res.status(400).json({ error: "Destination bank account is required." });
+      }
+      const destBank = db.bankAccounts.find((b) => b.id === destinationAccountId && isOwner(b.userId, req.user.id));
+      if (!destBank) {
+        return res.status(404).json({ error: "Destination bank account not found or unauthorized." });
+      }
+      if (destBank.isActive === false || destBank.status === "Closed") {
+        return res.status(400).json({ error: "Cannot transfer funds into a closed bank account." });
+      }
+      if (transferType === "cash_to_bank") {
+        const cashWallet = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
+        const availableCash = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
+        if (!cashWallet || availableCash < numAmount) {
+          const availFormatted = (availableCash / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+          return res.status(400).json({
+            error: `Insufficient Cash in Hand balance. Available: ${availFormatted}`
+          });
+        }
+        const prevCashBalance = cashWallet.balanceInPaise;
+        const prevCashUpdatedAt = cashWallet.updatedAt;
+        const prevDestBalance2 = destBank.balanceInPaise;
+        const tx2 = {
+          id: `tx-c2b-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+          userId: req.user.id,
+          date: normalizeTransactionDate(date),
+          type: "cash_deposit",
+          mainCategory: "Transfer",
+          subCategory: "Cash to Bank Transfer",
+          amountInPaise: numAmount,
+          paymentMethod: "Cash",
+          destinationAccountId: destBank.id,
+          description: description && String(description).trim() || `Cash to ${destBank.bankName}`,
+          notes: notes ? String(notes).trim() : void 0,
+          status: "Completed",
+          idempotencyKey: cleanKey,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        try {
+          LedgerService.applyTransaction(tx2);
+          db.transactions.unshift(tx2);
+          saveDatabase();
+          await Promise.all([
+            persistTransaction(tx2),
+            persistCashWallet(cashWallet),
+            persistBankAccount(destBank)
+          ]);
+          return res.status(201).json({
+            message: "Cash transferred to bank account successfully.",
+            transaction: tx2,
+            cash: cashWallet,
+            destinationAccount: destBank
+          });
+        } catch (persistErr) {
+          cashWallet.balanceInPaise = prevCashBalance;
+          cashWallet.updatedAt = prevCashUpdatedAt;
+          destBank.balanceInPaise = prevDestBalance2;
+          db.transactions = db.transactions.filter((t) => t.id !== tx2.id);
+          saveDatabase();
+          throw persistErr;
+        }
+      }
+      if (!sourceAccountId || typeof sourceAccountId !== "string") {
+        return res.status(400).json({ error: "Source bank account is required." });
+      }
+      if (sourceAccountId === destinationAccountId) {
+        return res.status(400).json({ error: "Source and destination bank accounts must be different." });
+      }
+      const srcBank = db.bankAccounts.find((b) => b.id === sourceAccountId && isOwner(b.userId, req.user.id));
+      if (!srcBank) {
+        return res.status(404).json({ error: "Source bank account not found or unauthorized." });
+      }
+      if (srcBank.isActive === false || srcBank.status === "Closed") {
+        return res.status(400).json({ error: "Cannot transfer funds from a closed bank account." });
+      }
+      const prevSrcBalance = srcBank.balanceInPaise;
+      const prevDestBalance = destBank.balanceInPaise;
+      const tx = {
+        id: `tx-b2b-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+        userId: req.user.id,
+        date: normalizeTransactionDate(date),
+        type: "transfer",
+        mainCategory: "Transfer",
+        subCategory: "Bank to Bank Transfer",
+        amountInPaise: numAmount,
+        paymentMethod: "Bank Account",
+        sourceAccountId: srcBank.id,
+        destinationAccountId: destBank.id,
+        description: description && String(description).trim() || `${srcBank.bankName} to ${destBank.bankName}`,
+        notes: notes ? String(notes).trim() : void 0,
+        status: "Completed",
+        idempotencyKey: cleanKey,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      try {
+        LedgerService.applyTransaction(tx);
+        db.transactions.unshift(tx);
+        saveDatabase();
+        await Promise.all([
+          persistTransaction(tx),
+          persistBankAccount(srcBank),
+          persistBankAccount(destBank)
+        ]);
+        return res.status(201).json({
+          message: "Bank to bank transfer completed successfully.",
+          transaction: tx,
+          sourceAccount: srcBank,
+          destinationAccount: destBank
+        });
+      } catch (persistErr) {
+        srcBank.balanceInPaise = prevSrcBalance;
+        destBank.balanceInPaise = prevDestBalance;
+        db.transactions = db.transactions.filter((t) => t.id !== tx.id);
+        saveDatabase();
+        throw persistErr;
+      }
+    } catch (err) {
+      return res.status(400).json({ error: err.message || "Transfer failed" });
+    }
+  });
+});
 router.get("/transactions", authenticate, (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   const db = getDb();
@@ -4533,16 +4784,26 @@ router.post("/transactions", authenticate, async (req, res) => {
       creditCardId,
       description,
       notes,
-      date
+      date,
+      idempotencyKey
     } = req.body;
     if (!type || !amountInPaise || !paymentMethod) {
       return res.status(400).json({ error: "Type, amount, and payment method are required" });
     }
-    const numAmount = Number(amountInPaise);
+    const numAmount = Math.round(Number(amountInPaise));
     if (isNaN(numAmount) || numAmount <= 0) {
       return res.status(400).json({ error: "Valid positive amount in paise is required" });
     }
     const db = getDb();
+    const cleanKey = typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim() : void 0;
+    if (cleanKey) {
+      const dupMem = db.transactions.find(
+        (t) => isOwner(t.userId, req.user.id) && isActiveTransaction(t) && t.idempotencyKey === cleanKey
+      );
+      if (dupMem) {
+        return res.status(409).json({ error: "Duplicate transaction prevented.", transaction: dupMem });
+      }
+    }
     let effectiveCreditCardId = void 0;
     let effectiveSourceAccountId = void 0;
     let effectiveDestinationAccountId = void 0;
@@ -4577,6 +4838,26 @@ router.post("/transactions", authenticate, async (req, res) => {
         return res.status(400).json({ error: "Cannot transfer funds to a closed bank account" });
       }
       effectiveSourceAccountId = srcBank.id;
+      effectiveDestinationAccountId = destBank.id;
+    } else if (type === "cash_deposit") {
+      if (!destinationAccountId) {
+        return res.status(400).json({ error: "Destination bank account is required for cash deposit" });
+      }
+      const destBank = db.bankAccounts.find((b) => b.id === destinationAccountId && isOwner(b.userId, req.user.id));
+      if (!destBank) {
+        return res.status(404).json({ error: "Destination bank account not found or unauthorized" });
+      }
+      if (destBank.isActive === false || destBank.status === "Closed") {
+        return res.status(400).json({ error: "Cannot deposit cash into a closed bank account" });
+      }
+      const cashWallet = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
+      const availableCash = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
+      if (!cashWallet || availableCash < numAmount) {
+        const availFormatted = (availableCash / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+        return res.status(400).json({
+          error: `Insufficient Cash in Hand balance. Available: ${availFormatted}`
+        });
+      }
       effectiveDestinationAccountId = destBank.id;
     } else if (paymentMethod === "Bank Account") {
       if (type === "expense" && !sourceAccountId) {
@@ -4621,6 +4902,7 @@ router.post("/transactions", authenticate, async (req, res) => {
       description: description || `${type} transaction`,
       notes,
       status: "Completed",
+      idempotencyKey: cleanKey,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     LedgerService.applyTransaction(tx);
@@ -5108,69 +5390,364 @@ router.delete("/investments/:id", authenticate, async (req, res) => {
   }
 });
 router.get("/fixed-deposits", authenticate, (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   const db = getDb();
   const fds = db.fixedDeposits.filter((f) => isOwner(f.userId, req.user.id));
   res.json(fds);
 });
 router.post("/fixed-deposits", authenticate, async (req, res) => {
-  const db = getDb();
-  const { bankName, fdName, principalInPaise, interestRate, compoundingFrequency, durationMonths, startDate, autoRenewal, sourceAccountId } = req.body;
-  if (!bankName || !fdName || !principalInPaise || !interestRate || !durationMonths) {
-    return res.status(400).json({ error: "Bank, FD name, principal, rate, and duration are required" });
-  }
-  const principal = Number(principalInPaise);
-  const rate = Number(interestRate);
-  const duration = Number(durationMonths);
-  const freq = compoundingFrequency || "Quarterly";
-  const { maturityAmountPaise, interestEarnedPaise } = LedgerService.calculateFDMaturity(principal, rate, freq, duration);
-  const start2 = startDate ? new Date(startDate) : /* @__PURE__ */ new Date();
-  const matDate = new Date(start2.getTime() + duration * 30.4375 * 864e5);
-  const newFD = {
-    id: `fd-${Date.now()}`,
-    userId: req.user.id,
-    bankName,
-    fdName,
-    principalInPaise: principal,
-    interestRate: rate,
-    compoundingFrequency: freq,
-    startDate: start2.toISOString(),
-    maturityDate: matDate.toISOString(),
-    durationMonths: duration,
-    maturityAmountInPaise: maturityAmountPaise,
-    interestEarnedInPaise: interestEarnedPaise,
-    autoRenewal: Boolean(autoRenewal),
-    status: "Active",
-    remindersSent: []
-  };
-  db.fixedDeposits.push(newFD);
-  if (sourceAccountId) {
-    const bank = db.bankAccounts.find((b) => b.id === sourceAccountId && isOwner(b.userId, req.user.id));
-    if (!bank) return res.status(404).json({ error: "Source bank account not found or unauthorized" });
-    if (bank.isActive === false || bank.status === "Closed") {
-      return res.status(400).json({ error: "Cannot create fixed deposit using a closed bank account" });
-    }
-    const tx = {
-      id: `tx-fd-${Date.now()}`,
-      userId: req.user.id,
-      date: (/* @__PURE__ */ new Date()).toISOString(),
-      type: "investment_deposit",
-      mainCategory: "Investment",
-      subCategory: "Fixed Deposit",
-      amountInPaise: principal,
-      paymentMethod: "Bank Account",
+  try {
+    const db = getDb();
+    const {
+      bankName,
+      fdName,
+      principalInPaise,
+      interestRate,
+      compoundingFrequency,
+      durationMonths,
+      startDate,
+      maturityDate,
+      autoRenewal,
       sourceAccountId,
-      description: `Fixed Deposit creation: ${fdName}`,
-      status: "Completed",
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      customProfitInPaise,
+      profitType,
+      notes
+    } = req.body;
+    if (!bankName || !fdName || principalInPaise === void 0 || interestRate === void 0 || !durationMonths) {
+      return res.status(400).json({ error: "Bank, FD name, principal, rate, and duration are required" });
+    }
+    const principal = Math.round(Number(principalInPaise));
+    const rate = Number(interestRate);
+    const duration = Number(durationMonths);
+    const freq = compoundingFrequency || "Quarterly";
+    if (!Number.isFinite(principal) || principal <= 0) {
+      return res.status(400).json({ error: "Principal amount must be greater than zero" });
+    }
+    if (!Number.isFinite(rate) || rate < 0) {
+      return res.status(400).json({ error: "Interest rate cannot be negative" });
+    }
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return res.status(400).json({ error: "Tenure duration must be greater than zero" });
+    }
+    const { interestEarnedPaise: formulaInterestPaise } = LedgerService.calculateFDMaturity(principal, rate, freq, duration);
+    let interestEarnedInPaise = formulaInterestPaise;
+    let isProfitCustomized = false;
+    if (customProfitInPaise !== void 0 && customProfitInPaise !== null && customProfitInPaise !== "") {
+      const parsedProfit = Math.round(Number(customProfitInPaise));
+      if (!Number.isFinite(parsedProfit) || parsedProfit < 0) {
+        return res.status(400).json({ error: "Expected profit / interest cannot be negative" });
+      }
+      interestEarnedInPaise = parsedProfit;
+      isProfitCustomized = parsedProfit !== formulaInterestPaise;
+    }
+    const maturityAmountInPaise = principal + interestEarnedInPaise;
+    let fundingBank;
+    if (sourceAccountId) {
+      fundingBank = db.bankAccounts.find((b) => b.id === sourceAccountId && isOwner(b.userId, req.user.id));
+      if (!fundingBank) return res.status(404).json({ error: "Source bank account not found or unauthorized" });
+      if (fundingBank.isActive === false || fundingBank.status === "Closed") {
+        return res.status(400).json({ error: "Cannot create fixed deposit using a closed bank account" });
+      }
+    }
+    const start2 = startDate ? new Date(startDate) : /* @__PURE__ */ new Date();
+    if (isNaN(start2.getTime())) {
+      return res.status(400).json({ error: "Invalid start date" });
+    }
+    const matDateIso = maturityDate && !isNaN(new Date(maturityDate).getTime()) ? new Date(maturityDate).toISOString() : addMonthsIso(start2, duration);
+    const newFD = {
+      id: `fd-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+      userId: req.user.id,
+      bankName: String(bankName).trim(),
+      fdName: String(fdName).trim(),
+      principalInPaise: principal,
+      interestRate: rate,
+      compoundingFrequency: freq,
+      startDate: start2.toISOString(),
+      maturityDate: matDateIso,
+      durationMonths: duration,
+      maturityAmountInPaise,
+      interestEarnedInPaise,
+      calculatedInterestInPaise: formulaInterestPaise,
+      isProfitCustomized,
+      profitType: profitType === "actual" ? "actual" : "estimated",
+      notes: notes ? String(notes).trim() : void 0,
+      sourceAccountId: sourceAccountId || void 0,
+      autoRenewal: Boolean(autoRenewal),
+      status: "Active",
+      remindersSent: []
     };
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    await persistTransaction(tx);
-    await persistBankAccount(bank);
+    db.fixedDeposits.push(newFD);
+    if (fundingBank && sourceAccountId) {
+      const tx = {
+        id: `tx-fd-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+        userId: req.user.id,
+        date: start2.toISOString(),
+        type: "investment_deposit",
+        mainCategory: "Investment",
+        subCategory: "Fixed Deposit",
+        amountInPaise: principal,
+        paymentMethod: "Bank Account",
+        sourceAccountId,
+        description: `Fixed Deposit creation: ${newFD.fdName}`,
+        status: "Completed",
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      LedgerService.applyTransaction(tx);
+      db.transactions.unshift(tx);
+      await persistTransaction(tx);
+      await persistBankAccount(fundingBank);
+    }
+    saveDatabase();
+    await persistFixedDeposit(newFD);
+    return res.status(201).json(newFD);
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to create fixed deposit" });
   }
-  saveDatabase();
-  await persistFixedDeposit(newFD);
-  res.status(201).json(newFD);
+});
+router.put("/fixed-deposits/:id", authenticate, async (req, res) => {
+  try {
+    const db = getDb();
+    const fd = db.fixedDeposits.find((f) => f.id === req.params.id && isOwner(f.userId, req.user.id));
+    if (!fd) return res.status(404).json({ error: "Fixed deposit not found or unauthorized" });
+    const {
+      bankName,
+      fdName,
+      principalInPaise,
+      interestRate,
+      compoundingFrequency,
+      durationMonths,
+      startDate,
+      maturityDate,
+      autoRenewal,
+      notes,
+      status,
+      customProfitInPaise,
+      expectedProfitInPaise,
+      resetProfitToFormula,
+      profitType
+    } = req.body;
+    if (fd.status === "Withdrawn" || fd.status === "Closed") {
+      if (notes !== void 0) {
+        fd.notes = notes ? String(notes).trim() : void 0;
+        saveDatabase();
+        await persistFixedDeposit(fd);
+        return res.json(fd);
+      }
+      return res.status(400).json({ error: "Cannot modify financial terms of a withdrawn Fixed Deposit." });
+    }
+    if (bankName !== void 0) {
+      if (!String(bankName).trim()) return res.status(400).json({ error: "Bank name cannot be empty" });
+      fd.bankName = String(bankName).trim();
+    }
+    if (fdName !== void 0) {
+      if (!String(fdName).trim()) return res.status(400).json({ error: "FD name cannot be empty" });
+      fd.fdName = String(fdName).trim();
+    }
+    let termsChanged = false;
+    if (principalInPaise !== void 0) {
+      const p = Math.round(Number(principalInPaise));
+      if (!Number.isFinite(p) || p <= 0) return res.status(400).json({ error: "Principal must be greater than zero" });
+      if (p !== fd.principalInPaise) termsChanged = true;
+      fd.principalInPaise = p;
+    }
+    if (interestRate !== void 0) {
+      const r = Number(interestRate);
+      if (!Number.isFinite(r) || r < 0) return res.status(400).json({ error: "Interest rate cannot be negative" });
+      if (r !== fd.interestRate) termsChanged = true;
+      fd.interestRate = r;
+    }
+    if (compoundingFrequency !== void 0) {
+      if (compoundingFrequency !== fd.compoundingFrequency) termsChanged = true;
+      fd.compoundingFrequency = compoundingFrequency;
+    }
+    if (durationMonths !== void 0) {
+      const d = Number(durationMonths);
+      if (!Number.isFinite(d) || d <= 0) return res.status(400).json({ error: "Tenure duration must be greater than zero" });
+      if (d !== fd.durationMonths) termsChanged = true;
+      fd.durationMonths = d;
+    }
+    if (startDate !== void 0) {
+      const sd = new Date(startDate);
+      if (isNaN(sd.getTime())) return res.status(400).json({ error: "Invalid start date" });
+      fd.startDate = sd.toISOString();
+    }
+    if (maturityDate !== void 0) {
+      const md = new Date(maturityDate);
+      if (isNaN(md.getTime())) return res.status(400).json({ error: "Invalid maturity date" });
+      fd.maturityDate = md.toISOString();
+    } else if (startDate !== void 0 || durationMonths !== void 0) {
+      fd.maturityDate = addMonthsIso(new Date(fd.startDate), fd.durationMonths);
+    }
+    if (autoRenewal !== void 0) fd.autoRenewal = Boolean(autoRenewal);
+    if (notes !== void 0) fd.notes = notes ? String(notes).trim() : void 0;
+    if (status === "Active" || status === "Matured") fd.status = status;
+    if (profitType === "estimated" || profitType === "actual") fd.profitType = profitType;
+    const { interestEarnedPaise: formulaInterestPaise } = LedgerService.calculateFDMaturity(
+      fd.principalInPaise,
+      fd.interestRate,
+      fd.compoundingFrequency,
+      fd.durationMonths
+    );
+    fd.calculatedInterestInPaise = formulaInterestPaise;
+    const incomingCustomProfit = customProfitInPaise !== void 0 ? customProfitInPaise : expectedProfitInPaise;
+    if (resetProfitToFormula === true) {
+      fd.interestEarnedInPaise = formulaInterestPaise;
+      fd.isProfitCustomized = false;
+    } else if (incomingCustomProfit !== void 0 && incomingCustomProfit !== null && incomingCustomProfit !== "") {
+      const parsedProfit = Math.round(Number(incomingCustomProfit));
+      if (!Number.isFinite(parsedProfit) || parsedProfit < 0) {
+        return res.status(400).json({ error: "Expected profit / interest cannot be negative" });
+      }
+      fd.interestEarnedInPaise = parsedProfit;
+      fd.isProfitCustomized = parsedProfit !== formulaInterestPaise;
+    } else if (termsChanged && !fd.isProfitCustomized) {
+      fd.interestEarnedInPaise = formulaInterestPaise;
+    }
+    fd.maturityAmountInPaise = fd.principalInPaise + fd.interestEarnedInPaise;
+    saveDatabase();
+    await persistFixedDeposit(fd);
+    return res.json(fd);
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to update fixed deposit" });
+  }
+});
+router.post("/fixed-deposits/:id/withdraw", authenticate, async (req, res) => {
+  return withUserLock(req.user.id, async () => {
+    const db = getDb();
+    try {
+      const fd = db.fixedDeposits.find((f) => f.id === req.params.id && isOwner(f.userId, req.user.id));
+      if (!fd) {
+        return res.status(404).json({ error: "Fixed deposit not found or unauthorized" });
+      }
+      if (fd.status === "Withdrawn" || fd.status === "Closed" || fd.withdrawnAt) {
+        return res.status(409).json({
+          error: "This Fixed Deposit has already been withdrawn. Multiple withdrawals are not allowed."
+        });
+      }
+      const {
+        withdrawalType,
+        earnedInterestInPaise,
+        penaltyInPaise = 0,
+        otherChargesInPaise = 0,
+        chargesType,
+        profitType,
+        destinationType,
+        destinationAccountId,
+        withdrawalDate,
+        notes
+      } = req.body;
+      if (withdrawalType !== "premature" && withdrawalType !== "maturity") {
+        return res.status(400).json({ error: "Invalid withdrawalType. Must be premature or maturity." });
+      }
+      if (destinationType !== "bank" && destinationType !== "cash") {
+        return res.status(400).json({ error: "Invalid destinationType. Must be bank or cash." });
+      }
+      const earnedInterest = Math.round(Number(earnedInterestInPaise));
+      const penalty = Math.round(Number(penaltyInPaise ?? 0));
+      const otherCharges = Math.round(Number(otherChargesInPaise ?? 0));
+      if (!Number.isFinite(earnedInterest) || earnedInterest < 0) {
+        return res.status(400).json({ error: "Earned interest / profit cannot be negative." });
+      }
+      if (!Number.isFinite(penalty) || penalty < 0) {
+        return res.status(400).json({ error: "Penalty cannot be negative." });
+      }
+      if (!Number.isFinite(otherCharges) || otherCharges < 0) {
+        return res.status(400).json({ error: "Other charges cannot be negative." });
+      }
+      const netWithdrawalAmountInPaise = fd.principalInPaise + earnedInterest - penalty - otherCharges;
+      if (netWithdrawalAmountInPaise <= 0) {
+        return res.status(400).json({ error: "Net withdrawal amount must be greater than zero after deductions." });
+      }
+      let destBank;
+      if (destinationType === "bank") {
+        if (!destinationAccountId || typeof destinationAccountId !== "string") {
+          return res.status(400).json({ error: "Destination bank account is required." });
+        }
+        destBank = db.bankAccounts.find((b) => b.id === destinationAccountId && isOwner(b.userId, req.user.id));
+        if (!destBank) {
+          return res.status(404).json({ error: "Destination bank account not found or unauthorized." });
+        }
+        if (destBank.isActive === false || destBank.status === "Closed") {
+          return res.status(400).json({ error: "Cannot credit FD proceeds into a closed bank account." });
+        }
+      }
+      const txDate = normalizeTransactionDate(withdrawalDate);
+      const breakdownNote = `Principal: \u20B9${(fd.principalInPaise / 100).toFixed(2)}, Interest: \u20B9${(earnedInterest / 100).toFixed(2)}, Penalty: \u20B9${(penalty / 100).toFixed(2)}, Charges: \u20B9${(otherCharges / 100).toFixed(2)}`;
+      const fullNote = notes && String(notes).trim() ? `${String(notes).trim()} | ${breakdownNote}` : breakdownNote;
+      const tx = {
+        id: `tx-fdw-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+        userId: req.user.id,
+        date: txDate,
+        type: "fd_withdrawal",
+        mainCategory: "Investment",
+        subCategory: withdrawalType === "premature" ? "FD Premature Withdrawal" : "FD Maturity Withdrawal",
+        amountInPaise: netWithdrawalAmountInPaise,
+        paymentMethod: destinationType === "cash" ? "Cash" : "Bank Account",
+        destinationAccountId: destinationType === "bank" ? destBank.id : void 0,
+        description: `${fd.fdName} (${fd.bankName}) - ${withdrawalType === "premature" ? "Premature Withdrawal" : "Maturity Withdrawal"}`,
+        notes: fullNote,
+        status: "Completed",
+        metadata: {
+          fdId: fd.id,
+          withdrawalType,
+          principalInPaise: fd.principalInPaise,
+          earnedInterestInPaise: earnedInterest,
+          penaltyInPaise: penalty,
+          otherChargesInPaise: otherCharges,
+          netWithdrawalAmountInPaise,
+          chargesType: chargesType || "estimated",
+          profitType: profitType || (withdrawalType === "maturity" ? "actual" : "estimated")
+        },
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const prevFD = { ...fd };
+      const existingCash = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
+      const prevCashBal = existingCash ? existingCash.balanceInPaise : null;
+      const prevBankBal = destBank ? destBank.balanceInPaise : null;
+      try {
+        LedgerService.applyTransaction(tx);
+        db.transactions.unshift(tx);
+        fd.status = "Withdrawn";
+        fd.withdrawnAt = txDate;
+        fd.withdrawalType = withdrawalType;
+        fd.withdrawalDestinationType = destinationType;
+        fd.withdrawalDestinationAccountId = destinationType === "bank" ? destBank.id : void 0;
+        fd.withdrawalTransactionId = tx.id;
+        fd.earnedInterestAtWithdrawalInPaise = earnedInterest;
+        fd.penaltyInPaise = penalty;
+        fd.otherChargesInPaise = otherCharges;
+        fd.netWithdrawalAmountInPaise = netWithdrawalAmountInPaise;
+        fd.chargesType = chargesType === "bank_confirmed" ? "bank_confirmed" : "estimated";
+        fd.withdrawalProfitType = profitType === "actual" ? "actual" : profitType === "estimated" ? "estimated" : withdrawalType === "maturity" ? "actual" : "estimated";
+        fd.withdrawalNotes = notes ? String(notes).trim() : void 0;
+        saveDatabase();
+        const updatedCash = db.cashWallets.find((w) => isOwner(w.userId, req.user.id));
+        const persistOps = [persistFixedDeposit(fd), persistTransaction(tx)];
+        if (destinationType === "bank" && destBank) {
+          persistOps.push(persistBankAccount(destBank));
+        } else if (destinationType === "cash" && updatedCash) {
+          persistOps.push(persistCashWallet(updatedCash));
+        }
+        await Promise.all(persistOps);
+        return res.json({
+          message: `Fixed Deposit withdrawn (${withdrawalType === "premature" ? "Premature" : "At Maturity"}) and proceeds credited.`,
+          fixedDeposit: fd,
+          transaction: tx,
+          bank: destBank || null,
+          cash: updatedCash || null
+        });
+      } catch (persistErr) {
+        Object.assign(fd, prevFD);
+        if (destBank && prevBankBal !== null) destBank.balanceInPaise = prevBankBal;
+        if (existingCash && prevCashBal !== null) existingCash.balanceInPaise = prevCashBal;
+        db.transactions = db.transactions.filter((t) => t.id !== tx.id);
+        saveDatabase();
+        throw persistErr;
+      }
+    } catch (err) {
+      return res.status(400).json({ error: err.message || "Fixed deposit withdrawal failed" });
+    }
+  });
 });
 router.delete("/fixed-deposits/:id", authenticate, async (req, res) => {
   const db = getDb();

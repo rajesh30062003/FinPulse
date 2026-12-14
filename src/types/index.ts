@@ -9,7 +9,8 @@ export type TransactionType =
   | 'investment_deposit'
   | 'emergency_deposit'
   | 'emergency_withdrawal'
-  | 'savings_deposit';
+  | 'savings_deposit'
+  | 'fd_withdrawal';
 
 export type MainCategory =
   | 'Essential'
@@ -96,6 +97,8 @@ export interface ITransaction {
   notes?: string;
   status: 'Completed' | 'Pending' | 'Reversed';
   isDeleted?: boolean;
+  idempotencyKey?: string;
+  metadata?: Record<string, any>;
   createdAt: string;
 }
 
@@ -150,9 +153,26 @@ export interface IFixedDeposit {
   durationMonths: number;
   maturityAmountInPaise: number;
   interestEarnedInPaise: number;
+  calculatedInterestInPaise?: number;
+  isProfitCustomized?: boolean;
+  profitType?: 'estimated' | 'actual';
+  notes?: string;
+  sourceAccountId?: string;
   autoRenewal: boolean;
-  status: 'Active' | 'Matured' | 'Closed';
+  status: 'Active' | 'Matured' | 'Withdrawn' | 'Closed';
   remindersSent: string[];
+  withdrawnAt?: string;
+  withdrawalType?: 'premature' | 'maturity';
+  withdrawalDestinationType?: 'bank' | 'cash';
+  withdrawalDestinationAccountId?: string;
+  withdrawalTransactionId?: string;
+  earnedInterestAtWithdrawalInPaise?: number;
+  penaltyInPaise?: number;
+  otherChargesInPaise?: number;
+  netWithdrawalAmountInPaise?: number;
+  chargesType?: 'estimated' | 'bank_confirmed';
+  withdrawalProfitType?: 'estimated' | 'actual';
+  withdrawalNotes?: string;
 }
 
 export interface IEmergencyFund {

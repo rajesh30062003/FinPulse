@@ -532,7 +532,7 @@ export const DashboardView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                   {s.recentTransactions.map(tx => {
-                    const isPositive = tx.type === 'income';
+                    const isPositive = tx.type === 'income' || tx.type === 'fd_withdrawal';
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
                         <td className="py-2.5 font-mono text-slate-400">

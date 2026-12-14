@@ -1,12 +1,19 @@
-import React, { useState } from 'react';
-import { Landmark, Plus, ArrowRightLeft, ArrowDownRight, ArrowUpRight, CheckCircle2, ShieldCheck, Edit3, Trash2, AlertTriangle, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Landmark, Plus, ArrowRightLeft, ArrowDownRight, CheckCircle2, Trash2, AlertTriangle, RefreshCw, Wallet, History } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { useAuth } from '../context/AuthContext';
 import { api, formatINR } from '../services/api';
-import { getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
+import { formatDisplayDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
+
+function createRequestKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `xfer-${crypto.randomUUID()}`;
+  }
+  return `xfer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export const BankAccountsView: React.FC = () => {
-  const { accounts, refreshAll, transactions } = useFinancial();
+  const { accounts, cash, refreshAll, transactions } = useFinancial();
   const { user } = useAuth();
 
   const [isAddAccountOpen, setIsAddAccountOpen] = useState(false);
@@ -16,8 +23,14 @@ export const BankAccountsView: React.FC = () => {
   const [isClosing, setIsClosing] = useState(false);
 
   // Active accounts vs closed accounts
-  const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
-  const closedAccounts = accounts.filter(a => a.isActive === false || a.status === 'Closed');
+  const activeAccounts = useMemo(
+    () => accounts.filter(a => a.isActive !== false && a.status !== 'Closed'),
+    [accounts]
+  );
+  const closedAccounts = useMemo(
+    () => accounts.filter(a => a.isActive === false || a.status === 'Closed'),
+    [accounts]
+  );
 
   // Form states
   const [bankName, setBankName] = useState('');
@@ -34,13 +47,68 @@ export const BankAccountsView: React.FC = () => {
   const [depositSource, setDepositSource] = useState('Salary');
   const [depositDescription, setDepositDescription] = useState('Salary Credit');
 
-  // Transfer form (only active accounts)
-  const [transferFromId, setTransferFromId] = useState(activeAccounts[0]?.id || accounts[0]?.id || '');
-  const [transferToId, setTransferToId] = useState(activeAccounts[1]?.id || activeAccounts[0]?.id || accounts[1]?.id || '');
+  // Transfer form (Cash to Bank & Bank to Bank)
+  const [transferType, setTransferType] = useState<'cash_to_bank' | 'bank_to_bank'>('bank_to_bank');
+  const [transferFromId, setTransferFromId] = useState(activeAccounts[0]?.id || '');
+  const [transferToId, setTransferToId] = useState(activeAccounts[1]?.id || activeAccounts[0]?.id || '');
   const [transferAmountRupees, setTransferAmountRupees] = useState('');
+  const [transferDescription, setTransferDescription] = useState('');
+  const [transferNotes, setTransferNotes] = useState('');
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferRequestKey, setTransferRequestKey] = useState<string>(createRequestKey);
 
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeAccounts.length > 0) {
+      if (!depositBankId || !activeAccounts.some(a => a.id === depositBankId)) {
+        setDepositBankId(activeAccounts[0].id);
+      }
+      if (!transferFromId || !activeAccounts.some(a => a.id === transferFromId)) {
+        setTransferFromId(activeAccounts[0].id);
+      }
+      if (!transferToId || !activeAccounts.some(a => a.id === transferToId)) {
+        const second = activeAccounts.find(a => a.id !== (transferFromId || activeAccounts[0].id)) || activeAccounts[0];
+        setTransferToId(second.id);
+      }
+    }
+  }, [activeAccounts, depositBankId, transferFromId, transferToId]);
+
+  const cashBalancePaise = cash?.balanceInPaise || 0;
+  const selectedSourceAccount = activeAccounts.find(a => a.id === transferFromId);
+  const selectedDestAccount = activeAccounts.find(a => a.id === transferToId);
+  const parsedTransferPaise = Math.round((parseFloat(transferAmountRupees) || 0) * 100);
+  const isCashInsufficient = transferType === 'cash_to_bank' && parsedTransferPaise > cashBalancePaise;
+  const isSameAccount = transferType === 'bank_to_bank' && Boolean(transferFromId) && transferFromId === transferToId;
+
+  const transferHistory = useMemo(() => {
+    return transactions
+      .filter(t => !t.isDeleted && t.status !== 'Reversed' && (t.type === 'transfer' || t.type === 'cash_deposit'))
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  }, [transactions]);
+
+  const getAccountLabel = (accountId?: string) => {
+    if (!accountId) return 'Unknown Account';
+    const found = accounts.find(a => a.id === accountId);
+    return found ? `${found.bankName} (${found.accountNickname})` : accountId;
+  };
+
+  const openTransferModal = (defaultType?: 'cash_to_bank' | 'bank_to_bank') => {
+    const resolvedType = defaultType || (activeAccounts.length < 2 ? 'cash_to_bank' : 'bank_to_bank');
+    setTransferType(resolvedType);
+    if (activeAccounts.length > 0) {
+      setTransferFromId(activeAccounts[0].id);
+      const second = activeAccounts[1] || activeAccounts[0];
+      setTransferToId(second.id);
+    }
+    setTransferAmountRupees('');
+    setTransferDescription('');
+    setTransferNotes('');
+    setTransferError(null);
+    setTransferRequestKey(createRequestKey());
+    setIsTransferOpen(true);
+  };
 
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,29 +160,67 @@ export const BankAccountsView: React.FC = () => {
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (transferFromId === transferToId) {
-      alert('Source and destination accounts must be different');
+    if (loading) return;
+    setTransferError(null);
+
+    const parsedRupees = parseFloat(transferAmountRupees);
+    if (isNaN(parsedRupees) || parsedRupees <= 0) {
+      setTransferError('Please enter a valid positive transfer amount.');
       return;
     }
+
+    const amtPaise = Math.round(parsedRupees * 100);
+    if (amtPaise <= 0) {
+      setTransferError('Transfer amount must be greater than ₹0.');
+      return;
+    }
+
+    if (!transferToId) {
+      setTransferError('Please select a destination bank account.');
+      return;
+    }
+
+    if (transferType === 'cash_to_bank') {
+      if (amtPaise > cashBalancePaise) {
+        setTransferError(`Insufficient Cash in Hand balance. Available: ${formatINR(cashBalancePaise, true)}`);
+        return;
+      }
+    } else {
+      if (!transferFromId) {
+        setTransferError('Please select a source bank account.');
+        return;
+      }
+      if (transferFromId === transferToId) {
+        setTransferError('Source and destination bank accounts must be different.');
+        return;
+      }
+    }
+
     try {
       setLoading(true);
-      const amtPaise = Math.round((parseFloat(transferAmountRupees) || 0) * 100);
-      await api.createTransaction({
-        type: 'transfer',
-        mainCategory: 'Transfer',
-        subCategory: 'Bank to Bank Transfer',
-        amountInPaise: amtPaise,
-        paymentMethod: 'Bank Account',
-        sourceAccountId: transferFromId,
+      await api.executeTransfer({
+        transferType,
+        sourceAccountId: transferType === 'bank_to_bank' ? transferFromId : undefined,
         destinationAccountId: transferToId,
-        description: 'Inter-bank fund transfer',
-        date: toNoonUtcIso(getLocalDateString())
+        amountInPaise: amtPaise,
+        description: transferDescription.trim() || undefined,
+        notes: transferNotes.trim() || undefined,
+        date: toNoonUtcIso(getLocalDateString()),
+        idempotencyKey: transferRequestKey
       });
       await refreshAll();
       setIsTransferOpen(false);
-      setMsg(`Transferred ${formatINR(amtPaise)} between accounts without altering net wealth.`);
+      setTransferAmountRupees('');
+      setTransferDescription('');
+      setTransferNotes('');
+      setTransferRequestKey(createRequestKey());
+      setMsg(
+        transferType === 'cash_to_bank'
+          ? `Transferred ${formatINR(amtPaise, true)} from Cash in Hand to ${selectedDestAccount?.bankName || 'bank account'}.`
+          : `Transferred ${formatINR(amtPaise, true)} between bank accounts without altering net wealth.`
+      );
     } catch (err: any) {
-      alert(err.message);
+      setTransferError(err.message || 'Transfer failed');
     } finally {
       setLoading(false);
     }
@@ -174,8 +280,8 @@ export const BankAccountsView: React.FC = () => {
             <span>Deposit / Add Money</span>
           </button>
           <button
-            onClick={() => setIsTransferOpen(true)}
-            disabled={activeAccounts.length < 2}
+            onClick={() => openTransferModal()}
+            disabled={activeAccounts.length === 0}
             className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 transition-colors cursor-pointer"
           >
             <ArrowRightLeft className="w-4 h-4 text-emerald-400" />
@@ -312,6 +418,87 @@ export const BankAccountsView: React.FC = () => {
             </div>
           );
         })}
+      </div>
+
+      {/* Bank Transfer History */}
+      <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <History className="w-4 h-4 text-emerald-600" />
+              <span>Bank Transfer History</span>
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Cash-to-bank deposits and inter-bank transfers. Transfers never inflate income or expenses.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openTransferModal('cash_to_bank')}
+            disabled={activeAccounts.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50 cursor-pointer self-start sm:self-auto"
+          >
+            <Wallet className="w-3.5 h-3.5" />
+            <span>Transfer Cash to Bank</span>
+          </button>
+        </div>
+
+        {transferHistory.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-400">
+            No bank transfers recorded yet. Use "Bank Transfer" to move funds between Cash in Hand and Bank Accounts.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 text-slate-400 text-left">
+                  <th className="pb-2.5 pr-3 font-medium">Date</th>
+                  <th className="pb-2.5 pr-3 font-medium">Type</th>
+                  <th className="pb-2.5 pr-3 font-medium">Source</th>
+                  <th className="pb-2.5 pr-3 font-medium">Destination</th>
+                  <th className="pb-2.5 pr-3 font-medium">Description</th>
+                  <th className="pb-2.5 font-medium text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {transferHistory.map(tx => {
+                  const isCashToBank = tx.type === 'cash_deposit';
+                  return (
+                    <tr key={tx.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                      <td className="py-2.5 pr-3 font-mono text-slate-500 whitespace-nowrap">
+                        {formatDisplayDate(tx.date)}
+                      </td>
+                      <td className="py-2.5 pr-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            isCashToBank
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                              : 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
+                          }`}
+                        >
+                          {isCashToBank ? 'Cash to Bank' : 'Bank to Bank'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-300 font-medium">
+                        {isCashToBank ? 'Cash in Hand' : getAccountLabel(tx.sourceAccountId)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-300 font-medium">
+                        {getAccountLabel(tx.destinationAccountId)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-400">
+                        <div>{tx.description}</div>
+                        {tx.notes && <div className="text-[10px] text-slate-400">{tx.notes}</div>}
+                      </td>
+                      <td className="py-2.5 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatINR(tx.amountInPaise, true)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Close Account Confirmation Modal */}
@@ -522,65 +709,284 @@ export const BankAccountsView: React.FC = () => {
         </div>
       )}
 
-      {/* Transfer Modal */}
+      {/* Transfer Modal (Cash to Bank & Bank to Bank) */}
       {isTransferOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Inter-Bank Fund Transfer</h2>
-            <p className="text-xs text-slate-500">Decreases source bank and increases target bank. Net wealth remains unchanged.</p>
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ArrowRightLeft className="w-4 h-4 text-emerald-500" />
+                  <span>Bank Transfer</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Move funds between Cash in Hand and Bank Accounts atomically without counting as income or expense.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTransferOpen(false)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-xs font-bold px-1.5 py-0.5"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Transfer Type Selector */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setTransferType('cash_to_bank');
+                  setTransferError(null);
+                  setTransferRequestKey(createRequestKey());
+                }}
+                className={`py-2 px-3 rounded-md font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  transferType === 'cash_to_bank'
+                    ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Wallet className="w-3.5 h-3.5" />
+                <span>Cash to Bank</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTransferType('bank_to_bank');
+                  setTransferError(null);
+                  setTransferRequestKey(createRequestKey());
+                }}
+                disabled={activeAccounts.length < 2}
+                className={`py-2 px-3 rounded-md font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  transferType === 'bank_to_bank'
+                    ? 'bg-white dark:bg-slate-700 text-blue-700 dark:text-blue-300 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Landmark className="w-3.5 h-3.5" />
+                <span>Bank to Bank</span>
+              </button>
+            </div>
+
             <form onSubmit={handleTransfer} className="space-y-3 text-xs">
+              {transferError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 font-medium">
+                  {transferError}
+                </div>
+              )}
+
+              {transferType === 'cash_to_bank' ? (
+                <>
+                  {/* Available Cash in Hand Banner */}
+                  <div className="p-3 rounded-lg bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between">
+                    <div>
+                      <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+                        Available Cash in Hand
+                      </span>
+                      <div className="text-lg font-bold font-mono text-emerald-800 dark:text-emerald-200">
+                        {formatINR(cashBalancePaise, true)}
+                      </div>
+                    </div>
+                    <Wallet className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+                  </div>
+
+                  {/* Destination Bank Account */}
+                  <div>
+                    <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      Destination Bank Account
+                    </label>
+                    <select
+                      value={transferToId}
+                      onChange={e => {
+                        setTransferToId(e.target.value);
+                        setTransferError(null);
+                        setTransferRequestKey(createRequestKey());
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} - {a.accountNickname} ({formatINR(a.balanceInPaise, true)})
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDestAccount && (
+                      <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
+                        <span>Selected Bank Current Balance:</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {formatINR(selectedDestAccount.balanceInPaise, true)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      From Bank Account
+                    </label>
+                    <select
+                      value={transferFromId}
+                      onChange={e => {
+                        setTransferFromId(e.target.value);
+                        setTransferError(null);
+                        setTransferRequestKey(createRequestKey());
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} - {a.accountNickname} ({formatINR(a.balanceInPaise, true)})
+                        </option>
+                      ))}
+                    </select>
+                    {selectedSourceAccount && (
+                      <div className="mt-1 text-[11px] text-slate-500 px-1 flex justify-between">
+                        <span>Current Balance:</span>
+                        <span className="font-mono font-semibold">{formatINR(selectedSourceAccount.balanceInPaise, true)}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      To Bank Account
+                    </label>
+                    <select
+                      value={transferToId}
+                      onChange={e => {
+                        setTransferToId(e.target.value);
+                        setTransferError(null);
+                        setTransferRequestKey(createRequestKey());
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} - {a.accountNickname} ({formatINR(a.balanceInPaise, true)})
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDestAccount && (
+                      <div className="mt-1 text-[11px] text-slate-500 px-1 flex justify-between">
+                        <span>Current Balance:</span>
+                        <span className="font-mono font-semibold">{formatINR(selectedDestAccount.balanceInPaise, true)}</span>
+                      </div>
+                    )}
+                    {isSameAccount && (
+                      <p className="mt-1 text-[11px] text-red-600 dark:text-red-400 font-medium">
+                        Source and destination accounts cannot be the same.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+
               <div>
-                <label className="block font-semibold mb-1">From Bank Account</label>
-                <select
-                  value={transferFromId}
-                  onChange={e => setTransferFromId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                >
-                  {accounts.map(a => (
-                    <option key={a.id} value={a.id}>
-                      {a.bankName} ({formatINR(a.balanceInPaise)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">To Bank Account</label>
-                <select
-                  value={transferToId}
-                  onChange={e => setTransferToId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                >
-                  {accounts.map(a => (
-                    <option key={a.id} value={a.id}>
-                      {a.bankName} ({formatINR(a.balanceInPaise)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">Transfer Amount (₹)</label>
+                <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  Transfer Amount (₹)
+                </label>
                 <input
                   type="number"
                   step="0.01"
+                  min="0.01"
                   required
                   placeholder="e.g. 5000"
                   value={transferAmountRupees}
-                  onChange={e => setTransferAmountRupees(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                  onChange={e => {
+                    setTransferAmountRupees(e.target.value);
+                    setTransferError(null);
+                    setTransferRequestKey(createRequestKey());
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-slate-900 dark:text-white"
+                />
+                {isCashInsufficient && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400 font-medium">
+                    Exceeds available Cash in Hand ({formatINR(cashBalancePaise, true)}).
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  Description (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder={transferType === 'cash_to_bank' ? 'e.g. Cash deposit into savings' : 'e.g. Monthly account rebalance'}
+                  value={transferDescription}
+                  onChange={e => {
+                    setTransferDescription(e.target.value);
+                    setTransferRequestKey(createRequestKey());
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
                 />
               </div>
+
+              <div>
+                <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Optional reference or branch note"
+                  value={transferNotes}
+                  onChange={e => {
+                    setTransferNotes(e.target.value);
+                    setTransferRequestKey(createRequestKey());
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                />
+              </div>
+
+              {/* Balance Impact Preview */}
+              {parsedTransferPaise > 0 && !isCashInsufficient && !isSameAccount && selectedDestAccount && (
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1 text-[11px]">
+                  <div className="font-semibold text-slate-700 dark:text-slate-200">Post-Transfer Balance Preview</div>
+                  {transferType === 'cash_to_bank' ? (
+                    <>
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>Cash in Hand:</span>
+                        <span className="font-mono">{formatINR(cashBalancePaise, true)} → {formatINR(cashBalancePaise - parsedTransferPaise, true)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>{selectedDestAccount.bankName}:</span>
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                          {formatINR(selectedDestAccount.balanceInPaise, true)} → {formatINR(selectedDestAccount.balanceInPaise + parsedTransferPaise, true)}
+                        </span>
+                      </div>
+                    </>
+                  ) : selectedSourceAccount ? (
+                    <>
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>{selectedSourceAccount.bankName}:</span>
+                        <span className="font-mono">{formatINR(selectedSourceAccount.balanceInPaise, true)} → {formatINR(selectedSourceAccount.balanceInPaise - parsedTransferPaise, true)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>{selectedDestAccount.bankName}:</span>
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                          {formatINR(selectedDestAccount.balanceInPaise, true)} → {formatINR(selectedDestAccount.balanceInPaise + parsedTransferPaise, true)}
+                        </span>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              )}
+
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isCashInsufficient || isSameAccount}
+                  className="flex-1 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
                 >
-                  Execute Transfer
+                  {loading ? 'Processing Transfer...' : transferType === 'cash_to_bank' ? 'Transfer Cash to Bank' : 'Execute Bank Transfer'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsTransferOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
+                  className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer"
                 >
                   Cancel
                 </button>

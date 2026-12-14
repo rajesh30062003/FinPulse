@@ -120,6 +120,16 @@ export class LedgerService {
           if (bank) bank.balanceInPaise += amountInPaise;
         }
         break;
+
+      case 'fd_withdrawal':
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === destinationAccountId);
+          if (bank) bank.balanceInPaise -= amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          const cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (cash) cash.balanceInPaise -= amountInPaise;
+        }
+        break;
     }
   }
 
@@ -220,7 +230,11 @@ export class LedgerService {
         const depositBank = db.bankAccounts.find(b => b.id === destinationAccountId);
         if (!depositBank) throw new Error('Destination bank account not found');
         const cashD = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
-        if (cashD) cashD.balanceInPaise -= amountInPaise;
+        if (!cashD || cashD.balanceInPaise < amountInPaise) {
+          throw new Error('Insufficient Cash in Hand balance for this transfer');
+        }
+        cashD.balanceInPaise -= amountInPaise;
+        cashD.updatedAt = new Date().toISOString();
         depositBank.balanceInPaise += amountInPaise;
         break;
 
@@ -267,6 +281,24 @@ export class LedgerService {
         if (sourceAccountId) {
           const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise -= amountInPaise;
+        }
+        break;
+
+      case 'fd_withdrawal':
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === destinationAccountId);
+          if (!bank) throw new Error('Destination bank account not found');
+          bank.balanceInPaise += amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          let cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (!cash) {
+            cash = { id: `cash-${Date.now()}`, userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
+            db.cashWallets.push(cash);
+          }
+          cash.balanceInPaise += amountInPaise;
+          cash.updatedAt = new Date().toISOString();
+        } else {
+          throw new Error('Destination bank account or Cash wallet required for FD withdrawal');
         }
         break;
     }

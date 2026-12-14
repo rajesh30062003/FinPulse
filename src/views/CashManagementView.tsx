@@ -158,7 +158,7 @@ export const CashManagementView: React.FC = () => {
           <div>
             <span className="text-slate-400">Total Cash Inflows:</span>
             <div className="font-mono font-bold text-sm text-slate-900 dark:text-white mt-0.5">
-              +{formatINR(cashTxs.filter(t => t.type === 'cash_withdrawal' || (t.type === 'income' && t.paymentMethod === 'Cash')).reduce((sum, t) => sum + t.amountInPaise, 0))}
+              +{formatINR(cashTxs.filter(t => t.type === 'cash_withdrawal' || ((t.type === 'income' || t.type === 'fd_withdrawal') && t.paymentMethod === 'Cash')).reduce((sum, t) => sum + t.amountInPaise, 0))}
             </div>
           </div>
           <div>
@@ -192,7 +192,7 @@ export const CashManagementView: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                 {cashTxs.map(t => {
-                  const isPlus = t.type === 'cash_withdrawal' || (t.type === 'income' && t.paymentMethod === 'Cash');
+                  const isPlus = t.type === 'cash_withdrawal' || ((t.type === 'income' || t.type === 'fd_withdrawal') && t.paymentMethod === 'Cash');
                   return (
                     <tr key={t.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
                       <td className="py-2.5 font-mono text-slate-400">

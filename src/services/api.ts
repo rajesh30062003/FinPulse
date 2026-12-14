@@ -403,6 +403,27 @@ export const api = {
     });
   },
 
+  // Bank Transfers (Cash to Bank & Bank to Bank)
+  async getTransfers() {
+    return apiRequest('/transfers');
+  },
+
+  async executeTransfer(data: {
+    transferType: 'cash_to_bank' | 'bank_to_bank';
+    sourceAccountId?: string;
+    destinationAccountId: string;
+    amountInPaise: number;
+    description?: string;
+    notes?: string;
+    date?: string;
+    idempotencyKey?: string;
+  }) {
+    return apiRequest('/transfers', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  },
+
   // Credit Cards
   async getCreditCards() {
     return apiRequest('/credit-cards');
@@ -559,6 +580,34 @@ export const api = {
 
   async createFixedDeposit(data: any) {
     return apiRequest('/fixed-deposits', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  },
+
+  async updateFixedDeposit(id: string, data: any) {
+    return apiRequest(`/fixed-deposits/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data)
+    });
+  },
+
+  async withdrawFixedDeposit(
+    id: string,
+    data: {
+      withdrawalType: 'premature' | 'maturity';
+      earnedInterestInPaise: number;
+      penaltyInPaise?: number;
+      otherChargesInPaise?: number;
+      chargesType?: 'estimated' | 'bank_confirmed';
+      profitType?: 'estimated' | 'actual';
+      destinationType: 'bank' | 'cash';
+      destinationAccountId?: string;
+      withdrawalDate?: string;
+      notes?: string;
+    }
+  ) {
+    return apiRequest(`/fixed-deposits/${id}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(data)
     });
