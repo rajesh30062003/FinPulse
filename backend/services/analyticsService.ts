@@ -1122,7 +1122,7 @@ export async function getAnalyticsOverview(
     entry.count++;
     invTypeMap.set(inv.type, entry);
   }
-  const activeFDs = userFDs.filter(f => f.status === 'Active');
+  const activeFDs = userFDs.filter(f => f.status === 'Active' || f.status === 'Matured');
   const fdTotalPrincipalPaise = activeFDs.reduce((s, f) => s + (Number(f.principalInPaise) || 0), 0);
   const fdTotalMaturityPaise = activeFDs.reduce((s, f) => s + (Number(f.maturityAmountInPaise) || 0), 0);
 
@@ -1135,7 +1135,7 @@ export async function getAnalyticsOverview(
   let cashOutflowPaise = 0;
   for (const t of activeTxs) {
     const amt = Number(t.amountInPaise) || 0;
-    if (t.type === 'cash_withdrawal' || (t.type === 'income' && t.paymentMethod === 'Cash')) {
+    if (t.type === 'cash_withdrawal' || ((t.type === 'income' || t.type === 'fd_withdrawal') && t.paymentMethod === 'Cash')) {
       cashInflowPaise += amt;
     } else if (t.type === 'cash_deposit' || (t.paymentMethod === 'Cash' && (isOrdinaryExpenseTransaction(t) || t.type === 'investment_deposit' || t.type === 'emergency_deposit'))) {
       cashOutflowPaise += amt;

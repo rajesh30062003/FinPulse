@@ -154,6 +154,8 @@ export const TransactionSchema = new mongoose.Schema({
   notes: { type: String },
   status: { type: String, default: 'Completed' },
   isDeleted: { type: Boolean, default: false },
+  idempotencyKey: { type: String, index: true },
+  metadata: { type: mongoose.Schema.Types.Mixed },
   createdAt: { type: String, default: () => new Date().toISOString() }
 });
 TransactionSchema.index({ userId: 1, date: -1 });
@@ -224,9 +226,26 @@ export const FixedDepositSchema = new mongoose.Schema({
   durationMonths: { type: Number, required: true },
   maturityAmountInPaise: { type: Number, required: true },
   interestEarnedInPaise: { type: Number, required: true },
+  calculatedInterestInPaise: { type: Number },
+  isProfitCustomized: { type: Boolean, default: false },
+  profitType: { type: String, default: 'estimated' },
+  notes: { type: String },
+  sourceAccountId: { type: String },
   autoRenewal: { type: Boolean, default: false },
   status: { type: String, default: 'Active' },
-  remindersSent: [{ type: String }]
+  remindersSent: [{ type: String }],
+  withdrawnAt: { type: String },
+  withdrawalType: { type: String },
+  withdrawalDestinationType: { type: String },
+  withdrawalDestinationAccountId: { type: String },
+  withdrawalTransactionId: { type: String },
+  earnedInterestAtWithdrawalInPaise: { type: Number },
+  penaltyInPaise: { type: Number },
+  otherChargesInPaise: { type: Number },
+  netWithdrawalAmountInPaise: { type: Number },
+  chargesType: { type: String },
+  withdrawalProfitType: { type: String },
+  withdrawalNotes: { type: String }
 });
 
 export const NotificationSchema = new mongoose.Schema({

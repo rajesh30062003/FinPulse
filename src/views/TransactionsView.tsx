@@ -270,8 +270,10 @@ export const TransactionsView: React.FC = () => {
             <option value="credit_card_expense">Credit Card Expense</option>
             <option value="credit_card_payment">CC Bill Payment</option>
             <option value="transfer">Bank Transfer</option>
+            <option value="cash_deposit">Cash to Bank Transfer</option>
             <option value="cash_withdrawal">Cash Withdrawal</option>
             <option value="investment_deposit">Investment Deposit</option>
+            <option value="fd_withdrawal">FD Withdrawal</option>
             <option value="emergency_deposit">Emergency Fund</option>
           </select>
 
@@ -311,6 +313,7 @@ export const TransactionsView: React.FC = () => {
               ) : (
                 filtered.map(t => {
                   const isIncome = t.type === 'income';
+                  const isFdWithdrawal = t.type === 'fd_withdrawal';
                   const isSettlement = t.type === 'credit_card_payment';
                   const isTransfer = t.type === 'transfer' || t.type === 'cash_withdrawal' || t.type === 'cash_deposit';
                   const canEdit =
@@ -332,6 +335,8 @@ export const TransactionsView: React.FC = () => {
                         <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
                           isIncome
                             ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                            : isFdWithdrawal
+                            ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
                             : isSettlement
                             ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
                             : isTransfer
@@ -354,11 +359,13 @@ export const TransactionsView: React.FC = () => {
                       <td className={`py-3 px-4 text-right font-mono font-bold whitespace-nowrap ${
                         isIncome
                           ? 'text-emerald-600 dark:text-emerald-400'
+                          : isFdWithdrawal
+                          ? 'text-indigo-600 dark:text-indigo-400'
                           : isSettlement
                           ? 'text-blue-600 dark:text-blue-400'
                           : 'text-slate-900 dark:text-white'
                       }`}>
-                        {isIncome ? '+' : '-'}{formatINR(t.amountInPaise)}
+                        {isIncome || isFdWithdrawal ? '+' : isTransfer ? '' : '-'}{formatINR(t.amountInPaise)}
                       </td>
                       <td className="py-3 px-4 text-center whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">

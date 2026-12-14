@@ -13,6 +13,7 @@ export const AddTransactionModal: React.FC = () => {
     editingTransaction,
     setEditingTransaction,
     accounts,
+    cash,
     creditCards,
     refreshAll
   } = useFinancial();
@@ -23,6 +24,7 @@ export const AddTransactionModal: React.FC = () => {
   const [mode, setMode] = useState<'expense' | 'income' | 'transfer'>(
     addTxDefaultType === 'income' ? 'income' : 'expense'
   );
+  const [transferSubType, setTransferSubType] = useState<'bank_to_bank' | 'cash_to_bank'>('bank_to_bank');
   const [mainCategory, setMainCategory] = useState<MainCategory>('Essential');
   const [subCategory, setSubCategory] = useState<string>('Food');
   const [customSubCategory, setCustomSubCategory] = useState('');
@@ -82,8 +84,14 @@ export const AddTransactionModal: React.FC = () => {
           setPaymentMethod('Bank Account');
           if (tx.destinationAccountId) setSourceAccountId(tx.destinationAccountId);
         } else if (tx.type === 'transfer') {
+          setTransferSubType('bank_to_bank');
           setPaymentMethod('Bank Account');
           if (tx.sourceAccountId) setSourceAccountId(tx.sourceAccountId);
+          if (tx.destinationAccountId) setDestinationAccountId(tx.destinationAccountId);
+        } else if (tx.type === 'cash_deposit') {
+          setMode('transfer');
+          setTransferSubType('cash_to_bank');
+          setPaymentMethod('Cash');
           if (tx.destinationAccountId) setDestinationAccountId(tx.destinationAccountId);
         } else {
           setMainCategory(tx.mainCategory === 'Fun' ? 'Fun' : tx.mainCategory === 'Investment' ? 'Investment' : 'Essential');
@@ -170,12 +178,27 @@ export const AddTransactionModal: React.FC = () => {
         return;
       }
     } else if (mode === 'transfer') {
-      txType = 'transfer';
-      finalMainCategory = 'Transfer';
-      finalSubCategory = 'Bank to Bank Transfer';
-      if (!sourceAccountId || !destinationAccountId || sourceAccountId === destinationAccountId) {
-        setError('Select two different active bank accounts for transfer');
-        return;
+      if (transferSubType === 'cash_to_bank') {
+        txType = 'cash_deposit';
+        finalMainCategory = 'Transfer';
+        finalSubCategory = 'Cash to Bank Transfer';
+        const availCash = cash?.balanceInPaise || 0;
+        if (!destinationAccountId || !activeAccounts.some(a => a.id === destinationAccountId)) {
+          setError('Please select an active destination bank account');
+          return;
+        }
+        if (amountInPaise > availCash) {
+          setError(`Insufficient Cash in Hand balance (Available: ₹${(availCash / 100).toLocaleString('en-IN')})`);
+          return;
+        }
+      } else {
+        txType = 'transfer';
+        finalMainCategory = 'Transfer';
+        finalSubCategory = 'Bank to Bank Transfer';
+        if (!sourceAccountId || !destinationAccountId || sourceAccountId === destinationAccountId) {
+          setError('Select two different active bank accounts for transfer');
+          return;
+        }
       }
     } else {
       // Expense / Investment Allocation mode
@@ -215,8 +238,8 @@ export const AddTransactionModal: React.FC = () => {
         subCategory: subCategory === 'Other' && customSubCategory ? customSubCategory : finalSubCategory,
         customSubCategory: subCategory === 'Other' ? customSubCategory : undefined,
         amountInPaise,
-        paymentMethod: mode === 'transfer' ? 'Bank Account' : paymentMethod,
-        sourceAccountId: mode === 'income' ? undefined : (paymentMethod === 'Bank Account' || mode === 'transfer' ? sourceAccountId : undefined),
+        paymentMethod: mode === 'transfer' ? (transferSubType === 'cash_to_bank' ? 'Cash' : 'Bank Account') : paymentMethod,
+        sourceAccountId: mode === 'income' || (mode === 'transfer' && transferSubType === 'cash_to_bank') ? undefined : (paymentMethod === 'Bank Account' || mode === 'transfer' ? sourceAccountId : undefined),
         destinationAccountId: mode === 'income' ? sourceAccountId : (mode === 'transfer' ? destinationAccountId : undefined),
         creditCardId: paymentMethod === 'Credit Card' ? creditCardId : undefined,
         description: description || `${finalSubCategory} ${mode}`,
@@ -372,39 +395,93 @@ export const AddTransactionModal: React.FC = () => {
 
           {/* TRANSFER MODE SPECIFIC FIELDS */}
           {mode === 'transfer' && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  From Bank Account
-                </label>
-                <select
-                  value={sourceAccountId}
-                  onChange={e => setSourceAccountId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => { setTransferSubType('cash_to_bank'); setError(null); }}
+                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    transferSubType === 'cash_to_bank'
+                      ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                      : 'text-slate-500'
+                  }`}
                 >
-                  {activeAccounts.map(a => (
-                    <option key={a.id} value={a.id}>
-                      {a.bankName} (₹{(a.balanceInPaise / 100).toLocaleString('en-IN')})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  To Bank Account
-                </label>
-                <select
-                  value={destinationAccountId}
-                  onChange={e => setDestinationAccountId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                  Cash to Bank
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setTransferSubType('bank_to_bank'); setError(null); }}
+                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    transferSubType === 'bank_to_bank'
+                      ? 'bg-white dark:bg-slate-700 text-blue-700 dark:text-blue-300 shadow-xs'
+                      : 'text-slate-500'
+                  }`}
                 >
-                  {activeAccounts.map(a => (
-                    <option key={a.id} value={a.id}>
-                      {a.bankName} (₹{(a.balanceInPaise / 100).toLocaleString('en-IN')})
-                    </option>
-                  ))}
-                </select>
+                  Bank to Bank
+                </button>
               </div>
+
+              {transferSubType === 'cash_to_bank' ? (
+                <div className="space-y-2.5">
+                  <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between">
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">Available Cash in Hand</span>
+                    <span className="font-mono font-bold text-emerald-800 dark:text-emerald-200">
+                      ₹{((cash?.balanceInPaise || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      Destination Bank Account
+                    </label>
+                    <select
+                      value={destinationAccountId}
+                      onChange={e => setDestinationAccountId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} (₹{(a.balanceInPaise / 100).toLocaleString('en-IN')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      From Bank Account
+                    </label>
+                    <select
+                      value={sourceAccountId}
+                      onChange={e => setSourceAccountId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} (₹{(a.balanceInPaise / 100).toLocaleString('en-IN')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      To Bank Account
+                    </label>
+                    <select
+                      value={destinationAccountId}
+                      onChange={e => setDestinationAccountId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      {activeAccounts.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {a.bankName} (₹{(a.balanceInPaise / 100).toLocaleString('en-IN')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
