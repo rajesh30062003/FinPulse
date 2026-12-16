@@ -42,6 +42,8 @@ export function normalizeApiUrl(rawUrl: string): string {
   return clean;
 }
 
+const DEFAULT_PRODUCTION_API_URL = 'https://finpulse-6xl1.onrender.com';
+
 export function getApiBase(): string {
   // 1. Check user override stored in browser
   if (typeof window !== 'undefined') {
@@ -57,7 +59,12 @@ export function getApiBase(): string {
     return normalizeApiUrl(envUrl);
   }
 
-  // 3. Fallback for same-origin dev server
+  // 3. Vercel Preview fallback when VITE_API_URL is scoped to Production only
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app')) {
+    return normalizeApiUrl(DEFAULT_PRODUCTION_API_URL);
+  }
+
+  // 4. Fallback for same-origin dev server
   return '/api';
 }
 

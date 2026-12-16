@@ -12,6 +12,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: false,
+        useCredentials: true,
         manifestFilename: 'manifest.webmanifest',
         includeAssets: [],
         manifest: {
