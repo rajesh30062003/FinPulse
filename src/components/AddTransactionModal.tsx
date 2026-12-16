@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle, ArrowRightLeft, CreditCard, Wallet, Landmark } from 'lucide-react';
+import { X, CheckCircle, ArrowRightLeft, CreditCard, Wallet, Landmark, WifiOff } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api } from '../services/api';
 import { TransactionType, MainCategory, PaymentMethodType } from '../types';
 import { extractCalendarDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
@@ -17,6 +18,7 @@ export const AddTransactionModal: React.FC = () => {
     creditCards,
     refreshAll
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
   const activeCards = creditCards.filter(c => c.isActive !== false && c.status !== 'Closed');
@@ -155,7 +157,7 @@ export const AddTransactionModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loading) return;
+    if (loading || isOffline) return;
     setError(null);
 
     const parsedRupees = parseFloat(amountRupees);
@@ -265,7 +267,7 @@ export const AddTransactionModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden max-h-[92vh]">
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden max-h-[90dvh]">
         {/* Header */}
         <div className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -323,6 +325,12 @@ export const AddTransactionModal: React.FC = () => {
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-6 py-3 space-y-4 text-xs">
+          {isOffline && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 flex items-center gap-2">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <span>You are offline. Saving or editing transactions is disabled until your connection is restored.</span>
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-300">
               {error}
@@ -701,8 +709,8 @@ export const AddTransactionModal: React.FC = () => {
           <div className="pt-2">
             <button
               type="submit"
-              disabled={loading}
-              className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold shadow-xs transition-colors"
+              disabled={loading || isOffline}
+              className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold shadow-xs transition-colors"
             >
               {loading ? 'Recording in Ledger...' : 'Save Transaction'}
             </button>

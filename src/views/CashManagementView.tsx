@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { Wallet, ArrowDownRight, ArrowUpRight, RotateCcw, CheckCircle2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { formatDisplayDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
 
 export const CashManagementView: React.FC = () => {
   const { cash, accounts, refreshAll, transactions } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
 
@@ -224,7 +226,7 @@ export const CashManagementView: React.FC = () => {
       {/* Withdraw Modal */}
       {isWithdrawOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Withdraw Cash from Bank Account</h2>
             <form onSubmit={handleWithdrawFromBank} className="space-y-3 text-xs">
               <div>
@@ -252,8 +254,8 @@ export const CashManagementView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-50"
                 >
                   Confirm Cash Withdrawal
                 </button>
@@ -273,7 +275,7 @@ export const CashManagementView: React.FC = () => {
       {/* Deposit Modal */}
       {isDepositOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Deposit Cash into Bank Account</h2>
             <form onSubmit={handleDepositToBank} className="space-y-3 text-xs">
               <div>
@@ -301,8 +303,8 @@ export const CashManagementView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
                 >
                   Confirm Cash Deposit
                 </button>
@@ -322,7 +324,7 @@ export const CashManagementView: React.FC = () => {
       {/* Audit Adjust Modal */}
       {isAdjustOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Cash Wallet Balance Audit</h2>
             <form onSubmit={handleAdjustBalance} className="space-y-3 text-xs">
               <div>
@@ -350,8 +352,8 @@ export const CashManagementView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
                 >
                   Save Cash Balance
                 </button>

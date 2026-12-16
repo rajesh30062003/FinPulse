@@ -7,3 +7,15 @@ coverage/
 .data/backup_*.json
 .env*
 !.env.example
+
+# Android TWA & Signing Credentials (NEVER commit keys, passwords, or APKs)
+*.jks
+*.keystore
+*.p12
+*.pk8
+*.pem
+key.properties
+android-twa/
+*.apk
+*.aab
+*.idsig

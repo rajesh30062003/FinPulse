@@ -28,6 +28,7 @@ import {
   Cell
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { formatINR } from '../services/api';
 import { formatDisplayDate, formatMonthYearLabel } from '../utils/dateUtils';
 
@@ -49,6 +50,7 @@ export const DashboardView: React.FC = () => {
     setActiveTab,
     isLoading
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const isSwitchingMonth = isMonthLoading && (!summary || loadedMonthYear !== selectedMonthYear);
 
@@ -147,14 +149,16 @@ export const DashboardView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={() => setIsAddTxOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+            disabled={isOffline}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Transaction</span>
           </button>
           <button
             onClick={() => setIsPayBillOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
+            disabled={isOffline}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
           >
             <CreditCard className="w-4 h-4 text-amber-400" />
             <span>Pay Credit Card</span>

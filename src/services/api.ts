@@ -84,6 +84,12 @@ export function getAuthHeaders(): Record<string, string> {
 // Mutex promise to deduplicate concurrent refresh calls
 let isRefreshingPromise: Promise<any> | null = null;
 
+function emitNetworkStatus(online: boolean) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('finpulse:network-status', { detail: { online } }));
+  }
+}
+
 export async function apiRequest<T = any>(
   endpoint: string,
   options: RequestInit = {},
@@ -92,6 +98,19 @@ export async function apiRequest<T = any>(
   const base = getApiBase();
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const fullUrl = `${base}${cleanEndpoint}`;
+  const method = (options.method || 'GET').toUpperCase();
+  const isWriteOperation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    emitNetworkStatus(false);
+    const offlineErr = new Error(
+      isWriteOperation
+        ? 'You are currently offline. Financial write operations are disabled until your connection is restored.'
+        : 'You are currently offline. Live financial data requires an active internet connection.'
+    );
+    (offlineErr as any).code = 'OFFLINE';
+    throw offlineErr;
+  }
 
   const headers: Record<string, string> = {
     ...getAuthHeaders(),
@@ -102,12 +121,24 @@ export async function apiRequest<T = any>(
   try {
     res = await fetch(fullUrl, {
       ...options,
+      cache: 'no-store', // Never serve stale financial or auth data from browser HTTP cache
       credentials: 'include', // Includes HttpOnly cookie in same-origin or cross-origin CORS
       headers
     });
+    emitNetworkStatus(true);
   } catch (netErr: any) {
     if (netErr?.name === 'AbortError') {
       throw netErr;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitNetworkStatus(false);
+      const offlineErr = new Error(
+        isWriteOperation
+          ? 'Connection lost before the backend could confirm this operation. Please reconnect and verify before retrying.'
+          : 'You are currently offline. Live financial data requires an active internet connection.'
+      );
+      (offlineErr as any).code = 'OFFLINE';
+      throw offlineErr;
     }
     console.error('API Network Error:', fullUrl, netErr);
     throw new Error(
@@ -482,8 +513,13 @@ export const api = {
   },
 
   async exportTransactionsCsv() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitNetworkStatus(false);
+      throw new Error('You are currently offline. Exporting transactions requires an active internet connection.');
+    }
     const base = getApiBase();
     const res = await fetch(`${base}/transactions/export/csv`, {
+      cache: 'no-store',
       credentials: 'include',
       headers: getAuthHeaders()
     });

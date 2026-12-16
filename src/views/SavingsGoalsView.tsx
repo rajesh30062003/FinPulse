@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { PiggyBank, Plus, ArrowUpRight, Trash2, Calendar, Target, CheckCircle2 } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { ISavingsGoal } from '../types';
 
 export const SavingsGoalsView: React.FC = () => {
   const { savingsGoals, accounts, refreshAll } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isContributeOpen, setIsContributeOpen] = useState(false);
@@ -148,7 +150,8 @@ export const SavingsGoalsView: React.FC = () => {
                 </div>
                 <button
                   onClick={() => handleDeleteGoal(goal.id)}
-                  className="text-slate-400 hover:text-red-500 p-1"
+                  disabled={isOffline}
+                  className="text-slate-400 hover:text-red-500 disabled:opacity-40 disabled:cursor-not-allowed p-1"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -213,7 +216,7 @@ export const SavingsGoalsView: React.FC = () => {
       {/* Add Goal Modal */}
       {isAddOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Create Savings Goal</h2>
             <form onSubmit={handleCreateGoal} className="space-y-3 text-xs">
               <div>
@@ -285,8 +288,8 @@ export const SavingsGoalsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-50"
                 >
                   Create Goal
                 </button>
@@ -306,7 +309,7 @@ export const SavingsGoalsView: React.FC = () => {
       {/* Contribute Modal */}
       {isContributeOpen && selectedGoal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
               Contribute to: {selectedGoal.name}
             </h2>
@@ -336,8 +339,8 @@ export const SavingsGoalsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-50"
                 >
                   Transfer into Goal
                 </button>

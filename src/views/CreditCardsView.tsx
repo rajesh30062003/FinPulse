@@ -11,12 +11,14 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { ICreditCard } from '../types';
 import { formatMonthYearLabel } from '../utils/dateUtils';
 
 export const CreditCardsView: React.FC = () => {
   const { creditCards, analyticsData, selectedMonthYear, refreshAll, setIsPayBillOpen, setSelectedCardForBill } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const [isAddCardOpen, setIsAddCardOpen] = useState(false);
   const [cardToClose, setCardToClose] = useState<ICreditCard | null>(null);
@@ -433,7 +435,8 @@ export const CreditCardsView: React.FC = () => {
                   )}
                   <button
                     onClick={() => handleReopenCard(card)}
-                    className="flex-1 py-2 rounded-lg border border-blue-300 dark:border-blue-700 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-600 dark:text-blue-400 font-semibold text-xs transition-colors flex items-center justify-center gap-1"
+                    disabled={isOffline}
+                    className="flex-1 py-2 rounded-lg border border-blue-300 dark:border-blue-700 hover:bg-blue-50 dark:hover:bg-blue-950/40 disabled:opacity-40 disabled:cursor-not-allowed text-blue-600 dark:text-blue-400 font-semibold text-xs transition-colors flex items-center justify-center gap-1"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Reopen Card</span>
@@ -448,7 +451,7 @@ export const CreditCardsView: React.FC = () => {
       {/* Add Card Modal */}
       {isAddCardOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Register Credit Card</h2>
             <form onSubmit={handleCreateCard} className="space-y-3 text-xs">
               <div>
@@ -525,8 +528,8 @@ export const CreditCardsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
                 >
                   Register Card
                 </button>
@@ -546,7 +549,7 @@ export const CreditCardsView: React.FC = () => {
       {/* Close Card Confirmation Modal */}
       {cardToClose && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
               <AlertCircle className="w-5 h-5" />
               <h2 className="text-base font-bold text-slate-900 dark:text-white">Close Credit Card</h2>
@@ -606,7 +609,7 @@ export const CreditCardsView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleConfirmClose}
-                disabled={isClosing}
+                disabled={isClosing || isOffline}
                 className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 {isClosing ? 'Closing Card...' : 'Confirm Close Card'}
@@ -619,7 +622,7 @@ export const CreditCardsView: React.FC = () => {
       {/* Edit Credit Limit Modal */}
       {cardToEditLimit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <Sliders className="w-4 h-4 text-blue-600" />
@@ -745,7 +748,7 @@ export const CreditCardsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={editLimitLoading || (parseFloat(newLimitRupees) * 100 < cardToEditLimit.outstandingBalanceInPaise)}
+                  disabled={editLimitLoading || isOffline || (parseFloat(newLimitRupees) * 100 < cardToEditLimit.outstandingBalanceInPaise)}
                   className="flex-1 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
                   {editLimitLoading ? 'Updating Limit...' : 'Save Credit Limit'}

@@ -22,6 +22,7 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { formatMonthYearLabel } from '../utils/dateUtils';
 
@@ -35,6 +36,7 @@ export const BudgetAllocationView: React.FC = () => {
     isMonthLoading,
     refreshAll
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   // Category bucket allocations (in Rupees)
   const [essentialRupees, setEssentialRupees] = useState('');
@@ -352,8 +354,8 @@ export const BudgetAllocationView: React.FC = () => {
                     <div className="flex items-center gap-2 pt-1">
                       <button
                         type="submit"
-                        disabled={isSavingTotalBudget}
-                        className="flex-1 flex items-center justify-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-md text-xs font-semibold"
+                        disabled={isSavingTotalBudget || isOffline}
+                        className="flex-1 flex items-center justify-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-md text-xs font-semibold"
                       >
                         <Check className="w-3.5 h-3.5" />
                         <span>{isSavingTotalBudget ? 'Saving...' : 'Save'}</span>
@@ -635,7 +637,7 @@ export const BudgetAllocationView: React.FC = () => {
                 </span>
                 <button
                   type="submit"
-                  disabled={savingAllocations}
+                  disabled={savingAllocations || isOffline}
                   className="flex items-center gap-2 px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   <Save className="w-4 h-4" />

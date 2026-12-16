@@ -185,7 +185,7 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       changed = true;
     }
     if (changed) {
-      window.history.replaceState({}, '', url.toString());
+      window.history.replaceState(window.history.state || {}, '', url.toString());
     }
   }, [selectedMonthYear, analyticsPeriod]);
 
@@ -217,6 +217,13 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const refreshAll = useCallback(async () => {
     if (!isAuthenticated) {
       clearFinancialData();
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setFetchError('You are offline. Connect to the internet to sync live financial records.');
+      setIsLoading(false);
+      setIsMonthLoading(false);
       return;
     }
 
@@ -341,6 +348,18 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       clearFinancialData();
     }
   }, [sessionState, refreshAll, clearFinancialData]);
+
+  // Automatically re-sync live financial data when internet connectivity returns
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      if (sessionState === 'authenticated') {
+        refreshAll();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [sessionState, refreshAll]);
 
   useEffect(() => {
     return () => {

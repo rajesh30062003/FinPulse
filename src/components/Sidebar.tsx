@@ -20,6 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -48,6 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
     setIsScenarioModalOpen,
     unreadNotificationsCount
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const navSections: NavSection[] = [
     {
@@ -144,8 +146,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
                   return (
                     <button
                       key={item.id}
+                      disabled={Boolean(item.isAction && isOffline)}
+                      title={item.isAction && isOffline ? 'Unavailable while offline' : undefined}
                       onClick={() => {
                         if (item.isAction) {
+                          if (isOffline) return;
                           setEditingTransaction(null);
                           setIsAddTxOpen(true);
                         } else {
@@ -155,7 +160,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
                       }}
                       className={`w-full flex items-center justify-between px-3 py-2 text-xs font-medium rounded-lg transition-colors ${
                         item.isAction
-                          ? 'bg-blue-600 text-white hover:bg-blue-500 shadow-xs'
+                          ? 'bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed shadow-xs'
                           : isActive
                           ? 'bg-blue-600/15 text-blue-400 font-semibold'
                           : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'

@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { X, Lock, Mail, User, ShieldCheck, KeyRound, AlertCircle, CheckCircle2, Server, Globe, ExternalLink, RefreshCw, Check, Settings2, LogOut } from 'lucide-react';
+import { X, Lock, Mail, User, ShieldCheck, KeyRound, AlertCircle, CheckCircle2, Server, Globe, ExternalLink, RefreshCw, Check, Settings2, LogOut, WifiOff } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { getApiBase, setCustomApiUrl, api } from '../services/api';
 
 export const AuthModal: React.FC = () => {
   const { isAuthModalOpen, setIsAuthModalOpen, refreshAll, clearFinancialData } = useFinancial();
   const { user, login, register, logout, verifyEmail, forgotPassword, resetPassword, isAuthenticated } = useAuth();
+  const { isOffline } = useNetwork();
 
   const [tab, setTab] = useState<'account' | 'login' | 'register' | 'verify' | 'forgot' | 'reset'>('account');
   const [name, setName] = useState('');
@@ -167,7 +169,7 @@ export const AuthModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
+      <div className="w-full max-w-md max-h-[90dvh] bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
           <div className="flex items-center gap-2">
@@ -189,7 +191,13 @@ export const AuthModal: React.FC = () => {
           </button>
         </div>
 
-        <div className="p-6 space-y-4 text-xs">
+        <div className="p-6 space-y-4 text-xs overflow-y-auto flex-1">
+          {isOffline && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 flex items-center gap-2">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <span>You are offline. Account verification requires an active internet connection.</span>
+            </div>
+          )}
           {error && (
             <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 space-y-2">
               <div className="flex items-start gap-2">
@@ -286,8 +294,8 @@ export const AuthModal: React.FC = () => {
               <div>
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                  disabled={loading || isOffline}
+                  className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold transition-colors"
                 >
                   {loading ? 'Verifying...' : 'Verify Code'}
                 </button>

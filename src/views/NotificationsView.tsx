@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { Bell, CheckCircle2, Clock, AlertTriangle, ShieldAlert, Check, RefreshCw, Calendar } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api } from '../services/api';
 
 export const NotificationsView: React.FC = () => {
   const { notifications, unreadNotificationsCount, refreshAll } = useFinancial();
+  const { isOffline } = useNetwork();
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -47,8 +49,8 @@ export const NotificationsView: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             onClick={handleTriggerReminderCheck}
-            disabled={loading}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+            disabled={loading || isOffline}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white transition-colors"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Check & Run Reminders Now</span>
@@ -56,7 +58,8 @@ export const NotificationsView: React.FC = () => {
           {unreadNotificationsCount > 0 && (
             <button
               onClick={handleMarkAllRead}
-              className="flex items-center gap-1 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              disabled={isOffline}
+              className="flex items-center gap-1 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
             >
               <Check className="w-4 h-4" />
               <span>Mark All as Read</span>
@@ -124,7 +127,8 @@ export const NotificationsView: React.FC = () => {
                 {!notif.isRead && (
                   <button
                     onClick={() => handleMarkRead(notif.id)}
-                    className="text-xs text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                    disabled={isOffline}
+                    className="text-xs text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
                   >
                     Mark Read
                   </button>

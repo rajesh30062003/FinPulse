@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { FlaskConical, CheckCircle2, XCircle, RotateCcw, X, ShieldCheck } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api } from '../services/api';
 
 export const ScenarioTesterModal: React.FC = () => {
   const { isScenarioModalOpen, setIsScenarioModalOpen, refreshAll } = useFinancial();
+  const { isOffline } = useNetwork();
   const [report, setReport] = useState<any[]>([]);
   const [allPassed, setAllPassed] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -46,7 +48,7 @@ export const ScenarioTesterModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="w-full max-w-4xl max-h-[90vh] bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
+      <div className="w-full max-w-4xl max-h-[90dvh] bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
           <div className="flex items-center gap-3">
@@ -75,9 +77,9 @@ export const ScenarioTesterModal: React.FC = () => {
 
           <div className="flex items-center gap-2">
             <button
-              disabled={resetting}
+              disabled={resetting || isOffline}
               onClick={handleReset}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
             >
               <RotateCcw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />
               Reset Demo Suite

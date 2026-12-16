@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Landmark, Plus, ArrowRightLeft, ArrowDownRight, CheckCircle2, Trash2, AlertTriangle, RefreshCw, Wallet, History } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { useAuth } from '../context/AuthContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { formatDisplayDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
 
@@ -15,6 +16,7 @@ function createRequestKey(): string {
 export const BankAccountsView: React.FC = () => {
   const { accounts, cash, refreshAll, transactions } = useFinancial();
   const { user } = useAuth();
+  const { isOffline } = useNetwork();
 
   const [isAddAccountOpen, setIsAddAccountOpen] = useState(false);
   const [isDepositOpen, setIsDepositOpen] = useState(false);
@@ -406,8 +408,8 @@ export const BankAccountsView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleReopenAccount(acc.id, acc.bankName)}
-                      disabled={loading}
-                      className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 font-medium flex items-center gap-1 px-2 py-1 rounded hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors cursor-pointer"
+                      disabled={loading || isOffline}
+                      className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed font-medium flex items-center gap-1 px-2 py-1 rounded hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors cursor-pointer"
                     >
                       <RefreshCw className="w-3 h-3" />
                       <span>Reopen Account</span>
@@ -504,7 +506,7 @@ export const BankAccountsView: React.FC = () => {
       {/* Close Account Confirmation Modal */}
       {accountToClose && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <div className="flex items-center gap-2.5 text-red-600">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">Confirm Account Closure</h2>
@@ -534,7 +536,7 @@ export const BankAccountsView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleConfirmClose}
-                disabled={isClosing}
+                disabled={isClosing || isOffline}
                 className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 {isClosing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
@@ -555,7 +557,7 @@ export const BankAccountsView: React.FC = () => {
       {/* Add Bank Modal */}
       {isAddAccountOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Add New Bank Account</h2>
             <form onSubmit={handleCreateAccount} className="space-y-3 text-xs">
               <div>
@@ -618,8 +620,8 @@ export const BankAccountsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
                 >
                   Save Bank Account
                 </button>
@@ -639,7 +641,7 @@ export const BankAccountsView: React.FC = () => {
       {/* Deposit Modal */}
       {isDepositOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Deposit / Add Money into Bank</h2>
             <form onSubmit={handleDeposit} className="space-y-3 text-xs">
               <div>
@@ -691,8 +693,8 @@ export const BankAccountsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-50"
                 >
                   Record Deposit
                 </button>
@@ -712,7 +714,7 @@ export const BankAccountsView: React.FC = () => {
       {/* Transfer Modal (Cash to Bank & Bank to Bank) */}
       {isTransferOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[90dvh] overflow-y-auto">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -978,7 +980,7 @@ export const BankAccountsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading || isCashInsufficient || isSameAccount}
+                  disabled={loading || isCashInsufficient || isSameAccount || isOffline}
                   className="flex-1 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
                 >
                   {loading ? 'Processing Transfer...' : transferType === 'cash_to_bank' ? 'Transfer Cash to Bank' : 'Execute Bank Transfer'}

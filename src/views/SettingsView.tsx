@@ -2,11 +2,13 @@ import React, { useState, useEffect } from 'react';
 import { Settings, User, Mail, Database, Save, RotateCcw, ShieldCheck, CheckCircle2, Download, Server, RefreshCw, AlertTriangle, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, getApiBase, setCustomApiUrl } from '../services/api';
 
 export const SettingsView: React.FC = () => {
   const { user, refreshUser } = useAuth();
   const { accounts, creditCards, refreshAll, setIsScenarioModalOpen } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const [name, setName] = useState(user?.name || '');
   const [currency, setCurrency] = useState(user?.currency || 'INR');
@@ -440,8 +442,8 @@ export const SettingsView: React.FC = () => {
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={saving}
-            className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-xs transition-colors"
+            disabled={saving || isOffline}
+            className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold text-xs shadow-xs transition-colors"
           >
             <Save className="w-4 h-4" />
             <span>{saving ? 'Saving Changes...' : 'Save All Preferences'}</span>
@@ -480,8 +482,8 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               onClick={handleUpdateBackendUrl}
-              disabled={isTestingBackend}
-              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              disabled={isTestingBackend || isOffline}
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               {isTestingBackend ? (
                 <>
@@ -563,7 +565,7 @@ export const SettingsView: React.FC = () => {
               setResetInput('');
               setShowResetModal(true);
             }}
-            disabled={activeAccounts.length === 0 && activeCards.length === 0}
+            disabled={(activeAccounts.length === 0 && activeCards.length === 0) || isOffline}
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -583,7 +585,8 @@ export const SettingsView: React.FC = () => {
           <button
             type="button"
             onClick={handleResetDemoData}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold"
+            disabled={isOffline}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Reset Demo Ledger Suite</span>
@@ -610,7 +613,7 @@ export const SettingsView: React.FC = () => {
       {/* Reset Confirmation Modal */}
       {showResetModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-red-200 dark:border-red-900/60 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-red-200 dark:border-red-900/60 p-6 space-y-4">
             <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
               <AlertTriangle className="w-5 h-5" />
               <h2 className="text-base font-bold text-slate-900 dark:text-white">Confirm Financial Setup Reset</h2>
@@ -652,7 +655,7 @@ export const SettingsView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleResetBankAndCardSetup}
-                disabled={resetInput.trim() !== 'RESET' || isResetting}
+                disabled={resetInput.trim() !== 'RESET' || isResetting || isOffline}
                 className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 {isResetting ? 'Resetting...' : 'Confirm Reset'}

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle2, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { X, CheckCircle2, AlertTriangle, ShieldCheck, WifiOff } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 
 export const CreditCardBillModal: React.FC = () => {
@@ -12,6 +13,7 @@ export const CreditCardBillModal: React.FC = () => {
     accounts,
     refreshAll
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const [cardId, setCardId] = useState('');
   const [sourceAccountId, setSourceAccountId] = useState('');
@@ -45,6 +47,7 @@ export const CreditCardBillModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isOffline) return;
     setError(null);
 
     const parsedRupees = parseFloat(paymentAmountRupees);
@@ -95,7 +98,7 @@ export const CreditCardBillModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
+      <div className="w-full max-w-md max-h-[90dvh] bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -117,7 +120,13 @@ export const CreditCardBillModal: React.FC = () => {
           </span>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs">
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs overflow-y-auto flex-1">
+          {isOffline && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 flex items-center gap-2">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <span>You are offline. Credit card bill payments are disabled until reconnected.</span>
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-300">
               {error}
@@ -238,7 +247,7 @@ export const CreditCardBillModal: React.FC = () => {
 
           <button
             type="submit"
-            disabled={loading || activeAccounts.length === 0}
+            disabled={loading || activeAccounts.length === 0 || isOffline}
             className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold shadow-xs transition-colors cursor-pointer"
           >
             {loading ? 'Processing Settlement...' : 'Confirm Bill Payment'}

@@ -14,13 +14,16 @@ import {
   Sparkles,
   Check,
   Eye,
-  EyeOff
+  EyeOff,
+  WifiOff
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useNetwork } from '../context/NetworkContext';
 import { getApiBase, setCustomApiUrl } from '../services/api';
 
 export const AuthView: React.FC = () => {
   const { login, register, forgotPassword, resetPassword } = useAuth();
+  const { isOffline } = useNetwork();
 
   const [tab, setTab] = useState<'login' | 'register' | 'forgot' | 'reset'>('login');
   const [name, setName] = useState('');
@@ -310,8 +313,8 @@ export const AuthView: React.FC = () => {
                     <button
                       type="button"
                       onClick={testAndSaveBackend}
-                      disabled={isTestingBackend}
-                      className="flex-1 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs flex items-center justify-center gap-1.5 transition-colors"
+                      disabled={isTestingBackend || isOffline}
+                      className="flex-1 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-1.5 transition-colors"
                     >
                       {isTestingBackend ? (
                         <>
@@ -375,6 +378,23 @@ export const AuthView: React.FC = () => {
             )}
 
             <div className="p-6 space-y-4">
+              {/* Offline Banner */}
+              {isOffline && (
+                <div
+                  role="status"
+                  data-testid="auth-offline-banner"
+                  className="p-3.5 rounded-xl bg-amber-950/70 border border-amber-700/80 text-amber-200 text-xs flex items-start gap-2.5"
+                >
+                  <WifiOff className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">No Internet Connection</p>
+                    <p className="text-[11px] text-amber-300/90 mt-0.5 leading-relaxed">
+                      You are offline. Connect to the internet to sign in, register, or access your FinPulse Vault.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Error Banner */}
               {error && (
                 <div className="p-3.5 rounded-xl bg-red-950/70 border border-red-800/80 text-red-300 text-xs space-y-2">
@@ -460,8 +480,8 @@ export const AuthView: React.FC = () => {
 
                   <button
                     type="submit"
-                    disabled={loading}
-                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all mt-2 cursor-pointer"
+                    disabled={loading || isOffline}
+                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all mt-2 cursor-pointer"
                   >
                     {loading ? (
                       <>
@@ -582,8 +602,8 @@ export const AuthView: React.FC = () => {
 
                   <button
                     type="submit"
-                    disabled={loading}
-                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer mt-1"
+                    disabled={loading || isOffline}
+                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer mt-1"
                   >
                     {loading ? (
                       <>
@@ -629,8 +649,8 @@ export const AuthView: React.FC = () => {
 
                   <button
                     type="submit"
-                    disabled={loading}
-                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    disabled={loading || isOffline}
+                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
                   >
                     {loading ? (
                       <>
@@ -714,8 +734,8 @@ export const AuthView: React.FC = () => {
                   <div className="space-y-2 pt-2">
                     <button
                       type="submit"
-                      disabled={loading}
-                      className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                      disabled={loading || isOffline}
+                      className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
                     >
                       {loading ? (
                         <>

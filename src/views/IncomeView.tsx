@@ -10,6 +10,7 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import {
   extractMonthYear,
@@ -21,6 +22,7 @@ import {
 
 export const IncomeView: React.FC = () => {
   const { transactions, accounts, refreshAll, selectedMonthYear } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
 
@@ -256,7 +258,7 @@ export const IncomeView: React.FC = () => {
       {/* Record Income Modal */}
       {isRecordOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Record Income Inflow</h2>
             <form onSubmit={handleRecordIncome} className="space-y-3 text-xs">
               <div>
@@ -326,8 +328,8 @@ export const IncomeView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Confirm Income
                 </button>

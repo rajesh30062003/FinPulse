@@ -10,6 +10,7 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { ITransaction } from '../types';
 import { extractMonthYear, formatDisplayDate, formatMonthYearLabel } from '../utils/dateUtils';
@@ -30,6 +31,7 @@ export const TransactionsView: React.FC = () => {
     setEditingTransaction,
     setIsAddTxOpen
   } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const [scope, setScope] = useState<'month' | 'all'>('month');
   const [search, setSearch] = useState('');
@@ -157,7 +159,8 @@ export const TransactionsView: React.FC = () => {
 
           <button
             onClick={handleExportCSV}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            disabled={isOffline}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <Download className="w-4 h-4" />
             <span>Export CSV</span>
@@ -372,16 +375,18 @@ export const TransactionsView: React.FC = () => {
                           {canEdit && (
                             <button
                               onClick={() => handleEdit(t)}
-                              title="Edit transaction"
-                              className="p-1 rounded text-slate-400 hover:text-blue-600 transition-colors cursor-pointer"
+                              disabled={isOffline}
+                              title={isOffline ? 'Unavailable while offline' : 'Edit transaction'}
+                              className="p-1.5 rounded text-slate-400 hover:text-blue-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
                           )}
                           <button
                             onClick={() => handleDelete(t.id)}
-                            title="Reverse and delete transaction"
-                            className="p-1 rounded text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                            disabled={isOffline}
+                            title={isOffline ? 'Unavailable while offline' : 'Reverse and delete transaction'}
+                            className="p-1.5 rounded text-slate-400 hover:text-red-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>

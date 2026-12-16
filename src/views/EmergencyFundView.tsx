@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { ShieldAlert, Plus, ArrowDownRight, ArrowUpRight, Edit2, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 
 export const EmergencyFundView: React.FC = () => {
   const { emergencyFund, accounts, refreshAll, transactions } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const activeAccounts = accounts.filter(a => a.isActive !== false && a.status !== 'Closed');
 
@@ -228,7 +230,7 @@ export const EmergencyFundView: React.FC = () => {
       {/* Target Modal */}
       {isEditTargetOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Update Emergency Fund Target</h2>
             <form onSubmit={handleUpdateTarget} className="space-y-3 text-xs">
               <div>
@@ -244,8 +246,8 @@ export const EmergencyFundView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
                 >
                   Save Target
                 </button>
@@ -265,7 +267,7 @@ export const EmergencyFundView: React.FC = () => {
       {/* Deposit Modal */}
       {isDepositOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Deposit to Emergency Fund</h2>
             <form onSubmit={handleDeposit} className="space-y-3 text-xs">
               <div>
@@ -302,8 +304,8 @@ export const EmergencyFundView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-50"
                 >
                   Deposit Funds
                 </button>
@@ -323,7 +325,7 @@ export const EmergencyFundView: React.FC = () => {
       {/* Withdraw Modal */}
       {isWithdrawOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Withdraw from Emergency Fund</h2>
             <form onSubmit={handleWithdraw} className="space-y-3 text-xs">
               <div>
@@ -350,8 +352,8 @@ export const EmergencyFundView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 rounded-lg bg-amber-600 text-white font-semibold"
+                  disabled={loading || isOffline}
+                  className="flex-1 py-2 rounded-lg bg-amber-600 text-white font-semibold disabled:opacity-50"
                 >
                   Confirm Withdrawal
                 </button>

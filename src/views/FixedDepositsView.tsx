@@ -15,6 +15,7 @@ import {
   X
 } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
+import { useNetwork } from '../context/NetworkContext';
 import { api, formatINR } from '../services/api';
 import { IFixedDeposit } from '../types';
 import { extractCalendarDate, formatDisplayDate, getLocalDateString, toNoonUtcIso } from '../utils/dateUtils';
@@ -74,6 +75,7 @@ function estimateAccruedPrematureInterestPaise(fd: IFixedDeposit, withdrawalDate
 
 export const FixedDepositsView: React.FC = () => {
   const { fixedDeposits, accounts, cash, refreshAll } = useFinancial();
+  const { isOffline } = useNetwork();
 
   const activeAccounts = useMemo(
     () => accounts.filter(a => a.isActive !== false && a.status !== 'Closed'),
@@ -1094,7 +1096,7 @@ export const FixedDepositsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || isOffline}
                   className="flex-1 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
                 >
                   {loading ? 'Booking...' : 'Book Fixed Deposit'}
@@ -1321,7 +1323,7 @@ export const FixedDepositsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || isOffline}
                   className="flex-1 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
                 >
                   {loading ? 'Saving Changes...' : 'Save Changes'}
@@ -1618,7 +1620,7 @@ export const FixedDepositsView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  disabled={loading || withdrawNetPaise <= 0 || (withdrawalType === 'premature' && !prematureConfirmed)}
+                  disabled={loading || isOffline || withdrawNetPaise <= 0 || (withdrawalType === 'premature' && !prematureConfirmed)}
                   className={`flex-1 py-2.5 rounded-lg text-white font-semibold disabled:opacity-50 cursor-pointer ${
                     withdrawalType === 'premature'
                       ? 'bg-amber-600 hover:bg-amber-500'
@@ -1647,7 +1649,7 @@ export const FixedDepositsView: React.FC = () => {
       {/* DELETE CONFIRMATION MODAL */}
       {deletingFD && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <div className="flex items-center gap-2.5 text-red-600">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">Confirm Delete Fixed Deposit</h2>
@@ -1660,7 +1662,7 @@ export const FixedDepositsView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleConfirmDeleteFD}
-                disabled={loading}
+                disabled={loading || isOffline}
                 className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-semibold text-xs cursor-pointer"
               >
                 {loading ? 'Deleting...' : 'Confirm Delete FD'}
