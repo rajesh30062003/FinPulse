@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.finpulse.app",
+      "sha256_cert_fingerprints": [
+        "50:18:4E:54:94:CA:99:36:7A:A2:1C:28:18:1D:93:6A:A2:1E:16:C5:6A:11:EA:65:A1:18:C5:CD:F3:2F:82:3F"
+      ]
+    }
+  }
+]

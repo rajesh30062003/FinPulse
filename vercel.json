@@ -6,7 +6,7 @@
   "cleanUrls": true,
   "rewrites": [
     {
-      "source": "/((?!assets/|favicon.ico|api/).*)",
+      "source": "/((?!assets/|favicon.ico|api/|\\.well-known/).*)",
       "destination": "/index.html"
     }
   ],
