@@ -1,9 +1,30 @@
 node_modules/
 build/
 dist/
+dist-mobile/
 coverage/
 .DS_Store
 *.log
 .data/backup_*.json
 .env*
 !.env.example
+
+# Android generated files
+android/.gradle/
+android/local.properties
+android/**/build/
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
+
+# Android signing credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# Release APK files
+*.apk
+*.aab
+# Android Studio local settings
+android/.idea/
