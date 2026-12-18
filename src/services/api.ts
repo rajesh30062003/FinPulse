@@ -53,6 +53,14 @@ export function normalizeApiUrl(rawUrl: string): string {
   return clean;
 }
 
+export function getEnvApiUrl(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && typeof import.meta.env !== 'undefined'
+      ? import.meta.env.VITE_API_URL
+      : undefined;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 export function getApiBase(): string {
   // 1. Check user override stored in browser
   if (typeof window !== 'undefined') {
@@ -63,7 +71,7 @@ export function getApiBase(): string {
   }
 
   // 2. Check Vite environment variable VITE_API_URL
-  const envUrl = (import.meta.env.VITE_API_URL as string | undefined)?.trim();
+  const envUrl = getEnvApiUrl();
   if (envUrl) {
     return normalizeApiUrl(envUrl);
   }

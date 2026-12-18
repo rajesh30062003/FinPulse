@@ -18,7 +18,7 @@ import {
   Download
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { getApiBase, setCustomApiUrl } from '../services/api';
+import { getApiBase, getEnvApiUrl, setCustomApiUrl } from '../services/api';
 import { BrandMark } from './BrandMark';
 import { ReleaseCenterSection } from './ReleaseCenterSection';
 
@@ -57,7 +57,7 @@ export const AuthView: React.FC = () => {
   const [backendStatus, setBackendStatus] = useState<{ online?: boolean; msg?: string } | null>(null);
 
   useEffect(() => {
-    setBackendUrlInput(localStorage.getItem('finpulse_api_url') || (import.meta.env.VITE_API_URL as string) || '');
+    setBackendUrlInput(localStorage.getItem('finpulse_api_url') || getEnvApiUrl());
   }, []);
 
   const testAndSaveBackend = async () => {
