@@ -2264,7 +2264,10 @@ export async function revokeAllUserRefreshTokens(
 export async function resetPasswordAndRevokeTokensAtomic(params: {
   user: IUser;
   newPasswordHash: string;
+  expectedResetOtpHash?: string;
+  nowMs?: number;
 }): Promise<IUser> {
+  const nowMs = params.nowMs ?? Date.now();
   const updatedFields: Partial<IUser> = {
     passwordHash: params.newPasswordHash,
     resetPasswordOtp: undefined,
@@ -2290,7 +2293,21 @@ export async function resetPasswordAndRevokeTokensAtomic(params: {
           if (idx < 0) {
             throw new FinancialValidationError('User not found', 404);
           }
-          const updatedUser: IUser = { ...fsStore.users[idx], ...updatedFields };
+          const currentUser = fsStore.users[idx];
+          if (
+            params.expectedResetOtpHash !== undefined &&
+            (!currentUser.resetPasswordOtp ||
+              currentUser.resetPasswordOtp !== params.expectedResetOtpHash ||
+              !currentUser.resetPasswordExpires ||
+              currentUser.resetPasswordExpires < nowMs)
+          ) {
+            throw new FinancialValidationError(
+              'Invalid or expired reset code. Please request a new one.',
+              400,
+              'OTP_ALREADY_CONSUMED'
+            );
+          }
+          const updatedUser: IUser = { ...currentUser, ...updatedFields };
           fsStore.users[idx] = updatedUser;
 
           await fsStore.onWrite?.('refreshTokens');
@@ -2313,8 +2330,13 @@ export async function resetPasswordAndRevokeTokensAtomic(params: {
       try {
         let committedUser: IUser | null = null;
         await session.withTransaction(async () => {
+          const matchFilter: Record<string, any> = { id: params.user.id };
+          if (params.expectedResetOtpHash !== undefined) {
+            matchFilter.resetPasswordOtp = params.expectedResetOtpHash;
+            matchFilter.resetPasswordExpires = { $gte: nowMs };
+          }
           const updatedDoc: any = await UserModel.findOneAndUpdate(
-            { id: params.user.id },
+            matchFilter,
             {
               $set: {
                 passwordHash: params.newPasswordHash,
@@ -2331,7 +2353,13 @@ export async function resetPasswordAndRevokeTokensAtomic(params: {
             { session, returnDocument: 'after' }
           ).lean();
           if (!updatedDoc) {
-            throw new FinancialValidationError('User not found', 404);
+            throw new FinancialValidationError(
+              params.expectedResetOtpHash !== undefined
+                ? 'Invalid or expired reset code. Please request a new one.'
+                : 'User not found',
+              params.expectedResetOtpHash !== undefined ? 400 : 404,
+              params.expectedResetOtpHash !== undefined ? 'OTP_ALREADY_CONSUMED' : undefined
+            );
           }
           await RefreshTokenModel.updateMany(
             { userId: getOwnerFilter(params.user.id) },
@@ -2357,7 +2385,21 @@ export async function resetPasswordAndRevokeTokensAtomic(params: {
     if (idx < 0) {
       throw new FinancialValidationError('User not found', 404);
     }
-    const updatedUser: IUser = { ...memoryDb.users[idx], ...updatedFields };
+    const currentUser = memoryDb.users[idx];
+    if (
+      params.expectedResetOtpHash !== undefined &&
+      (!currentUser.resetPasswordOtp ||
+        currentUser.resetPasswordOtp !== params.expectedResetOtpHash ||
+        !currentUser.resetPasswordExpires ||
+        currentUser.resetPasswordExpires < nowMs)
+    ) {
+      throw new FinancialValidationError(
+        'Invalid or expired reset code. Please request a new one.',
+        400,
+        'OTP_ALREADY_CONSUMED'
+      );
+    }
+    const updatedUser: IUser = { ...currentUser, ...updatedFields };
     memoryDb.users[idx] = updatedUser;
     if (!memoryDb.refreshTokens) memoryDb.refreshTokens = [];
     for (const token of memoryDb.refreshTokens) {
