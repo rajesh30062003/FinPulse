@@ -59,7 +59,7 @@
       ]
     },
     {
-      "source": "/archive/.*/assets/(.*)",
+      "source": "/archive/:version/assets/(.*)",
       "headers": [
         {
           "key": "Cache-Control",
