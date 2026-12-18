@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Menu, Plus, Bell, Mail, ShieldAlert, Sun, Moon, User, CheckCircle2 } from 'lucide-react';
+import { Menu, Plus, Bell, Mail, ShieldAlert, Sun, Moon, User, CheckCircle2, Smartphone, Sparkles, LifeBuoy } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { useAuth } from '../context/AuthContext';
+import { BrandMark } from './BrandMark';
 
 interface HeaderProps {
   onMenuClick: () => void;
@@ -53,7 +54,11 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
       analytics: 'Analytics & Financial Reports',
       transactions: 'Transaction Ledger History',
       notifications: 'System & Scheduled Reminders',
-      settings: 'System & Preference Settings'
+      settings: 'System & Preference Settings',
+      releases: 'Android App & Version History',
+      'ai-assistant': 'FinPulse AI Advisor & Chat',
+      support: 'FinPulse AI Help & Support',
+      'admin-feedback': 'Admin: User Feedback & Improvements'
     };
     return labels[id] || 'Dashboard';
   };
@@ -70,12 +75,13 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
           <Menu className="w-5 h-5" />
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <BrandMark size="xs" decorative className="hidden sm:inline-flex" />
           <span className="font-display font-bold text-slate-900 dark:text-white tracking-tight hidden sm:inline">
             FinPulse
           </span>
           <span className="text-slate-400 dark:text-slate-600 hidden sm:inline">/</span>
-          <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+          <span className="text-sm font-semibold text-slate-700 dark:text-slate-200 truncate">
             {getTabLabel(activeTab)}
           </span>
         </div>
@@ -94,6 +100,36 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
 
       {/* Zone 3: Actions & Controls */}
       <div className="flex items-center gap-2.5 shrink-0">
+        {/* FinPulse AI Shortcut */}
+        <button
+          onClick={() => setActiveTab('ai-assistant')}
+          title="FinPulse AI Financial Advisor"
+          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors cursor-pointer"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>FinPulse AI</span>
+        </button>
+
+        {/* App & Releases Shortcut */}
+        <button
+          onClick={() => setActiveTab('releases')}
+          title="Download Android App & Release History"
+          className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
+        >
+          <Smartphone className="w-3.5 h-3.5 text-blue-500" />
+          <span>App &amp; Releases</span>
+        </button>
+
+        {/* Help & Support Shortcut */}
+        <button
+          onClick={() => setActiveTab('support')}
+          title="FinPulse AI Help & Support"
+          className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
+        >
+          <LifeBuoy className="w-3.5 h-3.5 text-emerald-500" />
+          <span>Support</span>
+        </button>
+
         {/* Notifications */}
         <button
           onClick={() => setActiveTab('notifications')}

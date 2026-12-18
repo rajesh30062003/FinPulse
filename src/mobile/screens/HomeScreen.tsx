@@ -12,6 +12,7 @@ import {
   Wallet,
   PiggyBank,
   ShieldAlert,
+  Sparkles,
   Plus,
 } from 'lucide-react';
 import { useMobileAuth } from '../context/MobileAuthContext';
@@ -24,6 +25,7 @@ import {
   formatMonthYearLabel,
 } from '../utils/formatters';
 import { computeLiquidityTotals } from '../utils/financialCalculations';
+import { IncomeVsExpenseBarChart } from '../components/MobileFinancialCharts';
 import {
   MobileEmptyState,
   MobileErrorBanner,
@@ -32,6 +34,7 @@ import {
 import { TransactionCard } from '../components/TransactionCard';
 import type { TransactionFormMode } from '../components/TransactionFormSheet';
 import type { WealthModuleType } from '../components/WealthDetailSheet';
+import type { MobileAiSection } from '../components/MobileAiAssistantSheet';
 
 interface HomeScreenProps {
   onNavigateTab: (tab: MobileTabId) => void;
@@ -40,6 +43,7 @@ interface HomeScreenProps {
   onOpenPayCard: () => void;
   onOpenBudgetManager: () => void;
   onOpenWealthModule: (mod: Exclude<WealthModuleType, null>) => void;
+  onOpenAiAssistant: (section?: MobileAiSection) => void;
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
@@ -49,6 +53,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onOpenPayCard,
   onOpenBudgetManager,
   onOpenWealthModule,
+  onOpenAiAssistant,
 }) => {
   const { user } = useMobileAuth();
   const {
@@ -304,6 +309,34 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </section>
 
+      {/* Compact Income vs Expense Visual Pulse */}
+      {!hideBalances && ((monthlyIncomePaise ?? 0) > 0 || (monthlyExpensePaise ?? 0) > 0) && (
+        <section className="rounded-3xl bg-[#111827]/90 border border-slate-800/80 p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-display font-bold text-sm text-white">Monthly Cash Flow</h2>
+              <p className="text-[11px] text-slate-400 mt-0.5">{monthLabel} income vs expenses</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('insights')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer"
+            >
+              <span>Full Charts</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+          <IncomeVsExpenseBarChart
+            incomePaise={monthlyIncomePaise ?? 0}
+            expensePaise={monthlyExpensePaise ?? 0}
+            investmentPaise={summary?.totalMonthlyInvestmentDepositsPaise ?? 0}
+            currency={currency}
+            showDecimals={showDecimals}
+            height={160}
+          />
+        </section>
+      )}
+
       {/* Quick Actions */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between px-0.5">
@@ -519,6 +552,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <p className="text-[11px] text-slate-500">{efPercent}% of target</p>
         </div>
       </section>
+
+      {/* FinPulse AI Advisor Quick Entry */}
+      <button
+        type="button"
+        onClick={() => onOpenAiAssistant('chat')}
+        className="w-full text-left rounded-3xl bg-gradient-to-r from-indigo-950/70 via-[#111827] to-blue-950/70 border border-indigo-500/30 hover:border-indigo-400/50 p-4 flex items-center justify-between gap-3 cursor-pointer transition-colors"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center shrink-0">
+            <Sparkles className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="font-display font-bold text-sm text-white">FinPulse AI Advisor</span>
+              <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-[10px] font-semibold">
+                AI
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 truncate mt-0.5">
+              Ask about spending, affordability in ₹, budget risks &amp; goals
+            </p>
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-indigo-300 shrink-0" />
+      </button>
 
       {/* Recent Transactions */}
       <section className="rounded-3xl bg-[#111827]/90 border border-slate-800/80 p-4 space-y-3">

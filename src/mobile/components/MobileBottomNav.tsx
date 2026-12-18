@@ -21,7 +21,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
       aria-label="Mobile Primary Navigation"
       className="fixed bottom-0 inset-x-0 z-40 bg-[#0B1120]/95 backdrop-blur-xl border-t border-slate-800/80 mobile-safe-bottom"
     >
-      <div className="max-w-md mx-auto grid grid-cols-5 px-2 pt-2">
+      <div className="max-w-lg mx-auto grid grid-cols-5 px-2 pt-1.5 pb-0.5">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -31,19 +31,19 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
               type="button"
               onClick={() => onSelectTab(item.id)}
               aria-current={isActive ? 'page' : undefined}
-              className="flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl transition-colors cursor-pointer group"
+              className="min-h-[48px] flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl transition-colors active:scale-95 cursor-pointer group"
             >
               <div
-                className={`w-11 h-7 rounded-full flex items-center justify-center transition-all ${
+                className={`w-12 h-7 rounded-full flex items-center justify-center transition-all duration-200 ${
                   isActive
-                    ? 'bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-400/30'
+                    ? 'bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-400/35 shadow-xs'
                     : 'text-slate-400 group-hover:text-slate-200'
                 }`}
               >
                 <Icon className="w-[18px] h-[18px]" />
               </div>
               <span
-                className={`text-[10px] tracking-tight font-medium ${
+                className={`text-[10px] tracking-tight font-medium transition-colors ${
                   isActive ? 'text-indigo-300 font-semibold' : 'text-slate-400'
                 }`}
               >

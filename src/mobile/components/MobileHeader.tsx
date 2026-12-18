@@ -1,5 +1,6 @@
 import React from 'react';
 import { Bell, RefreshCw, ShieldCheck, WifiOff } from 'lucide-react';
+import { BrandMark } from '../../components/BrandMark';
 
 interface MobileHeaderProps {
   greeting: string;
@@ -22,11 +23,9 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
 }) => {
   return (
     <header className="sticky top-0 z-30 bg-[#090D16]/90 backdrop-blur-xl border-b border-slate-800/60 mobile-safe-top">
-      <div className="max-w-md mx-auto px-4 pb-3 flex items-center justify-between gap-3">
+      <div className="max-w-lg mx-auto px-4 pb-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 via-blue-600 to-indigo-700 flex items-center justify-center shadow-lg shadow-indigo-950/60 ring-1 ring-white/15 shrink-0">
-            <span className="font-display font-extrabold text-sm tracking-tight text-white">FP</span>
-          </div>
+          <BrandMark size="md" className="shadow-lg shadow-indigo-950/60" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="font-display font-bold text-base text-white tracking-tight">FinPulse</span>

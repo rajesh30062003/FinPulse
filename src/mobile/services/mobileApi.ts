@@ -35,6 +35,26 @@ export interface AuthSessionResponse {
   user: IUser;
 }
 
+export interface RegisterResponse {
+  success: boolean;
+  requiresVerification?: boolean;
+  email?: string;
+  emailMasked?: string;
+  message?: string;
+  expiresInSeconds?: number;
+  cooldownSeconds?: number;
+  accessToken?: string;
+  refreshToken?: string;
+  user?: IUser;
+}
+
+export interface OtpDispatchResponse {
+  success: boolean;
+  message: string;
+  expiresInSeconds?: number;
+  cooldownSeconds?: number;
+}
+
 export interface MobileApiClientDeps {
   fetchImpl?: typeof fetch;
   tokenStore?: RefreshTokenStore;
@@ -44,6 +64,8 @@ export interface MobileApiClientDeps {
 const NON_REFRESHABLE_AUTH_ENDPOINTS = [
   '/auth/login',
   '/auth/register',
+  '/auth/verify-email',
+  '/auth/resend-otp',
   '/auth/refresh',
   '/auth/logout',
   '/auth/forgot-password',
@@ -260,19 +282,45 @@ export function createMobileApiClient(deps?: MobileApiClientDeps) {
     email: string;
     password: string;
     confirmPassword?: string;
-  }): Promise<AuthSessionResponse> {
-    const data = await request<AuthSessionResponse>('/auth/register', {
+  }): Promise<RegisterResponse> {
+    const data = await request<RegisterResponse>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
 
+    if (data?.requiresVerification) {
+      return data;
+    }
+
     if (!data?.accessToken || !data?.refreshToken || !data?.user) {
-      throw new MobileApiError('Registration response missing required session tokens.', 502, 'SERVER_ERROR', data);
+      throw new MobileApiError('Registration response missing required verification or session payload.', 502, 'SERVER_ERROR', data);
     }
 
     inMemoryAccessToken = data.accessToken;
     await tokenStore.setRefreshToken(data.refreshToken);
     return data;
+  }
+
+  async function verifyEmail(payload: { email: string; otp: string }): Promise<AuthSessionResponse> {
+    const data = await request<AuthSessionResponse>('/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+
+    if (!data?.accessToken || !data?.refreshToken || !data?.user) {
+      throw new MobileApiError('Verification response missing required session tokens.', 502, 'SERVER_ERROR', data);
+    }
+
+    inMemoryAccessToken = data.accessToken;
+    await tokenStore.setRefreshToken(data.refreshToken);
+    return data;
+  }
+
+  async function resendOtp(email: string): Promise<OtpDispatchResponse> {
+    return request<OtpDispatchResponse>('/auth/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
   }
 
   async function restoreSession(): Promise<AuthSessionResponse> {
@@ -311,7 +359,7 @@ export function createMobileApiClient(deps?: MobileApiClientDeps) {
     }
   }
 
-  async function forgotPassword(email: string): Promise<{ success: boolean; message: string; expiresInSeconds?: number }> {
+  async function forgotPassword(email: string): Promise<OtpDispatchResponse> {
     return request('/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email }),
@@ -344,6 +392,8 @@ export function createMobileApiClient(deps?: MobileApiClientDeps) {
     hasStoredRefreshToken,
     login,
     register,
+    verifyEmail,
+    resendOtp,
     refreshSession,
     restoreSession,
     getMe,

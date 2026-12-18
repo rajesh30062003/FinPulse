@@ -1,10 +1,22 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ICreditCard, INotification, ITransaction, MobileTabId } from './types';
 import { mobileBackCoordinator } from './utils/backNavigation';
+import {
+  mobileNotificationService,
+  type NotificationTapRoute,
+} from './services/mobileNotificationService';
 import { MobileAuthProvider, useMobileAuth } from './context/MobileAuthContext';
 import { MobileFinancialProvider, useMobileFinancial } from './context/MobileFinancialContext';
 import { MobilePreferencesProvider } from './context/MobilePreferencesContext';
+import { MobileAppUpdateProvider, useMobileAppUpdate } from './context/MobileAppUpdateContext';
 import { MobileSessionLoader } from './components/MobileSessionLoader';
+import { UpdateCenterSheet } from './components/UpdateCenterSheet';
+import { StartupUpdatePrompt } from './components/StartupUpdatePrompt';
+import {
+  MobileAiAssistantSheet,
+  type MobileAiSection,
+} from './components/MobileAiAssistantSheet';
+import { MobileSupportSheet } from './components/MobileSupportSheet';
 import { MobileAuthScreen } from './screens/MobileAuthScreen';
 import { MobileHeader } from './components/MobileHeader';
 import { MobileBottomNav } from './components/MobileBottomNav';
@@ -33,6 +45,9 @@ const AuthenticatedMobileShell: React.FC = () => {
   const { user } = useMobileAuth();
   const {
     profile,
+    creditCards,
+    fixedDeposits,
+    budget,
     notifications,
     unreadNotificationsCount,
     isLoading,
@@ -60,6 +75,14 @@ const AuthenticatedMobileShell: React.FC = () => {
   const [isBudgetOpen, setIsBudgetOpen] = useState(false);
   const [activeWealthModule, setActiveWealthModule] = useState<WealthModuleType>(null);
   const [isProfileSettingsOpen, setIsProfileSettingsOpen] = useState(false);
+  const [isAiAssistantOpen, setIsAiAssistantOpen] = useState(false);
+  const [aiInitialSection, setAiInitialSection] = useState<MobileAiSection>('chat');
+  const [isSupportOpen, setIsSupportOpen] = useState(false);
+
+  const openAiAssistant = (section: MobileAiSection = 'chat') => {
+    setAiInitialSection(section);
+    setIsAiAssistantOpen(true);
+  };
 
   // Support Android hardware back button: coordinator ensures sheets/dialogs close before returning Home
   const selectTab = (next: MobileTabId) => {
@@ -100,6 +123,81 @@ const AuthenticatedMobileShell: React.FC = () => {
     }
   };
 
+  const handleTapRouteRef = useRef<(route: NotificationTapRoute) => void>(() => {});
+  handleTapRouteRef.current = (tap: NotificationTapRoute) => {
+    if (tap.notificationId) {
+      void markNotificationRead(tap.notificationId);
+    }
+    if (tap.route === 'transactions') {
+      selectTab('transactions');
+    } else if (tap.route === 'accounts') {
+      selectTab('accounts');
+      if (tap.cardId) {
+        const matchedCard = creditCards.find((c) => c.id === tap.cardId) || null;
+        setPayBillCard(matchedCard);
+        setIsPayBillOpen(true);
+      }
+    } else if (tap.route === 'fixed-deposits') {
+      setActiveWealthModule('fixed-deposits');
+    } else if (tap.route === 'budget') {
+      setIsBudgetOpen(true);
+    } else if (tap.route === 'insights') {
+      selectTab('insights');
+    } else if (tap.route === 'notifications') {
+      setIsNotificationsOpen(true);
+    }
+  };
+
+  // Initialize Android notification channels, request permission once after login, and handle taps
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    let active = true;
+
+    void (async () => {
+      await mobileNotificationService.ensureChannels();
+      await mobileNotificationService.requestPermissionOnceOnLogin();
+      const unlisten = await mobileNotificationService.registerListeners((tap) => {
+        if (active) handleTapRouteRef.current(tap);
+      });
+      if (active) {
+        cleanup = unlisten;
+      } else {
+        unlisten();
+      }
+    })();
+
+    return () => {
+      active = false;
+      cleanup?.();
+    };
+  }, []);
+
+  // Sync unread backend alerts, upcoming bill/FD reminders, and budget warnings to local notifications
+  useEffect(() => {
+    if (notifications.length > 0) {
+      void mobileNotificationService.syncBackendNotifications(notifications);
+    }
+  }, [notifications]);
+
+  useEffect(() => {
+    const cur = profile?.currency || user?.currency || 'INR';
+    if (creditCards.length > 0 || fixedDeposits.length > 0) {
+      void mobileNotificationService.scheduleUpcomingReminders(creditCards, fixedDeposits, cur);
+    }
+  }, [creditCards, fixedDeposits, profile?.currency, user?.currency]);
+
+  useEffect(() => {
+    if (!budget) return;
+    const cur = profile?.currency || user?.currency || 'INR';
+    void mobileNotificationService.notifyBudgetThresholdIfNeeded({
+      monthYear: budget.selectedMonthYear,
+      utilizationPercent: budget.budgetUtilizationPercent,
+      spentPaise: budget.eligibleExpensesPaise,
+      budgetPaise: budget.totalBudgetPaise,
+      currency: cur,
+    });
+  }, [budget, profile?.currency, user?.currency]);
+
   return (
     <div className="finpulse-mobile-shell min-h-screen bg-[#090D16] text-slate-100 flex flex-col">
       <MobileHeader
@@ -112,53 +210,59 @@ const AuthenticatedMobileShell: React.FC = () => {
         onOpenNotifications={() => setIsNotificationsOpen(true)}
       />
 
-      <main className="flex-1 w-full max-w-md mx-auto px-4 pt-4 mobile-content-bottom">
+      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 mobile-content-bottom">
         <PullToRefreshShell
           onRefresh={() => refreshAll({ force: true })}
           isRefreshing={isRefreshing}
         >
-          {activeTab === 'home' && (
-            <HomeScreen
-              onNavigateTab={selectTab}
-              onOpenTransactionForm={openNewTransaction}
-              onSelectTransaction={setSelectedTx}
-              onOpenPayCard={() => {
-                setPayBillCard(null);
-                setIsPayBillOpen(true);
-              }}
-              onOpenBudgetManager={() => setIsBudgetOpen(true)}
-              onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
-            />
-          )}
-          {activeTab === 'transactions' && (
-            <TransactionsScreen
-              onOpenAddTransaction={() => openNewTransaction('expense')}
-              onSelectTransaction={setSelectedTx}
-            />
-          )}
-          {activeTab === 'accounts' && (
-            <AccountsScreen
-              onOpenPayCardBill={(card) => {
-                setPayBillCard(card || null);
-                setIsPayBillOpen(true);
-              }}
-              onSelectTransaction={setSelectedTx}
-            />
-          )}
-          {activeTab === 'insights' && (
-            <InsightsScreen
-              onOpenBudgetManager={() => setIsBudgetOpen(true)}
-              onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
-            />
-          )}
-          {activeTab === 'more' && (
-            <MoreScreen
-              onOpenNotifications={() => setIsNotificationsOpen(true)}
-              onOpenBudgetManager={() => setIsBudgetOpen(true)}
-              onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
-              onOpenProfileSettings={() => setIsProfileSettingsOpen(true)}
-            />
-          )}
+          <div key={activeTab} className="fp-screen-enter">
+            {activeTab === 'home' && (
+              <HomeScreen
+                onNavigateTab={selectTab}
+                onOpenTransactionForm={openNewTransaction}
+                onSelectTransaction={setSelectedTx}
+                onOpenPayCard={() => {
+                  setPayBillCard(null);
+                  setIsPayBillOpen(true);
+                }}
+                onOpenBudgetManager={() => setIsBudgetOpen(true)}
+                onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
+                onOpenAiAssistant={openAiAssistant}
+              />
+            )}
+            {activeTab === 'transactions' && (
+              <TransactionsScreen
+                onOpenAddTransaction={() => openNewTransaction('expense')}
+                onSelectTransaction={setSelectedTx}
+              />
+            )}
+            {activeTab === 'accounts' && (
+              <AccountsScreen
+                onOpenPayCardBill={(card) => {
+                  setPayBillCard(card || null);
+                  setIsPayBillOpen(true);
+                }}
+                onSelectTransaction={setSelectedTx}
+              />
+            )}
+            {activeTab === 'insights' && (
+              <InsightsScreen
+                onOpenBudgetManager={() => setIsBudgetOpen(true)}
+                onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
+                onOpenAiAssistant={openAiAssistant}
+              />
+            )}
+            {activeTab === 'more' && (
+              <MoreScreen
+                onOpenNotifications={() => setIsNotificationsOpen(true)}
+                onOpenBudgetManager={() => setIsBudgetOpen(true)}
+                onOpenWealthModule={(mod) => setActiveWealthModule(mod)}
+                onOpenProfileSettings={() => setIsProfileSettingsOpen(true)}
+                onOpenAiAssistant={openAiAssistant}
+                onOpenSupport={() => setIsSupportOpen(true)}
+              />
+            )}
+          </div>
         </PullToRefreshShell>
       </main>
 
@@ -227,6 +331,18 @@ const AuthenticatedMobileShell: React.FC = () => {
       <ProfileSettingsSheet
         isOpen={isProfileSettingsOpen}
         onClose={() => setIsProfileSettingsOpen(false)}
+        onOpenSupport={() => setIsSupportOpen(true)}
+      />
+
+      <MobileAiAssistantSheet
+        isOpen={isAiAssistantOpen}
+        initialSection={aiInitialSection}
+        onClose={() => setIsAiAssistantOpen(false)}
+      />
+
+      <MobileSupportSheet
+        isOpen={isSupportOpen}
+        onClose={() => setIsSupportOpen(false)}
       />
     </div>
   );
@@ -239,23 +355,29 @@ const MobileAppContent: React.FC = () => {
     return <MobileSessionLoader />;
   }
 
-  if (!isAuthenticated || sessionState === 'unauthenticated') {
-    return <MobileAuthScreen />;
-  }
-
   return (
-    <MobileFinancialProvider>
-      <AuthenticatedMobileShell />
-    </MobileFinancialProvider>
+    <>
+      {!isAuthenticated || sessionState === 'unauthenticated' ? (
+        <MobileAuthScreen />
+      ) : (
+        <MobileFinancialProvider>
+          <AuthenticatedMobileShell />
+        </MobileFinancialProvider>
+      )}
+      <StartupUpdatePrompt />
+      <UpdateCenterSheet />
+    </>
   );
 };
 
 export default function MobileApp() {
   return (
     <MobilePreferencesProvider>
-      <MobileAuthProvider>
-        <MobileAppContent />
-      </MobileAuthProvider>
+      <MobileAppUpdateProvider>
+        <MobileAuthProvider>
+          <MobileAppContent />
+        </MobileAuthProvider>
+      </MobileAppUpdateProvider>
     </MobilePreferencesProvider>
   );
 }

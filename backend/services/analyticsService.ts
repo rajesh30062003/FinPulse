@@ -1,19 +1,21 @@
 import mongoose from 'mongoose';
 import {
-  getDb,
-  getMongoStatus,
+  assertAuthoritativeDatabaseReady,
+  DatabaseUnavailableError,
+  findBudgetAllocationForMonth,
+  findUserById,
   getOwnerFilter,
-  isOwner,
-  UserModel,
-  BankAccountModel,
-  CashWalletModel,
-  CreditCardModel,
+  isAuthoritativeMongoReady,
+  queryBankAccounts,
+  queryCashWallet,
+  queryCreditCards,
+  queryEmergencyFund,
+  queryFixedDeposits,
+  queryInvestments,
+  querySavingsGoals,
+  queryTransactions,
+  stripMongoDoc,
   TransactionModel,
-  BudgetAllocationModel,
-  InvestmentModel,
-  FixedDepositModel,
-  EmergencyFundModel,
-  SavingsGoalModel
 } from '../db.js';
 import { ITransaction, IBudgetAllocation } from '../types.js';
 import {
@@ -25,7 +27,7 @@ import {
   isDateInRange
 } from '../utils/dateUtils.js';
 
-export type AnalyticsPeriod = 'monthly' | 'weekly' | 'yearly';
+export type AnalyticsPeriod = 'monthly' | 'weekly' | 'yearly' | 'custom';
 
 const NON_ORDINARY_EXPENSE_CATEGORIES = new Set([
   'investment',
@@ -92,14 +94,8 @@ function resolveExpenseCategoryLabels(tx: Partial<ITransaction>): { mainCategory
   return { mainCategory, subCategory };
 }
 
-function isMongoReady(): boolean {
-  return getMongoStatus().connected && mongoose.connection.readyState === 1;
-}
-
-function stripMongoDoc<T>(doc: any): T {
-  if (!doc) return doc;
-  const { _id, __v, ...rest } = doc;
-  return rest as T;
+function canUseDirectMongoAggregate(): boolean {
+  return isAuthoritativeMongoReady() && process.env.NODE_ENV !== 'test' && !process.env.NODE_TEST_CONTEXT;
 }
 
 async function fetchUserTransactionsInRange(
@@ -107,7 +103,9 @@ async function fetchUserTransactionsInRange(
   startDate: string,
   endDate: string
 ): Promise<ITransaction[]> {
-  if (isMongoReady()) {
+  assertAuthoritativeDatabaseReady('analytics range query');
+
+  if (canUseDirectMongoAggregate()) {
     try {
       const ownerFilter = getOwnerFilter(userId);
       const docs = await TransactionModel.aggregate([
@@ -141,18 +139,14 @@ async function fetchUserTransactionsInRange(
 
       return deduplicateTransactions(docs.map(d => stripMongoDoc<ITransaction>(d)));
     } catch (err) {
-      console.warn('[AnalyticsService] MongoDB range query fallback to memoryDb:', err);
+      if (err instanceof DatabaseUnavailableError) throw err;
+      throw new DatabaseUnavailableError('Authoritative database query failed during analytics range lookup.');
     }
   }
 
-  const db = getDb();
-  const filtered = db.transactions
-    .filter(
-      t =>
-        isOwner(t.userId, userId) &&
-        isActiveTransaction(t) &&
-        isDateInRange(t.date, startDate, endDate)
-    )
+  const allActive = await queryTransactions(userId, { activeOnly: true });
+  const filtered = allActive
+    .filter(t => isActiveTransaction(t) && isDateInRange(t.date, startDate, endDate))
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
   return deduplicateTransactions(filtered);
@@ -182,7 +176,9 @@ async function aggregatePeriodMetrics(
   transactionCount: number;
   transactions: ITransaction[];
 }> {
-  if (isMongoReady()) {
+  assertAuthoritativeDatabaseReady('analytics period aggregation');
+
+  if (canUseDirectMongoAggregate()) {
     try {
       const ownerFilter = getOwnerFilter(userId);
       const excludedCategories = Array.from(NON_ORDINARY_EXPENSE_CATEGORIES);
@@ -339,7 +335,8 @@ async function aggregatePeriodMetrics(
         transactions: deduplicateTransactions(docs.map(d => stripMongoDoc<ITransaction>(d)))
       };
     } catch (err) {
-      console.warn('[AnalyticsService] MongoDB aggregate fallback to memoryDb:', err);
+      if (err instanceof DatabaseUnavailableError) throw err;
+      throw new DatabaseUnavailableError('Authoritative database aggregation failed during analytics computation.');
     }
   }
 
@@ -404,24 +401,7 @@ async function resolveBudgetForMonth(
   monthYear: string,
   userDefaultBudget: number
 ): Promise<{ allocation: IBudgetAllocation; isDefault: boolean }> {
-  if (isMongoReady()) {
-    try {
-      const ownerFilter = getOwnerFilter(userId);
-      const doc = await BudgetAllocationModel.findOne({ userId: ownerFilter, monthYear }).lean();
-      if (doc) {
-        const clean = stripMongoDoc<IBudgetAllocation>(doc);
-        if (!clean.totalBudgetInPaise) clean.totalBudgetInPaise = userDefaultBudget;
-        return { allocation: clean, isDefault: false };
-      }
-    } catch (err) {
-      console.warn('[AnalyticsService] MongoDB budget lookup fallback:', err);
-    }
-  }
-
-  const db = getDb();
-  const existing = db.budgetAllocations.find(
-    b => isOwner(b.userId, userId) && b.monthYear === monthYear
-  );
+  const existing = await findBudgetAllocationForMonth(userId, monthYear);
   if (existing) {
     const copy = { ...existing };
     if (!copy.totalBudgetInPaise) copy.totalBudgetInPaise = userDefaultBudget;
@@ -447,18 +427,7 @@ async function resolveBudgetForMonth(
 }
 
 async function resolveUserDefaultBudget(userId: string): Promise<number> {
-  if (isMongoReady()) {
-    try {
-      const uDoc = await UserModel.findOne({ id: getOwnerFilter(userId) }).lean();
-      if (uDoc && typeof (uDoc as any).monthlyBudgetInPaise === 'number') {
-        return (uDoc as any).monthlyBudgetInPaise;
-      }
-    } catch (err) {
-      console.warn('[AnalyticsService] MongoDB user budget lookup fallback:', err);
-    }
-  }
-  const db = getDb();
-  const user = db.users.find(u => isOwner(u.id, userId));
+  const user = await findUserById(userId);
   return user?.monthlyBudgetInPaise || 4000000;
 }
 
@@ -626,42 +595,17 @@ export async function getDashboardSummaryReport(
 ) {
   const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
   const bounds = getMonthBounds(parsed.year, parsed.month);
-  const db = getDb();
 
-  let userBanks = db.bankAccounts.filter(b => isOwner(b.userId, userId) && b.isActive !== false && b.status !== 'Closed');
-  let cashWallet = db.cashWallets.find(w => isOwner(w.userId, userId));
-  let allCards = db.creditCards.filter(c => isOwner(c.userId, userId));
-  let userInvestments = db.investments.filter(i => isOwner(i.userId, userId));
-  let ef = db.emergencyFunds.find(e => isOwner(e.userId, userId));
-  let userSavings = db.savingsGoals.filter(s => isOwner(s.userId, userId));
-  let userFDs = db.fixedDeposits.filter(f => isOwner(f.userId, userId) && f.status === 'Active');
-  let user = db.users.find(u => isOwner(u.id, userId));
-
-  if (isMongoReady()) {
-    try {
-      const ownerFilter = getOwnerFilter(userId);
-      const [banks, wallet, cards, invs, fund, savings, fds, uDoc] = await Promise.all([
-        BankAccountModel.find({ userId: ownerFilter, isActive: { $ne: false }, status: { $ne: 'Closed' } }).lean(),
-        CashWalletModel.findOne({ userId: ownerFilter }).lean(),
-        CreditCardModel.find({ userId: ownerFilter }).lean(),
-        InvestmentModel.find({ userId: ownerFilter }).lean(),
-        EmergencyFundModel.findOne({ userId: ownerFilter }).lean(),
-        SavingsGoalModel.find({ userId: ownerFilter }).lean(),
-        FixedDepositModel.find({ userId: ownerFilter, status: 'Active' }).lean(),
-        UserModel.findOne({ id: ownerFilter }).lean()
-      ]);
-      userBanks = banks.map(b => stripMongoDoc(b));
-      if (wallet) cashWallet = stripMongoDoc(wallet);
-      allCards = cards.map(c => stripMongoDoc(c));
-      userInvestments = invs.map(i => stripMongoDoc(i));
-      if (fund) ef = stripMongoDoc(fund);
-      userSavings = savings.map(s => stripMongoDoc(s));
-      userFDs = fds.map(f => stripMongoDoc(f));
-      if (uDoc) user = stripMongoDoc(uDoc);
-    } catch (err) {
-      console.warn('[AnalyticsService] MongoDB summary lookup fallback:', err);
-    }
-  }
+  const [userBanks, cashWallet, allCards, userInvestments, ef, userSavings, userFDs, user] = await Promise.all([
+    queryBankAccounts(userId, { activeOnly: true }),
+    queryCashWallet(userId),
+    queryCreditCards(userId),
+    queryInvestments(userId),
+    queryEmergencyFund(userId),
+    querySavingsGoals(userId),
+    queryFixedDeposits(userId, { activeOnly: true }),
+    findUserById(userId)
+  ]);
 
   const totalBankPaise = userBanks.reduce((sum, b) => sum + (Number(b.balanceInPaise) || 0), 0);
   const totalCashPaise = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
@@ -770,59 +714,69 @@ export async function getAnalyticsOverview(
   monthParam?: unknown,
   yearParam?: unknown,
   monthNumParam?: unknown,
-  periodParam?: unknown
+  periodParam?: unknown,
+  startDateParam?: unknown,
+  endDateParam?: unknown
 ) {
   const parsed = parseMonthYear(monthParam, yearParam, monthNumParam);
   const monthBounds = getMonthBounds(parsed.year, parsed.month);
   const yearBounds = getYearBounds(parsed.year);
+
+  const rawStart = typeof startDateParam === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(startDateParam.trim()) ? startDateParam.trim() : '';
+  const rawEnd = typeof endDateParam === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDateParam.trim()) ? endDateParam.trim() : '';
+  const hasCustomDates = Boolean(rawStart && rawEnd && rawStart <= rawEnd);
+
   const period: AnalyticsPeriod =
-    periodParam === 'weekly' || periodParam === 'yearly' ? periodParam : 'monthly';
+    hasCustomDates || periodParam === 'custom'
+      ? hasCustomDates
+        ? 'custom'
+        : 'monthly'
+      : periodParam === 'weekly' || periodParam === 'yearly'
+      ? periodParam
+      : 'monthly';
 
-  const activeStartDate = period === 'yearly' ? yearBounds.startDate : monthBounds.startDate;
-  const activeEndDate = period === 'yearly' ? yearBounds.endDate : monthBounds.endDate;
+  const activeStartDate =
+    period === 'custom'
+      ? rawStart
+      : period === 'yearly'
+      ? yearBounds.startDate
+      : monthBounds.startDate;
+  const activeEndDate =
+    period === 'custom'
+      ? rawEnd
+      : period === 'yearly'
+      ? yearBounds.endDate
+      : monthBounds.endDate;
 
-  const db = getDb();
-  let allBanks = db.bankAccounts.filter(b => isOwner(b.userId, userId));
-  let cashWallet = db.cashWallets.find(w => isOwner(w.userId, userId));
-  let allCards = db.creditCards.filter(c => isOwner(c.userId, userId));
-  let userInvestments = db.investments.filter(i => isOwner(i.userId, userId));
-  let userFDs = db.fixedDeposits.filter(f => isOwner(f.userId, userId));
-  let user = db.users.find(u => isOwner(u.id, userId));
+  const [allBanks, cashWallet, allCards, userInvestments, userFDs, ef, userSavings, user] = await Promise.all([
+    queryBankAccounts(userId),
+    queryCashWallet(userId),
+    queryCreditCards(userId),
+    queryInvestments(userId),
+    queryFixedDeposits(userId),
+    queryEmergencyFund(userId),
+    querySavingsGoals(userId),
+    findUserById(userId)
+  ]);
 
-  if (isMongoReady()) {
-    try {
-      const ownerFilter = getOwnerFilter(userId);
-      const [banks, wallet, cards, invs, fds, uDoc] = await Promise.all([
-        BankAccountModel.find({ userId: ownerFilter }).lean(),
-        CashWalletModel.findOne({ userId: ownerFilter }).lean(),
-        CreditCardModel.find({ userId: ownerFilter }).lean(),
-        InvestmentModel.find({ userId: ownerFilter }).lean(),
-        FixedDepositModel.find({ userId: ownerFilter }).lean(),
-        UserModel.findOne({ id: ownerFilter }).lean()
-      ]);
-      allBanks = banks.map(b => stripMongoDoc(b));
-      if (wallet) cashWallet = stripMongoDoc(wallet);
-      allCards = cards.map(c => stripMongoDoc(c));
-      userInvestments = invs.map(i => stripMongoDoc(i));
-      userFDs = fds.map(f => stripMongoDoc(f));
-      if (uDoc) user = stripMongoDoc(uDoc);
-    } catch (err) {
-      console.warn('[AnalyticsService] MongoDB portfolio lookup fallback:', err);
-    }
-  }
+  const queryStart = activeStartDate < yearBounds.startDate ? activeStartDate : yearBounds.startDate;
+  const queryEnd = activeEndDate > yearBounds.endDate ? activeEndDate : yearBounds.endDate;
+  const todayCal = new Date().toISOString().slice(0, 10);
+  const netWorthQueryEnd = queryEnd > todayCal ? queryEnd : todayCal;
 
-  // Fetch year transactions (covers both selected month and full year 12-month overview in 1 query)
-  const [yearTxs, budgetReport] = await Promise.all([
-    fetchUserTransactionsInRange(userId, yearBounds.startDate, yearBounds.endDate),
+  // Fetch transactions covering selected year + active range + up to today for Net Worth reconstruction
+  const [rangeTxs, budgetReport] = await Promise.all([
+    fetchUserTransactionsInRange(userId, queryStart, netWorthQueryEnd),
     period === 'yearly'
       ? getYearlyBudgetReport(userId, parsed.year, yearBounds)
       : getBudgetReport(userId, monthBounds.monthYear)
   ]);
 
+  const yearTxs = rangeTxs.filter(t => isDateInRange(t.date, yearBounds.startDate, yearBounds.endDate));
   const activeTxs =
     period === 'yearly'
       ? yearTxs
-      : yearTxs.filter(t => isDateInRange(t.date, activeStartDate, activeEndDate));
+      : rangeTxs.filter(t => isDateInRange(t.date, activeStartDate, activeEndDate));
 
   // Period summary & breakdowns
   let totalIncomePaise = 0;
@@ -945,6 +899,27 @@ export async function getAnalyticsOverview(
     }))
     .sort((a, b) => b.amountInPaise - a.amountInPaise);
 
+  // Current Net Worth computation (authoritative snapshot across active banks, cash, investments, active FDs, EF, savings - CC debt)
+  const activeBanksForNW = allBanks.filter(b => b.isActive !== false && b.status !== 'Closed');
+  const nwBankPaise = activeBanksForNW.reduce((s, b) => s + (Number(b.balanceInPaise) || 0), 0);
+  const nwCashPaise = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
+  const nwLiquidPaise = nwBankPaise + nwCashPaise;
+  const nwInvestmentsCurrentPaise = userInvestments.reduce((s, i) => s + (Number(i.currentValueInPaise) || 0), 0);
+  const nwInvestmentsInvestedPaise = userInvestments.reduce((s, i) => s + (Number(i.investedAmountInPaise) || 0), 0);
+  const nwActiveFDs = userFDs.filter(f => f.status === 'Active' || f.status === 'Matured');
+  const nwFdPrincipalPaise = nwActiveFDs.reduce((s, f) => s + (Number(f.principalInPaise) || 0), 0);
+  const nwFdMaturityPaise = nwActiveFDs.reduce((s, f) => s + (Number(f.maturityAmountInPaise) || 0), 0);
+  const nwEmergencyPaise = ef ? Number(ef.currentBalanceInPaise) || 0 : 0;
+  const nwSavingsPaise = userSavings.reduce((s, g) => s + (Number(g.savedAmountInPaise) || 0), 0);
+  const nwCardDebtPaise = allCards.reduce((s, c) => s + Math.max(0, Number(c.outstandingBalanceInPaise) || 0), 0);
+  const currentNetWorthPaise =
+    nwLiquidPaise +
+    nwInvestmentsCurrentPaise +
+    nwFdPrincipalPaise +
+    nwEmergencyPaise +
+    nwSavingsPaise -
+    nwCardDebtPaise;
+
   // Build 12-month series for the selected year
   const yearlyMonthlySeries = Array.from({ length: 12 }, (_, idx) => {
     const m = idx + 1;
@@ -957,6 +932,9 @@ export async function getAnalyticsOverview(
       expensePaise: 0,
       investmentPaise: 0,
       netPaise: 0,
+      savingsRatePercent: 0,
+      cumulativeCashflowPaise: 0,
+      estimatedNetWorthPaise: currentNetWorthPaise,
       txCount: 0,
       isSelectedMonth: my === monthBounds.monthYear
     };
@@ -978,19 +956,109 @@ export async function getAnalyticsOverview(
       bucket.investmentPaise += amt;
     }
   }
+
+  let runningCumulative = 0;
   for (const b of yearlyMonthlySeries) {
     b.netPaise = b.incomePaise - b.expensePaise;
+    b.savingsRatePercent =
+      b.incomePaise > 0 ? Math.round((b.netPaise / b.incomePaise) * 100) : 0;
+    runningCumulative += b.netPaise;
+    b.cumulativeCashflowPaise = runningCumulative;
+
+    // Reconstruct end-of-month Net Worth by subtracting net cashflow (income - ordinary expense) occurring AFTER month end
+    const monthEnd = getMonthBounds(parsed.year, b.month).endDate;
+    let deltaAfterMonthEnd = 0;
+    for (const t of rangeTxs) {
+      const cal = extractCalendarDate(t.date);
+      if (!cal || cal <= monthEnd) continue;
+      const amt = Number(t.amountInPaise) || 0;
+      if (t.type === 'income') deltaAfterMonthEnd += amt;
+      else if (isOrdinaryExpenseTransaction(t)) deltaAfterMonthEnd -= amt;
+    }
+    b.estimatedNetWorthPaise = currentNetWorthPaise - deltaAfterMonthEnd;
   }
 
-  // Build spending timeline according to period
-  let spendingTimeline: Array<{ label: string; date: string; expensePaise: number; incomePaise: number }> = [];
+  // Build spending & cashflow timeline according to period
+  let spendingTimeline: Array<{
+    label: string;
+    date: string;
+    expensePaise: number;
+    incomePaise: number;
+    investmentPaise: number;
+    netPaise: number;
+  }> = [];
+
   if (period === 'yearly') {
     spendingTimeline = yearlyMonthlySeries.map(m => ({
       label: m.label,
       date: m.monthYear,
       expensePaise: m.expensePaise,
-      incomePaise: m.incomePaise
+      incomePaise: m.incomePaise,
+      investmentPaise: m.investmentPaise,
+      netPaise: m.netPaise
     }));
+  } else if (period === 'custom') {
+    const startMs = new Date(`${activeStartDate}T00:00:00Z`).getTime();
+    const endMs = new Date(`${activeEndDate}T00:00:00Z`).getTime();
+    const spanDays = Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1);
+
+    if (spanDays <= 62) {
+      const dailyMap = new Map<string, { expensePaise: number; incomePaise: number; investmentPaise: number }>();
+      for (let i = 0; i < spanDays; i++) {
+        const dStr = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
+        dailyMap.set(dStr, { expensePaise: 0, incomePaise: 0, investmentPaise: 0 });
+      }
+      for (const t of activeTxs) {
+        const calDate = extractCalendarDate(t.date);
+        const entry = dailyMap.get(calDate);
+        if (!entry) continue;
+        const amt = Number(t.amountInPaise) || 0;
+        if (t.type === 'income') entry.incomePaise += amt;
+        else if (isOrdinaryExpenseTransaction(t)) entry.expensePaise += amt;
+        else if (isInvestmentDepositTransaction(t)) entry.investmentPaise += amt;
+      }
+      spendingTimeline = Array.from(dailyMap.entries()).map(([dateStr, vals]) => ({
+        label: dateStr.slice(5), // MM-DD
+        date: dateStr,
+        expensePaise: vals.expensePaise,
+        incomePaise: vals.incomePaise,
+        investmentPaise: vals.investmentPaise,
+        netPaise: vals.incomePaise - vals.expensePaise
+      }));
+    } else {
+      const monthMap = new Map<string, { expensePaise: number; incomePaise: number; investmentPaise: number }>();
+      let cursor = activeStartDate.slice(0, 7);
+      const endMy = activeEndDate.slice(0, 7);
+      let guard = 0;
+      while (cursor <= endMy && guard < 60) {
+        monthMap.set(cursor, { expensePaise: 0, incomePaise: 0, investmentPaise: 0 });
+        const [cy, cm] = cursor.split('-').map(Number);
+        const nextM = cm === 12 ? 1 : cm + 1;
+        const nextY = cm === 12 ? cy + 1 : cy;
+        cursor = `${nextY}-${String(nextM).padStart(2, '0')}`;
+        guard++;
+      }
+      for (const t of activeTxs) {
+        const my = extractCalendarDate(t.date).slice(0, 7);
+        const entry = monthMap.get(my);
+        if (!entry) continue;
+        const amt = Number(t.amountInPaise) || 0;
+        if (t.type === 'income') entry.incomePaise += amt;
+        else if (isOrdinaryExpenseTransaction(t)) entry.expensePaise += amt;
+        else if (isInvestmentDepositTransaction(t)) entry.investmentPaise += amt;
+      }
+      spendingTimeline = Array.from(monthMap.entries()).map(([my, vals]) => {
+        const mNum = parseInt(my.slice(5, 7), 10);
+        return {
+          label: `${getMonthShortLabel(mNum)} '${my.slice(2, 4)}`,
+          date: my,
+          expensePaise: vals.expensePaise,
+          incomePaise: vals.incomePaise,
+          investmentPaise: vals.investmentPaise,
+          netPaise: vals.incomePaise - vals.expensePaise
+        };
+      });
+    }
   } else if (period === 'weekly') {
     const weekDefs = [
       { label: 'Wk 1 (1–7)', startDay: 1, endDay: 7 },
@@ -1005,6 +1073,7 @@ export async function getAnalyticsOverview(
     spendingTimeline = weekDefs.map(w => {
       let expensePaise = 0;
       let incomePaise = 0;
+      let investmentPaise = 0;
       for (const t of monthOnlyTxs) {
         const calDate = extractCalendarDate(t.date);
         const day = parseInt(calDate.slice(8, 10), 10);
@@ -1012,21 +1081,24 @@ export async function getAnalyticsOverview(
           const amt = Number(t.amountInPaise) || 0;
           if (t.type === 'income') incomePaise += amt;
           else if (isOrdinaryExpenseTransaction(t)) expensePaise += amt;
+          else if (isInvestmentDepositTransaction(t)) investmentPaise += amt;
         }
       }
       return {
         label: w.label,
         date: `${monthBounds.monthYear}-W${w.startDay}`,
         expensePaise,
-        incomePaise
+        incomePaise,
+        investmentPaise,
+        netPaise: incomePaise - expensePaise
       };
     });
   } else {
     // Monthly daily timeline (1..daysInMonth)
-    const dailyMap = new Map<string, { expensePaise: number; incomePaise: number }>();
+    const dailyMap = new Map<string, { expensePaise: number; incomePaise: number; investmentPaise: number }>();
     for (let d = 1; d <= monthBounds.daysInMonth; d++) {
       const dateStr = `${monthBounds.monthYear}-${String(d).padStart(2, '0')}`;
-      dailyMap.set(dateStr, { expensePaise: 0, incomePaise: 0 });
+      dailyMap.set(dateStr, { expensePaise: 0, incomePaise: 0, investmentPaise: 0 });
     }
     for (const t of activeTxs) {
       const calDate = extractCalendarDate(t.date);
@@ -1035,12 +1107,15 @@ export async function getAnalyticsOverview(
       const amt = Number(t.amountInPaise) || 0;
       if (t.type === 'income') entry.incomePaise += amt;
       else if (isOrdinaryExpenseTransaction(t)) entry.expensePaise += amt;
+      else if (isInvestmentDepositTransaction(t)) entry.investmentPaise += amt;
     }
     spendingTimeline = Array.from(dailyMap.entries()).map(([dateStr, vals]) => ({
       label: dateStr.slice(8, 10),
       date: dateStr,
       expensePaise: vals.expensePaise,
-      incomePaise: vals.incomePaise
+      incomePaise: vals.incomePaise,
+      investmentPaise: vals.investmentPaise,
+      netPaise: vals.incomePaise - vals.expensePaise
     }));
   }
 
@@ -1214,10 +1289,25 @@ export async function getAnalyticsOverview(
       periodSpendPaise: ccSpendPaise,
       periodPaymentPaise: ccPaymentPaise
     },
+    netWorthSummary: {
+      netWorthPaise: currentNetWorthPaise,
+      totalLiquidPaise: nwLiquidPaise,
+      totalInvestmentsCurrentPaise: nwInvestmentsCurrentPaise,
+      totalInvestmentsInvestedPaise: nwInvestmentsInvestedPaise,
+      activeFdPrincipalPaise: nwFdPrincipalPaise,
+      activeFdMaturityPaise: nwFdMaturityPaise,
+      emergencyFundPaise: nwEmergencyPaise,
+      savingsGoalsPaise: nwSavingsPaise,
+      totalCreditCardDebtPaise: nwCardDebtPaise
+    },
     investmentAnalytics: {
       byType: Array.from(invTypeMap.values()).map(v => ({
         ...v,
         gainLossInPaise: v.currentValueInPaise - v.investedInPaise,
+        allocationPercent:
+          totalCurrentValueInPaise > 0
+            ? Number(((v.currentValueInPaise / totalCurrentValueInPaise) * 100).toFixed(1))
+            : 0,
         returnPercentage:
           v.investedInPaise > 0
             ? Number((((v.currentValueInPaise - v.investedInPaise) / v.investedInPaise) * 100).toFixed(2))
@@ -1235,7 +1325,18 @@ export async function getAnalyticsOverview(
       fixedDeposits: {
         count: activeFDs.length,
         totalPrincipalPaise: fdTotalPrincipalPaise,
-        totalMaturityPaise: fdTotalMaturityPaise
+        totalMaturityPaise: fdTotalMaturityPaise,
+        totalInterestPaise: Math.max(0, fdTotalMaturityPaise - fdTotalPrincipalPaise),
+        items: activeFDs.map(f => ({
+          id: f.id,
+          fdName: f.fdName,
+          bankName: f.bankName,
+          principalInPaise: Number(f.principalInPaise) || 0,
+          interestEarnedInPaise: Number(f.interestEarnedInPaise) || 0,
+          maturityAmountInPaise: Number(f.maturityAmountInPaise) || 0,
+          interestRate: Number(f.interestRate) || 0,
+          status: f.status
+        }))
       }
     },
     accountBalanceAnalytics: {

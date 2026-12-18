@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "siteName": "FinPulse Web",
+  "productionUrl": "https://fin-pulse-bay.vercel.app",
+  "currentVersion": "3.0.0",
+  "updatedAt": "2026-12-18T08:49:45.416Z",
+  "releases": [
+    {
+      "version": "3.0.0",
+      "status": "current",
+      "releaseDate": "2026-12-18",
+      "gitCommit": "283e375941c7865d6860332559284689db159ed0",
+      "url": "/",
+      "archivePath": null,
+      "readonly": false,
+      "changelog": [
+        "Added permanent Android App Release Center & automatic latest APK distribution",
+        "Added immutable Website Version History archive (/archive/vX.Y.Z/) with historical safeguard banners",
+        "Applied official FinPulse logo consistently across web headers, auth screens, dashboard, mobile views, favicons, OG previews, and Android adaptive icons/splash"
+      ]
+    },
+    {
+      "version": "2.1.0",
+      "status": "archived",
+      "releaseDate": "2026-12-16",
+      "gitCommit": "2027c7a3ec0bbf8cd8c4f6dc0481e7711214812d",
+      "url": "/archive/v2.1.0/",
+      "archivePath": "/archive/v2.1.0/",
+      "readonly": true,
+      "changelog": [
+        "Production PWA manifest and official 512x512 icons",
+        "Android Digital Asset Links (.well-known/assetlinks.json)",
+        "Synchronized monthly analytics, category charts, FD & cash-to-bank ledger"
+      ]
+    },
+    {
+      "version": "2.0.0",
+      "status": "archived",
+      "releaseDate": "2026-12-14",
+      "gitCommit": "17d57d048dcbae91fd5c4362b0cad8d124ea5af0",
+      "url": "/archive/v2.0.0/",
+      "archivePath": "/archive/v2.0.0/",
+      "readonly": true,
+      "changelog": [
+        "Production recovery milestone with multi-tenant MongoDB Atlas persistence",
+        "Brevo SMTP email OTP verification and Render standalone backend CORS support"
+      ]
+    }
+  ]
+}

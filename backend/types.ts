@@ -28,6 +28,8 @@ export interface IUser {
   id: string;
   name: string;
   email: string;
+  role?: string | null;
+  isAdmin?: boolean;
   passwordHash: string;
   isVerified: boolean;
   verificationToken?: string;
@@ -35,13 +37,15 @@ export interface IUser {
   resetPasswordToken?: string;
   resetPasswordOtp?: string;
   resetPasswordExpires?: number;
+  resetPasswordLastSentAt?: number;
+  resetPasswordAttempts?: number;
   currency: string;
   monthlyBudgetInPaise: number;
   reminderDayOfMonth: number;
   emailNotificationsEnabled: boolean;
   accountStatus?: 'active' | 'locked' | 'suspended';
   failedLoginAttempts?: number;
-  lockUntil?: number | null;
+  lockUntil?: number | Date | string | null;
   smtpConfig?: {
     host: string;
     port: number;
@@ -228,8 +232,17 @@ export interface IEmailLog {
   htmlBody: string;
   previewText: string;
   sentAt: string;
-  status: 'sent' | 'simulated';
-  triggerType: 'verification' | 'password_reset' | 'cc_bill_reminder' | 'fd_maturity_reminder' | 'monthly_summary';
+  status: 'sent' | 'simulated' | 'failed';
+  triggerType:
+    | 'verification'
+    | 'password_reset'
+    | 'cc_bill_reminder'
+    | 'fd_maturity_reminder'
+    | 'monthly_summary'
+    | 'feedback_admin_alert'
+    | 'feedback_user_confirmation'
+    | 'feedback_status_update'
+    | 'smtp_test';
   metadata?: {
     token?: string;
     otp?: string;
@@ -252,6 +265,7 @@ export interface IEmailVerification {
   name: string;
   passwordHash: string;
   otpHash: string;
+  purpose?: 'verify';
   expiresAt: number;
   attempts: number;
   verified: boolean;

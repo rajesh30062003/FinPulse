@@ -1,4 +1,15 @@
 // FinPulse Frontend API Client with Smart URL Normalization, Session Persistence and Refresh Token Rotation
+import type { AiChatMessage, AiChatResponse, AiInsightsResponse, AiStatusResponse } from '../types/ai';
+import type {
+  AdminFeedbackMetrics,
+  FeedbackCategory,
+  FeedbackPriority,
+  FeedbackStatus,
+  IImprovementRequest,
+  ISupportMessage,
+  SupportChatResponse,
+  SupportStatusResponse,
+} from '../types/support';
 
 let inMemoryAccessToken: string | null = null;
 
@@ -139,12 +150,17 @@ export async function apiRequest<T = any>(
       await isRefreshingPromise;
       // Retry original request with refreshed access token
       return apiRequest<T>(endpoint, options, true);
-    } catch {
-      clearTokens();
-      const err = new Error('Session expired. Please log in again.');
-      (err as any).status = 401;
-      (err as any).code = 'SESSION_EXPIRED';
-      throw err;
+    } catch (refreshErr: any) {
+      const refreshStatus = Number(refreshErr?.status);
+      // Only clear session state on explicit 401/403 token rejection; preserve session on 503/network outages.
+      if (refreshStatus === 401 || refreshStatus === 403) {
+        clearTokens();
+        const err = new Error('Session expired. Please log in again.');
+        (err as any).status = 401;
+        (err as any).code = 'SESSION_EXPIRED';
+        throw err;
+      }
+      throw refreshErr;
     }
   }
 
@@ -231,7 +247,12 @@ export const api = {
   async register(payload: { name: string; email: string; password: string; confirmPassword?: string }) {
     const res = await apiRequest<{
       success: boolean;
+      requiresVerification?: boolean;
+      email?: string;
+      emailMasked?: string;
       message: string;
+      expiresInSeconds?: number;
+      cooldownSeconds?: number;
       accessToken?: string;
       refreshToken?: string;
       user?: any;
@@ -239,7 +260,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     });
-    if (res.accessToken) {
+    if (res.accessToken && !res.requiresVerification) {
       setAccessToken(res.accessToken);
     }
     return res;
@@ -732,6 +753,141 @@ export const api = {
 
   async verifyAllScenarios() {
     return apiRequest('/scenarios/verify-all');
+  },
+
+  // FinPulse Gemini AI
+  async getAiStatus(): Promise<AiStatusResponse> {
+    return apiRequest<AiStatusResponse>('/ai/status');
+  },
+
+  async getAiInsights(params: { monthYear?: string; forceRefresh?: boolean } = {}): Promise<AiInsightsResponse> {
+    return apiRequest<AiInsightsResponse>('/ai/insights', {
+      method: 'POST',
+      body: JSON.stringify({
+        monthYear: params.monthYear,
+        forceRefresh: Boolean(params.forceRefresh),
+      })
+    });
+  },
+
+  async askAiAssistant(params: {
+    message: string;
+    monthYear?: string;
+    history?: AiChatMessage[];
+  }): Promise<AiChatResponse> {
+    return apiRequest<AiChatResponse>('/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  },
+
+  // FinPulse AI Help & Support + Admin Feedback
+  async getSupportStatus(): Promise<SupportStatusResponse> {
+    return apiRequest<SupportStatusResponse>('/support/status');
+  },
+
+  async getSupportConversation(): Promise<{ messages: ISupportMessage[] }> {
+    return apiRequest<{ messages: ISupportMessage[] }>('/support/conversation');
+  },
+
+  async clearSupportConversation(): Promise<{ success: boolean }> {
+    return apiRequest<{ success: boolean }>('/support/conversation', {
+      method: 'DELETE'
+    });
+  },
+
+  async sendSupportChat(message: string): Promise<SupportChatResponse> {
+    return apiRequest<SupportChatResponse>('/support/chat', {
+      method: 'POST',
+      body: JSON.stringify({ message, source: 'web' })
+    });
+  },
+
+  async getMyFeedback(): Promise<{ items: IImprovementRequest[] }> {
+    return apiRequest<{ items: IImprovementRequest[] }>('/support/feedback');
+  },
+
+  async submitFeedback(payload: {
+    title: string;
+    description: string;
+    originalMessage?: string;
+    category: FeedbackCategory;
+    priority: FeedbackPriority;
+    affectedModule: string;
+    linkToExistingId?: string;
+  }): Promise<{ success: boolean; request: IImprovementRequest; linkedToDuplicate: boolean }> {
+    return apiRequest('/support/feedback', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, source: 'web' })
+    });
+  },
+
+  async addFeedbackDetails(id: string, details: string): Promise<{ success: boolean; request: IImprovementRequest }> {
+    return apiRequest(`/support/feedback/${encodeURIComponent(id)}/details`, {
+      method: 'POST',
+      body: JSON.stringify({ details })
+    });
+  },
+
+  async getAdminFeedback(params?: {
+    search?: string;
+    status?: string;
+    category?: string;
+    priority?: string;
+    sortBy?: string;
+  }): Promise<{ metrics: AdminFeedbackMetrics; items: IImprovementRequest[] }> {
+    const q = new URLSearchParams();
+    if (params?.search) q.set('search', params.search);
+    if (params?.status) q.set('status', params.status);
+    if (params?.category) q.set('category', params.category);
+    if (params?.priority) q.set('priority', params.priority);
+    if (params?.sortBy) q.set('sortBy', params.sortBy);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest(`/admin/feedback${qs}`);
+  },
+
+  async updateAdminFeedback(
+    id: string,
+    payload: {
+      status?: FeedbackStatus;
+      priority?: FeedbackPriority;
+      adminNotes?: string;
+      adminResponse?: string;
+      notifyUser?: boolean;
+    }
+  ): Promise<{ success: boolean; request: IImprovementRequest; userEmailResult?: any }> {
+    return apiRequest(`/admin/feedback/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async exportAdminFeedbackCsv() {
+    const headers: Record<string, string> = {};
+    const token = getAccessToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch(`${getApiBase()}/admin/feedback/export/csv`, {
+      method: 'GET',
+      headers,
+      credentials: 'include'
+    });
+    if (!res.ok) throw new Error('Failed to export feedback CSV');
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `finpulse-user-feedback-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  },
+
+  async testAdminSupportEmail(): Promise<{ success: boolean; provider: string; recipientMasked?: string; messageId?: string; error?: string; code?: string }> {
+    return apiRequest('/admin/email/test-support', {
+      method: 'POST'
+    });
   },
 
   // System Health

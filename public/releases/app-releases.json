@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "appName": "FinPulse",
+  "packageId": "com.finpulse.app",
+  "minAndroidVersion": "Android 8.0 (API 26)",
+  "minSdk": 26,
+  "targetSdk": 37,
+  "latestVersion": "3.0.0",
+  "updatedAt": "2026-12-18T09:56:54.070Z",
+  "releases": [
+    {
+      "version": "3.0.0",
+      "buildNumber": 3,
+      "channel": "stable",
+      "isLatest": true,
+      "releaseDate": "2026-12-18",
+      "fileName": "FinPulse-v3.0.0.apk",
+      "downloadUrl": "/releases/apks/FinPulse-v3.0.0.apk",
+      "githubReleaseUrl": "https://github.com/rajesh30062003/FinPulse/releases/tag/v3.0.0",
+      "apkSizeBytes": 2614193,
+      "fileSizeBytes": 2614193,
+      "apkSizeFormatted": "2.49 MB",
+      "sha256": "e02e3d2864de5b24ee15c2aa9231bef31cd52a93307beb4b3460632b2b62d357",
+      "minAndroidVersion": "Android 8.0 (API 26)",
+      "minSdk": 26,
+      "targetSdk": 37,
+      "signed": true,
+      "apkAvailable": true,
+      "mandatory": false,
+      "importance": "normal",
+      "minimumSupportedBuild": 3,
+      "releaseNotes": [
+        "Hardened security with AES-256-GCM support encryption, encrypted SHA-256 backups, and privacy-redacted Gemini/email pipelines",
+        "Added FinPulse AI Help & Support chat, feature suggestion confirmation, duplicate linking, and user status tracking",
+        "Finalized Google Gemini 4 Hydrogen (gemini-4-hydrogen) financial advisor & analytics"
+      ],
+      "gitCommit": "283e375941c7865d6860332559284689db159ed0"
+    },
+    {
+      "version": "2.0.0",
+      "buildNumber": 2,
+      "channel": "legacy",
+      "isLatest": false,
+      "releaseDate": "2026-12-16",
+      "fileName": null,
+      "downloadUrl": null,
+      "githubReleaseUrl": "https://github.com/rajesh30062003/FinPulse/commit/2027c7a3ec0bbf8cd8c4f6dc0481e7711214812d",
+      "apkSizeBytes": 0,
+      "apkSizeFormatted": "Web PWA",
+      "sha256": null,
+      "minAndroidVersion": "Android 8.0 (API 26)",
+      "minSdk": 26,
+      "signed": true,
+      "apkAvailable": false,
+      "releaseNotes": [
+        "Added production PWA manifest, 512x512 icons, and Android Digital Asset Links (.well-known/assetlinks.json)",
+        "Pre-APK web installable release; standalone signed APK packaging introduced in FinPulse v3.0.0"
+      ],
+      "gitCommit": "2027c7a3ec0bbf8cd8c4f6dc0481e7711214812d"
+    }
+  ]
+}

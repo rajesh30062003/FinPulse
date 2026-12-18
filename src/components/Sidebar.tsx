@@ -17,9 +17,15 @@ import {
   Bell,
   Settings,
   FlaskConical,
+  Download,
+  Sparkles,
+  LifeBuoy,
+  ClipboardCheck,
   X
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
+import { BrandMark } from './BrandMark';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -40,6 +46,7 @@ interface NavSection {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
+  const { user } = useAuth();
   const {
     activeTab,
     setActiveTab,
@@ -54,6 +61,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
       title: 'CORE',
       items: [
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+        { id: 'ai-assistant', label: 'FinPulse AI', icon: Sparkles },
         { id: 'add-tx', label: 'Add Transaction', icon: PlusCircle, isAction: true },
       ]
     },
@@ -89,6 +97,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
         { id: 'analytics', label: 'Analytics & Reports', icon: BarChart3 },
         { id: 'transactions', label: 'Transaction History', icon: History },
         { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : undefined },
+        { id: 'support', label: 'Help & Support', icon: LifeBuoy },
+        ...(user?.isAdmin ? [{ id: 'admin-feedback', label: 'User Feedback & Improvements', icon: ClipboardCheck }] : []),
+        { id: 'releases', label: 'App & Releases', icon: Download },
         { id: 'settings', label: 'Settings', icon: Settings },
       ]
     }
@@ -113,9 +124,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
         {/* Header / Brand */}
         <div className="h-16 flex items-center justify-between px-6 border-b border-slate-800">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center font-bold text-white shadow-xs">
-              FP
-            </div>
+            <BrandMark size="sm" decorative />
             <div>
               <span className="font-display font-bold text-lg text-white tracking-tight">FinPulse</span>
               <span className="text-[10px] text-blue-400 block -mt-1 font-mono">FINANCIAL LEDGER</span>

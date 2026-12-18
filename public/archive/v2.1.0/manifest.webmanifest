@@ -1,0 +1,27 @@
+
+{
+  "id": "/",
+  "name": "FinPulse - Smart Personal Finance",
+  "short_name": "FinPulse",
+  "description": "Manage your personal finances, bank accounts, budgets, transactions and investments with FinPulse.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0F172A",
+  "theme_color": "#0F172A",
+  "icons": [
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

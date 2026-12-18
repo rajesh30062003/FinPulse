@@ -54,3 +54,10 @@ export function validateResetPasswordForm(
   }
   return null;
 }
+
+export function validateOtpCode(otp: string): string | null {
+  if (!/^\d{6}$/.test(otp.trim())) {
+    return 'Enter the 6-digit verification code sent to your email.';
+  }
+  return null;
+}

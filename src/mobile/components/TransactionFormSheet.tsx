@@ -6,6 +6,7 @@ import {
   createIdempotencyKey,
   mobileFinancialService,
 } from '../services/mobileFinancialService';
+import { mobileNotificationService } from '../services/mobileNotificationService';
 import type {
   ITransaction,
   MainCategory,
@@ -323,6 +324,14 @@ export const TransactionFormSheet: React.FC<TransactionFormSheetProps> = ({
       }
 
       await refreshAll({ force: true });
+      if (!editingTransaction) {
+        void mobileNotificationService.notifyTransactionRecorded({
+          mode,
+          amountInPaise,
+          description: cleanDescription,
+          currency,
+        });
+      }
       setIsDirty(false);
       onSaved?.(
         editingTransaction

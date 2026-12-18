@@ -12,6 +12,7 @@ import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
 import { useMobilePreferences } from '../context/MobilePreferencesContext';
 import { mobileFinancialService } from '../services/mobileFinancialService';
+import { mobileNotificationService } from '../services/mobileNotificationService';
 import type { ICreditCard, ITransaction } from '../types';
 import {
   isActiveTransaction,
@@ -421,6 +422,11 @@ export const PayCreditCardBillSheet: React.FC<PayCreditCardBillSheetProps> = ({
         notes: notes.trim() || 'Settlement of card liability',
       });
       await refreshAll({ force: true });
+      void mobileNotificationService.notifyAccountActivity({
+        title: `Card Bill Paid: ${currentCard.cardName}`,
+        body: `Settled ${formatCurrencyFromPaise(paymentPaise, currency)} from ${selectedBank.bankName}.`,
+        route: 'accounts',
+      });
       setIsDirty(false);
       onSaved?.('Credit card bill paid without duplicate expense generation.');
       onClose();

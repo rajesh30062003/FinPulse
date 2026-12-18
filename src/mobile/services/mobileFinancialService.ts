@@ -1,5 +1,19 @@
 import { mobileApi, MobileApiError } from './mobileApi';
 import type {
+  AiChatMessage,
+  AiChatResponse,
+  AiInsightsResponse,
+  AiStatusResponse,
+} from '../../types/ai';
+import type {
+  FeedbackCategory,
+  FeedbackPriority,
+  IImprovementRequest,
+  ISupportMessage,
+  SupportChatResponse,
+  SupportStatusResponse,
+} from '../../types/support';
+import type {
   AdjustCashPayload,
   ContributeSavingsGoalPayload,
   CreateAccountPayload,
@@ -196,13 +210,15 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   async function requestWithColdStartProtection<T>(
     endpoint: string,
     options: RequestInit = {},
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    timeoutOverrideMs?: number
   ): Promise<T> {
     const method = (options.method || 'GET').toUpperCase();
     const maxAttempts = method === 'GET' ? 2 : 1;
+    const effectiveTimeoutMs = timeoutOverrideMs ?? timeoutMs;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const { signal, cleanup, wasTimedOut } = createCombinedSignal(timeoutMs, externalSignal);
+      const { signal, cleanup, wasTimedOut } = createCombinedSignal(effectiveTimeoutMs, externalSignal);
       try {
         return await client.request<T>(endpoint, { ...options, signal });
       } catch (err: any) {
@@ -268,13 +284,21 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function getAnalyticsOverview(
-    params: { month?: string; year?: number; period?: MobileAnalyticsPeriod } = {},
+    params: {
+      month?: string;
+      year?: number;
+      period?: MobileAnalyticsPeriod;
+      startDate?: string;
+      endDate?: string;
+    } = {},
     signal?: AbortSignal
   ): Promise<IAnalyticsOverview> {
     const search = new URLSearchParams();
     if (params.month) search.set('month', params.month);
     if (params.year) search.set('year', String(params.year));
     if (params.period) search.set('period', params.period);
+    if (params.startDate) search.set('startDate', params.startDate);
+    if (params.endDate) search.set('endDate', params.endDate);
     const q = search.toString() ? `?${search.toString()}` : '';
     const data = await requestWithColdStartProtection<IAnalyticsOverview>(`/analytics/overview${q}`, {}, signal);
     return {
@@ -693,6 +717,101 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     );
   }
 
+  // ---- FinPulse Gemini AI ----
+  async function getAiStatus(): Promise<AiStatusResponse> {
+    return requestWithColdStartProtection<AiStatusResponse>('/ai/status');
+  }
+
+  async function getAiInsights(params: {
+    monthYear?: string;
+    forceRefresh?: boolean;
+  } = {}): Promise<AiInsightsResponse> {
+    return requestWithColdStartProtection<AiInsightsResponse>(
+      '/ai/insights',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          monthYear: params.monthYear,
+          forceRefresh: Boolean(params.forceRefresh),
+        }),
+      },
+      undefined,
+      125_000
+    );
+  }
+
+  async function askAiAssistant(params: {
+    message: string;
+    monthYear?: string;
+    history?: AiChatMessage[];
+  }): Promise<AiChatResponse> {
+    return requestWithColdStartProtection<AiChatResponse>(
+      '/ai/chat',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      },
+      undefined,
+      125_000
+    );
+  }
+
+  // ---- FinPulse AI Help & Support ----
+  async function getSupportStatus(): Promise<SupportStatusResponse> {
+    return requestWithColdStartProtection<SupportStatusResponse>('/support/status');
+  }
+
+  async function getSupportConversation(): Promise<{ messages: ISupportMessage[] }> {
+    return requestWithColdStartProtection<{ messages: ISupportMessage[] }>('/support/conversation');
+  }
+
+  async function clearSupportConversation(): Promise<{ success: boolean }> {
+    return requestWithColdStartProtection<{ success: boolean }>('/support/conversation', {
+      method: 'DELETE',
+    });
+  }
+
+  async function sendSupportChat(message: string): Promise<SupportChatResponse> {
+    return requestWithColdStartProtection<SupportChatResponse>(
+      '/support/chat',
+      {
+        method: 'POST',
+        body: JSON.stringify({ message, source: 'android' }),
+      },
+      undefined,
+      30_000
+    );
+  }
+
+  async function getMyFeedback(): Promise<{ items: IImprovementRequest[] }> {
+    return requestWithColdStartProtection<{ items: IImprovementRequest[] }>('/support/feedback');
+  }
+
+  async function submitFeedback(payload: {
+    title: string;
+    description: string;
+    originalMessage?: string;
+    category: FeedbackCategory;
+    priority: FeedbackPriority;
+    affectedModule: string;
+    linkToExistingId?: string;
+  }): Promise<{ success: boolean; request: IImprovementRequest; linkedToDuplicate: boolean }> {
+    return requestWithColdStartProtection('/support/feedback', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, source: 'android' }),
+    });
+  }
+
+  async function addFeedbackDetails(
+    id: string,
+    details: string
+  ): Promise<{ success: boolean; request: IImprovementRequest }> {
+    return requestWithColdStartProtection(`/support/feedback/${encodeURIComponent(id)}/details`, {
+      method: 'POST',
+      body: JSON.stringify({ details }),
+    });
+  }
+
   return {
     getCurrentUser,
     updateProfile,
@@ -742,6 +861,16 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     markNotificationRead,
     markAllNotificationsRead,
     triggerReminderCheck,
+    getAiStatus,
+    getAiInsights,
+    askAiAssistant,
+    getSupportStatus,
+    getSupportConversation,
+    clearSupportConversation,
+    sendSupportChat,
+    getMyFeedback,
+    submitFeedback,
+    addFeedbackDetails,
   };
 }
 

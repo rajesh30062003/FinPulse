@@ -10,6 +10,7 @@ import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
 import { useMobilePreferences } from '../context/MobilePreferencesContext';
 import { mobileFinancialService } from '../services/mobileFinancialService';
+import { mobileNotificationService } from '../services/mobileNotificationService';
 import type { IFixedDeposit } from '../types';
 import {
   computeFdCompoundInterestPaise,
@@ -282,6 +283,11 @@ export const FixedDepositsSheet: React.FC<FixedDepositsSheetProps> = ({ isOpen, 
         notes: withdrawNotes.trim() || undefined,
       });
       await refreshAll({ force: true });
+      void mobileNotificationService.notifyAccountActivity({
+        title: `FD Withdrawn: ${withdrawingFd.fdName}`,
+        body: `Credited ${fmt(Math.max(0, withdrawNetPaise))} to your ${destType === 'bank' ? 'bank account' : 'cash wallet'}.`,
+        route: 'fixed-deposits',
+      });
       setIsDirty(false);
       setMode('list');
       setFeedback({ type: 'success', message: 'Fixed Deposit proceeds credited.' });

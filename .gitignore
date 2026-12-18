@@ -6,6 +6,10 @@ coverage/
 .DS_Store
 *.log
 .data/backup_*.json
+.data/backups/
+backups/
+*.bak.enc.json
+*.enc.json
 .env*
 !.env.example
 
@@ -23,8 +27,9 @@ android/.cxx/
 *.p12
 *.pfx
 
-# Release APK files
+# Release APK files (allow versioned immutable APKs in public/releases/apks/)
 *.apk
+!public/releases/apks/*.apk
 *.aab
 # Android Studio local settings
 android/.idea/

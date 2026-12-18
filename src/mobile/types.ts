@@ -38,7 +38,7 @@ export type {
 
 export type MobileTabId = 'home' | 'transactions' | 'accounts' | 'insights' | 'more';
 
-export type MobileAnalyticsPeriod = 'monthly' | 'weekly' | 'yearly';
+export type MobileAnalyticsPeriod = 'monthly' | 'weekly' | 'yearly' | 'custom';
 
 export interface IBudgetBucketActual {
   budgetPaise: number;

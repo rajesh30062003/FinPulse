@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- FinPulse 'F' stem & top bar silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5,4.5C5,3.67 5.67,3 6.5,3H18.5C19.33,3 20,3.67 20,4.5C20,5.33 19.33,6 18.5,6H8.5V9.5H13.5C14.33,9.5 15,10.17 15,11C15,11.83 14.33,12.5 13.5,12.5H8.5V19.5C8.5,20.33 7.83,21 7,21C6.17,21 5.5,20.33 5.5,19.5L5,4.5Z" />
+    <!-- FinPulse upward growth arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M10.5,17.2L15.8,12.4L14.2,10.8L19.5,9.8L18.5,15.1L16.9,13.5L11.6,18.4C11.2,18.8 10.6,18.7 10.3,18.3C10,17.9 10.1,17.5 10.5,17.2Z" />
+</vector>
