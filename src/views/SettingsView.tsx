@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Settings, User, Mail, Database, Save, RotateCcw, ShieldCheck, CheckCircle2, Download, Server, RefreshCw, AlertTriangle, Trash2, LifeBuoy } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
-import { api, getApiBase, setCustomApiUrl } from '../services/api';
+import { api, getApiBase, getEnvApiUrl, setCustomApiUrl } from '../services/api';
 
 export const SettingsView: React.FC = () => {
   const { user, refreshUser } = useAuth();
@@ -35,7 +35,7 @@ export const SettingsView: React.FC = () => {
 
   // Backend connection & Render config
   const [backendUrl, setBackendUrl] = useState(
-    typeof window !== 'undefined' ? localStorage.getItem('finpulse_api_url') || (import.meta.env.VITE_API_URL as string) || '' : ''
+    typeof window !== 'undefined' ? localStorage.getItem('finpulse_api_url') || getEnvApiUrl() : ''
   );
   const [backendMsg, setBackendMsg] = useState<string | null>(null);
   const [isTestingBackend, setIsTestingBackend] = useState(false);

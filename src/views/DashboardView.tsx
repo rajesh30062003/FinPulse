@@ -35,6 +35,7 @@ import { BrandMark } from '../components/BrandMark';
 import { loadReleaseCatalog } from '../releases/releaseService';
 
 const CATEGORY_COLORS = ['#2563eb', '#9333ea', '#64748b'];
+const EMPTY_SPENDING_SUMMARY = { essentialPaise: 0, funPaise: 0, otherPaise: 0 };
 
 export const DashboardView: React.FC = () => {
   const {
@@ -72,23 +73,6 @@ export const DashboardView: React.FC = () => {
 
   const isSwitchingMonth = isMonthLoading && (!summary || loadedMonthYear !== selectedMonthYear);
 
-  if ((isLoading && !summary) || isSwitchingMonth) {
-    return (
-      <div className="p-8 space-y-6 animate-pulse max-w-7xl mx-auto">
-        <div className="h-28 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          {[1, 2, 3, 4, 5, 6, 7, 8].map(n => (
-            <div key={n} className="h-24 bg-slate-200 dark:bg-slate-800 rounded-xl" />
-          ))}
-        </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
-          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
-        </div>
-      </div>
-    );
-  }
-
   const s = summary || {
     totalAvailableMoneyPaise: 0,
     totalBankPaise: 0,
@@ -107,7 +91,7 @@ export const DashboardView: React.FC = () => {
     upcomingBills: [],
     upcomingFDs: [],
     recentTransactions: [],
-    monthlySpendingSummary: { essentialPaise: 0, funPaise: 0, otherPaise: 0 }
+    monthlySpendingSummary: EMPTY_SPENDING_SUMMARY
   };
 
   const monthLabel = formatMonthYearLabel(selectedMonthYear);
@@ -136,14 +120,32 @@ export const DashboardView: React.FC = () => {
     [yearlyOverviewData]
   );
 
+  const spendingSummary = summary?.monthlySpendingSummary ?? EMPTY_SPENDING_SUMMARY;
   const spendingPieData = useMemo(() => {
     const items = [
-      { name: 'Essential', value: s.monthlySpendingSummary.essentialPaise / 100 },
-      { name: 'Fun & Lifestyle', value: s.monthlySpendingSummary.funPaise / 100 },
-      { name: 'Other', value: s.monthlySpendingSummary.otherPaise / 100 }
+      { name: 'Essential', value: spendingSummary.essentialPaise / 100 },
+      { name: 'Fun & Lifestyle', value: spendingSummary.funPaise / 100 },
+      { name: 'Other', value: spendingSummary.otherPaise / 100 }
     ];
     return items.filter(i => i.value > 0);
-  }, [s.monthlySpendingSummary]);
+  }, [spendingSummary]);
+
+  if ((isLoading && !summary) || isSwitchingMonth) {
+    return (
+      <div className="p-8 space-y-6 animate-pulse max-w-7xl mx-auto">
+        <div className="h-28 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          {[1, 2, 3, 4, 5, 6, 7, 8].map(n => (
+            <div key={n} className="h-24 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
+          <div className="h-72 bg-slate-200 dark:bg-slate-800 rounded-2xl" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="p-4 lg:p-8 space-y-6 max-w-7xl mx-auto">

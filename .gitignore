@@ -33,3 +33,4 @@ android/.cxx/
 *.aab
 # Android Studio local settings
 android/.idea/
+.vercel

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, Lock, Mail, User, ShieldCheck, KeyRound, AlertCircle, CheckCircle2, Server, Globe, ExternalLink, RefreshCw, Check, Settings2, LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
-import { getApiBase, setCustomApiUrl, api } from '../services/api';
+import { getApiBase, getEnvApiUrl, setCustomApiUrl, api } from '../services/api';
 import { BrandMark } from './BrandMark';
 
 export const AuthModal: React.FC = () => {
@@ -28,7 +28,7 @@ export const AuthModal: React.FC = () => {
 
   useEffect(() => {
     if (isAuthModalOpen) {
-      setBackendUrlInput(localStorage.getItem('finpulse_api_url') || (import.meta.env.VITE_API_URL as string) || '');
+      setBackendUrlInput(localStorage.getItem('finpulse_api_url') || getEnvApiUrl());
       if (isAuthenticated) {
         setTab('account');
       } else {
