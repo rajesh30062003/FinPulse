@@ -1,16 +1,15 @@
-import nodemailer from 'nodemailer';
-import type { Transporter } from 'nodemailer';
 import crypto from 'crypto';
 import type { IImprovementRequest } from '../../src/types/support.js';
 import { findOutboxByEventKey, persistOutboxRecord } from '../db.js';
+import { sanitizeApplicationLog } from './cryptoService.js';
 
-export type EmailProviderType = 'gmail' | 'brevo';
+export type EmailProviderType = 'brevo' | 'gmail';
 
 export interface SmtpDiagnosticStatus {
   configured: boolean;
   provider: string;
   providerType: EmailProviderType;
-  transport: 'gmail-smtp' | 'brevo-api' | 'smtp' | 'none';
+  transport: 'brevo-api' | 'none';
   host: string;
   port: number;
   secure: boolean;
@@ -26,18 +25,16 @@ export interface SmtpDiagnosticStatus {
 }
 
 export interface EmailTestHooks {
-  createTransporter?: (cfg: {
-    host: string;
-    port: number;
-    secure: boolean;
-    requireTLS: boolean;
-    auth: { user: string; pass: string };
-  }) => Pick<Transporter, 'sendMail' | 'verify'>;
   fetchImpl?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
+  requestTimeoutMs?: number;
 }
 
 const MAX_TRANSIENT_MAIL_RETRIES = 2;
+const DEFAULT_BREVO_TIMEOUT_MS = 15000;
+const BREVO_SEND_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_ACCOUNT_ENDPOINT = 'https://api.brevo.com/v3/account';
+const EMAIL_ADDRESS_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function maskEmail(email: string): string {
   if (!email || typeof email !== 'string') return '';
@@ -56,15 +53,9 @@ export function resolveSupportNotificationEmail(): string {
 }
 
 export function resolveEmailProvider(): EmailProviderType {
-  const explicit = process.env.EMAIL_PROVIDER?.trim().toLowerCase();
-  if (explicit === 'gmail') return 'gmail';
-  if (explicit === 'brevo') return 'brevo';
-
-  const rawHost = (process.env.SMTP_HOST || '').trim().toLowerCase();
-  const hasBrevoApi = Boolean(process.env.BREVO_API_KEY?.trim()) || (process.env.SMTP_PASS?.trim() || '').startsWith('xkeysib-');
-  if (rawHost.includes('gmail')) return 'gmail';
-  if (hasBrevoApi || rawHost.includes('brevo') || rawHost.includes('sendinblue')) return 'brevo';
-  return 'gmail';
+  // Always use Brevo Transactional Email HTTP API v3 over HTTPS (443).
+  // Legacy Gmail/SMTP environment variables never re-enable port 587/465 SMTP sockets.
+  return 'brevo';
 }
 
 function isPlaceholderCredential(val: string): boolean {
@@ -74,153 +65,116 @@ function isPlaceholderCredential(val: string): boolean {
     v.includes('your-gmail-address') ||
     v.includes('your-16-char-gmail') ||
     v.includes('your-brevo-') ||
+    v.includes('replace-with-') ||
     v.includes('example.com')
   );
 }
 
-function isTransientMailError(err: any): boolean {
+function createEmailServiceError(
+  message: string,
+  code: string,
+  statusCode?: number
+): Error & { code: string; statusCode?: number; responseCode?: number } {
+  const err = new Error(message) as Error & {
+    code: string;
+    statusCode?: number;
+    responseCode?: number;
+  };
+  err.code = code;
+  if (statusCode !== undefined) {
+    err.statusCode = statusCode;
+    err.responseCode = statusCode;
+  }
+  return err;
+}
+
+function isTransientBrevoHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function isTransientBrevoError(err: any): boolean {
   const code = String(err?.code || '').toUpperCase();
-  const resp = Number(err?.responseCode || 0);
-  if (code === 'EAUTH' || resp === 535 || resp === 550 || resp === 554) {
+  const statusCode = Number(err?.statusCode || err?.responseCode || 0);
+  if (
+    code === 'MISSING_CREDENTIALS' ||
+    code === 'MISSING_EMAIL_FROM' ||
+    code === 'EAUTH' ||
+    statusCode === 400 ||
+    statusCode === 401 ||
+    statusCode === 403 ||
+    statusCode === 404 ||
+    statusCode === 422
+  ) {
     return false;
+  }
+  if (isTransientBrevoHttpStatus(statusCode)) {
+    return true;
   }
   return (
     code === 'ETIMEDOUT' ||
     code === 'ESOCKETTIMEDOUT' ||
     code === 'ECONNRESET' ||
     code === 'EAI_AGAIN' ||
-    err?.name === 'AbortError'
+    code === 'ENOTFOUND' ||
+    code === 'BREVO_RATE_LIMITED' ||
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    err?.name === 'TypeError'
   );
 }
 
 export class EmailService {
-  private static cachedTransporter: Pick<Transporter, 'sendMail' | 'verify'> | null = null;
-  private static cachedKey = '';
   private static hooks: EmailTestHooks = {};
 
   public static setTestHooks(hooks: EmailTestHooks): void {
     this.hooks = hooks || {};
-    this.resetTransporter();
   }
 
   public static clearTestHooks(): void {
     this.hooks = {};
-    this.resetTransporter();
   }
 
-  private static resolveBrevoApiKey(): string {
-    const explicitKey = process.env.BREVO_API_KEY?.trim();
-    if (explicitKey && !isPlaceholderCredential(explicitKey)) return explicitKey;
-    const pass = process.env.SMTP_PASS?.trim() || '';
-    // Brevo v3 HTTP API keys start with xkeysib-, whereas SMTP keys start with xsmtpsib-
-    if (pass.startsWith('xkeysib-')) {
-      return pass;
-    }
-    return '';
+  public static resolveBrevoConfig() {
+    const rawKey = process.env.BREVO_API_KEY?.trim() || '';
+    const apiKey = isPlaceholderCredential(rawKey) ? '' : rawKey;
+
+    const rawFrom = process.env.EMAIL_FROM?.trim() || '';
+    const fromAddress =
+      !isPlaceholderCredential(rawFrom) && EMAIL_ADDRESS_REGEX.test(rawFrom) ? rawFrom : '';
+
+    const fromName = process.env.EMAIL_FROM_NAME?.trim() || 'FinPulse';
+
+    return {
+      providerType: 'brevo' as const,
+      apiKey,
+      fromAddress,
+      fromName,
+    };
   }
 
   public static resolveSmtpSettings() {
-    const providerType = resolveEmailProvider();
-    const rawHost = process.env.SMTP_HOST?.trim() || '';
-    const defaultHost = providerType === 'gmail' ? 'smtp.gmail.com' : 'smtp-relay.brevo.com';
-    const host =
-      providerType === 'gmail'
-        ? rawHost && !rawHost.includes('brevo')
-          ? rawHost
-          : 'smtp.gmail.com'
-        : !rawHost || rawHost.includes('gmail')
-        ? defaultHost
-        : rawHost;
-
-    const isGmail = providerType === 'gmail';
-    const isBrevoSmtp = !isGmail && (host.includes('brevo.com') || host.includes('sendinblue.com'));
-    const defaultPort = isGmail ? 587 : isBrevoSmtp ? 2525 : 587;
-    const rawPort = parseInt(process.env.SMTP_PORT?.trim() || String(defaultPort), 10);
-    const port = Number.isNaN(rawPort) ? defaultPort : rawPort;
-
-    const envSecure = process.env.SMTP_SECURE?.trim().toLowerCase();
-    const secure =
-      envSecure === 'true' ? true : envSecure === 'false' ? port === 465 : port === 465;
-
-    const rawUser = process.env.SMTP_USER?.trim() || '';
-    const rawPass = process.env.SMTP_PASS?.trim() || '';
-    const user = isPlaceholderCredential(rawUser) ? '' : rawUser;
-    const pass = isPlaceholderCredential(rawPass) ? '' : rawPass;
-
-    const fromName = process.env.EMAIL_FROM_NAME?.trim() || 'FinPulse';
-    const rawFrom = process.env.EMAIL_FROM?.trim() || '';
-    const cleanFrom = isPlaceholderCredential(rawFrom) ? '' : rawFrom;
-    const fromAddress =
-      cleanFrom ||
-      (user && !user.endsWith('@smtp-brevo.com') ? user : '');
-
+    const { fromAddress, fromName } = this.resolveBrevoConfig();
     return {
-      providerType,
-      host,
-      port,
-      secure,
-      requireTLS: !secure,
-      isGmail,
-      isBrevoSmtp,
-      user,
-      pass,
+      providerType: 'brevo' as const,
+      host: 'api.brevo.com',
+      port: 443,
+      secure: true,
+      requireTLS: true,
+      isGmail: false,
+      isBrevoSmtp: false,
+      user: fromAddress,
+      pass: '',
       fromName,
-      fromAddress
+      fromAddress,
     };
   }
 
-  /**
-   * Builds or returns cached Nodemailer transporter configured for explicit EMAIL_PROVIDER (gmail or brevo).
-   */
-  public static getTransporter(overridePort?: number): Pick<Transporter, 'sendMail' | 'verify'> | null {
-    const { providerType, host, port: configuredPort, user, pass } = this.resolveSmtpSettings();
-    const port = overridePort ?? configuredPort;
-    const secure = port === 465 ? true : process.env.SMTP_SECURE?.trim().toLowerCase() === 'true';
-    const requireTLS = !secure;
-
-    if (!user || !pass || (providerType === 'brevo' && pass.startsWith('xkeysib-'))) {
-      return null;
-    }
-
-    const cacheKey = `${providerType}:${host}:${port}:${secure}:${user}:${pass.length}`;
-    if (!overridePort && this.cachedTransporter && this.cachedKey === cacheKey) {
-      return this.cachedTransporter;
-    }
-
-    const transportConfig = {
-      host,
-      port,
-      secure,
-      requireTLS,
-      auth: {
-        user,
-        pass
-      }
-    };
-
-    const transporter = this.hooks.createTransporter
-      ? this.hooks.createTransporter(transportConfig)
-      : nodemailer.createTransport({
-          ...transportConfig,
-          connectionTimeout: 15000,
-          greetingTimeout: 10000,
-          socketTimeout: 15000
-        });
-
-    if (!overridePort) {
-      this.cachedTransporter = transporter;
-      this.cachedKey = cacheKey;
-    }
-
-    return transporter;
+  public static getTransporter(): null {
+    return null;
   }
 
-  /**
-   * Resets cached transporter (useful if environment credentials are dynamically modified)
-   */
   public static resetTransporter(): void {
-    this.cachedTransporter = null;
-    this.cachedKey = '';
+    // No-op: Brevo HTTP API v3 is stateless over HTTPS.
   }
 
   private static async sendViaBrevoHttpApi(
@@ -229,266 +183,227 @@ export class EmailService {
     fromAddress: string,
     payload: { to: string; subject: string; text: string; html: string }
   ): Promise<{ messageId: string }> {
+    if (!apiKey) {
+      throw createEmailServiceError(
+        'Email delivery failed: BREVO_API_KEY is not configured.',
+        'MISSING_CREDENTIALS'
+      );
+    }
+
     if (!fromAddress) {
-      throw new Error(
-        'EMAIL_FROM is not configured with a verified sender email address in Brevo.'
+      throw createEmailServiceError(
+        'Email delivery failed: EMAIL_FROM is not configured with a valid verified sender email address.',
+        'MISSING_EMAIL_FROM'
       );
     }
 
     const fetchFn = this.hooks.fetchImpl ?? fetch;
-    const res = await fetchFn('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/json',
-        'api-key': apiKey
-      },
-      body: JSON.stringify({
-        sender: { name: fromName, email: fromAddress },
-        to: [{ email: payload.to }],
-        subject: payload.subject,
-        htmlContent: payload.html,
-        textContent: payload.text
-      }),
-      signal: AbortSignal.timeout(15000)
-    });
+    const timeoutMs = this.hooks.requestTimeoutMs ?? DEFAULT_BREVO_TIMEOUT_MS;
+    const sleepFn =
+      this.hooks.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
 
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const apiMsg = data?.message || data?.code || `HTTP ${res.status}`;
-      const err: any = new Error(`Brevo API delivery failed: ${apiMsg}`);
-      err.code = res.status === 401 ? 'EAUTH' : `BREVO_${res.status}`;
-      throw err;
+    let lastErr: any = null;
+
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_MAIL_RETRIES; attempt++) {
+      try {
+        const res = await fetchFn(BREVO_SEND_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'api-key': apiKey,
+          },
+          body: JSON.stringify({
+            sender: { name: fromName, email: fromAddress },
+            to: [{ email: payload.to }],
+            subject: payload.subject,
+            htmlContent: payload.html,
+            textContent: payload.text,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        const rawText = await res.text().catch(() => '');
+        let data: any = null;
+        if (rawText.trim()) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = null;
+          }
+        }
+
+        if (!res.ok) {
+          const rawApiMsg = sanitizeApplicationLog(data?.message || data?.code || `HTTP ${res.status}`);
+          if (res.status === 401 || res.status === 403) {
+            throw createEmailServiceError(
+              `Brevo API authentication failed (${res.status}). Check BREVO_API_KEY.`,
+              'EAUTH',
+              res.status
+            );
+          }
+          if (res.status === 429) {
+            throw createEmailServiceError(
+              `Brevo API rate limit exceeded (${res.status}): ${rawApiMsg}`,
+              'BREVO_RATE_LIMITED',
+              res.status
+            );
+          }
+          throw createEmailServiceError(
+            `Brevo API rejected request (${res.status}): ${rawApiMsg}`,
+            `BREVO_${res.status}`,
+            res.status
+          );
+        }
+
+        if (!data || typeof data !== 'object') {
+          throw createEmailServiceError(
+            'Brevo API returned a malformed or non-JSON acceptance response.',
+            'EMAIL_DELIVERY_FAILED',
+            res.status
+          );
+        }
+
+        const messageId =
+          typeof data.messageId === 'string' && data.messageId.trim()
+            ? data.messageId.trim()
+            : `brevo-api-${Date.now()}`;
+        return { messageId };
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+          lastErr = createEmailServiceError(
+            `Brevo API request timed out after ${timeoutMs}ms (HTTPS port 443).`,
+            'ETIMEDOUT'
+          );
+        } else if (err?.code) {
+          lastErr = err;
+        } else {
+          lastErr = createEmailServiceError(
+            sanitizeApplicationLog(err?.message || 'Unable to reach Brevo Transactional Email API'),
+            'EMAIL_DELIVERY_FAILED'
+          );
+        }
+
+        if (!isTransientBrevoError(lastErr) || attempt === MAX_TRANSIENT_MAIL_RETRIES) {
+          break;
+        }
+        await sleepFn(300 * (attempt + 1));
+      }
     }
 
-    return { messageId: data?.messageId || `brevo-api-${Date.now()}` };
+    throw lastErr || createEmailServiceError('Email delivery failed via Brevo API.', 'EMAIL_DELIVERY_FAILED');
   }
 
-  private static async verifyBrevoHttpApi(apiKey: string): Promise<{ ok: boolean; message: string; code?: string }> {
+  private static async verifyBrevoHttpApi(
+    apiKey: string
+  ): Promise<{ ok: boolean; message: string; code?: string }> {
     try {
       const fetchFn = this.hooks.fetchImpl ?? fetch;
-      const res = await fetchFn('https://api.brevo.com/v3/account', {
+      const timeoutMs = this.hooks.requestTimeoutMs ?? 10000;
+      const res = await fetchFn(BREVO_ACCOUNT_ENDPOINT, {
         headers: { accept: 'application/json', 'api-key': apiKey },
-        signal: AbortSignal.timeout(10000)
+        signal: AbortSignal.timeout(timeoutMs),
       });
       const data: any = await res.json().catch(() => ({}));
       if (!res.ok) {
+        const cleanMsg = sanitizeApplicationLog(data?.message || 'Invalid BREVO_API_KEY');
         return {
           ok: false,
-          code: res.status === 401 ? 'EAUTH' : `BREVO_${res.status}`,
-          message: `Brevo API authentication failed (${res.status}): ${data?.message || 'Invalid BREVO_API_KEY'}`
+          code: res.status === 401 || res.status === 403 ? 'EAUTH' : `BREVO_${res.status}`,
+          message: `Brevo API authentication failed (${res.status}): ${cleanMsg}`,
         };
       }
       return {
         ok: true,
-        message: `Brevo Transactional Email API verified (${maskEmail(data?.email || '') || 'account active'})`
+        message: `Brevo Transactional Email API verified (${maskEmail(data?.email || '') || 'account active'})`,
       };
     } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
       return {
         ok: false,
-        code: err?.code || 'BREVO_API_UNREACHABLE',
-        message: err?.message || 'Unable to reach Brevo API'
+        code: isTimeout ? 'ETIMEDOUT' : err?.code || 'BREVO_API_UNREACHABLE',
+        message: sanitizeApplicationLog(err?.message || 'Unable to reach Brevo API'),
       };
     }
   }
 
   /**
-   * Diagnostic verification of explicit email provider (Gmail SMTP or Brevo).
-   * Safe to call on startup or via diagnostics; never exposes SMTP keys/passwords.
+   * Diagnostic verification of Brevo Transactional Email HTTP API v3 (HTTPS 443).
+   * Safe to call on startup or via admin diagnostics; never exposes API keys.
    */
   public static async verifyConnection(): Promise<SmtpDiagnosticStatus> {
-    const {
-      providerType,
-      host,
-      port,
-      secure,
-      requireTLS,
-      isGmail,
-      user,
-      pass,
-      fromName,
-      fromAddress
-    } = this.resolveSmtpSettings();
+    const { apiKey, fromAddress, fromName } = this.resolveBrevoConfig();
     const supportEmailMasked = maskEmail(resolveSupportNotificationEmail());
-    const brevoApiKey = providerType === 'brevo' ? this.resolveBrevoApiKey() : '';
     const displayFrom = fromAddress ? `${fromName} <${fromAddress}>` : `${fromName} <not-configured>`;
 
-    if (providerType === 'brevo' && brevoApiKey) {
-      const apiCheck = await this.verifyBrevoHttpApi(brevoApiKey);
-      if (apiCheck.ok) {
-        return {
-          configured: true,
-          provider: 'Brevo Transactional API',
-          providerType: 'brevo',
-          transport: 'brevo-api',
-          host: 'api.brevo.com',
-          port: 443,
-          secure: true,
-          requireTLS: true,
-          userMasked: maskEmail(fromAddress || user),
-          from: displayFrom,
-          fromName,
-          supportNotificationEmailMasked: supportEmailMasked,
-          verified: Boolean(fromAddress),
-          message: fromAddress
-            ? apiCheck.message
-            : `${apiCheck.message}, but EMAIL_FROM is missing a verified sender address.`,
-          errorCode: fromAddress ? undefined : 'MISSING_EMAIL_FROM',
-          timestamp: new Date().toISOString()
-        };
-      }
-      if (!pass || pass.startsWith('xkeysib-')) {
-        return {
-          configured: true,
-          provider: 'Brevo Transactional API',
-          providerType: 'brevo',
-          transport: 'brevo-api',
-          host: 'api.brevo.com',
-          port: 443,
-          secure: true,
-          requireTLS: true,
-          userMasked: maskEmail(fromAddress || user),
-          from: displayFrom,
-          fromName,
-          supportNotificationEmailMasked: supportEmailMasked,
-          verified: false,
-          errorCode: apiCheck.code,
-          message: apiCheck.message,
-          timestamp: new Date().toISOString()
-        };
-      }
-    }
-
-    if (!user || !pass) {
+    if (!apiKey) {
       return {
         configured: false,
-        provider: isGmail ? 'Gmail SMTP (Nodemailer STARTTLS)' : 'Brevo SMTP / API',
-        providerType,
+        provider: 'Brevo Transactional Email API',
+        providerType: 'brevo',
         transport: 'none',
-        host,
-        port,
-        secure,
-        requireTLS,
-        userMasked: maskEmail(user),
+        host: 'api.brevo.com',
+        port: 443,
+        secure: true,
+        requireTLS: true,
+        userMasked: maskEmail(fromAddress),
         from: displayFrom,
         fromName,
         supportNotificationEmailMasked: supportEmailMasked,
         verified: false,
         errorCode: 'MISSING_CREDENTIALS',
-        message: isGmail
-          ? 'Gmail SMTP credentials not configured. Set SMTP_USER and a 16-character Gmail App Password in SMTP_PASS.'
-          : 'Brevo credentials not configured. Set BREVO_API_KEY or SMTP_USER and SMTP_PASS (xsmtpsib-...).',
-        timestamp: new Date().toISOString()
+        message: 'Brevo API key not configured. Set BREVO_API_KEY and verified EMAIL_FROM.',
+        timestamp: new Date().toISOString(),
       };
     }
 
-    const transporter = this.getTransporter();
-    if (!transporter) {
+    const apiCheck = await this.verifyBrevoHttpApi(apiKey);
+    if (!apiCheck.ok) {
       return {
-        configured: false,
-        provider: isGmail ? 'Gmail SMTP (Nodemailer STARTTLS)' : 'Brevo SMTP',
-        providerType,
-        transport: isGmail ? 'gmail-smtp' : 'smtp',
-        host,
-        port,
-        secure,
-        requireTLS,
-        userMasked: maskEmail(user),
+        configured: true,
+        provider: 'Brevo Transactional Email API',
+        providerType: 'brevo',
+        transport: 'brevo-api',
+        host: 'api.brevo.com',
+        port: 443,
+        secure: true,
+        requireTLS: true,
+        userMasked: maskEmail(fromAddress),
         from: displayFrom,
         fromName,
         supportNotificationEmailMasked: supportEmailMasked,
         verified: false,
-        errorCode: 'INIT_ERROR',
-        message: 'Failed to initialize Nodemailer SMTP transporter',
-        timestamp: new Date().toISOString()
+        errorCode: apiCheck.code,
+        message: apiCheck.message,
+        timestamp: new Date().toISOString(),
       };
     }
 
-    try {
-      await transporter.verify();
-      console.log(`[EmailService:${providerType}] Connection verified on ${host}:${port} as ${maskEmail(user)}`);
-      return {
-        configured: true,
-        provider: isGmail ? 'Gmail SMTP (Nodemailer STARTTLS)' : 'Brevo SMTP',
-        providerType,
-        transport: isGmail ? 'gmail-smtp' : 'smtp',
-        host,
-        port,
-        secure,
-        requireTLS,
-        userMasked: maskEmail(user),
-        from: displayFrom,
-        fromName,
-        supportNotificationEmailMasked: supportEmailMasked,
-        verified: Boolean(fromAddress),
-        errorCode: fromAddress ? undefined : 'MISSING_EMAIL_FROM',
-        message: fromAddress
-          ? `${isGmail ? 'Gmail' : 'Brevo'} SMTP STARTTLS verified on ${host}:${port}`
-          : `SMTP connected on ${host}:${port}, but EMAIL_FROM is missing.`,
-        timestamp: new Date().toISOString()
-      };
-    } catch (err: any) {
-      const code = err?.code || (err?.responseCode === 535 ? 'EAUTH' : 'UNKNOWN_SMTP_ERROR');
-      const cleanMessage = EmailService.formatSmtpErrorMessage(err, host, port, providerType);
-      console.log(`[EmailService:${providerType}] Verification failed on ${host}:${port} (${code})`);
-
-      return {
-        configured: true,
-        provider: isGmail ? 'Gmail SMTP (Nodemailer STARTTLS)' : 'Brevo SMTP',
-        providerType,
-        transport: isGmail ? 'gmail-smtp' : 'smtp',
-        host,
-        port,
-        secure,
-        requireTLS,
-        userMasked: maskEmail(user),
-        from: displayFrom,
-        fromName,
-        supportNotificationEmailMasked: supportEmailMasked,
-        verified: false,
-        errorCode: code,
-        message: cleanMessage,
-        timestamp: new Date().toISOString()
-      };
-    }
+    return {
+      configured: true,
+      provider: 'Brevo Transactional Email API',
+      providerType: 'brevo',
+      transport: 'brevo-api',
+      host: 'api.brevo.com',
+      port: 443,
+      secure: true,
+      requireTLS: true,
+      userMasked: maskEmail(fromAddress),
+      from: displayFrom,
+      fromName,
+      supportNotificationEmailMasked: supportEmailMasked,
+      verified: Boolean(fromAddress),
+      errorCode: fromAddress ? undefined : 'MISSING_EMAIL_FROM',
+      message: fromAddress
+        ? apiCheck.message
+        : `${apiCheck.message}, but EMAIL_FROM is missing a valid verified sender address.`,
+      timestamp: new Date().toISOString(),
+    };
   }
 
   /**
-   * Helper to format readable SMTP network, auth, sender, and quota errors
-   */
-  private static formatSmtpErrorMessage(
-    err: any,
-    host: string,
-    port: number,
-    providerType: EmailProviderType = resolveEmailProvider()
-  ): string {
-    const code = String(err?.code || '').toUpperCase();
-    const respCode = Number(err?.responseCode || 0);
-    const rawMsg = String(err?.message || '');
-
-    if (code === 'EAUTH' || respCode === 535) {
-      return providerType === 'gmail'
-        ? 'Gmail SMTP authentication failed (535). Use a 16-character Google Account App Password in SMTP_PASS (normal Gmail passwords are rejected by Google).'
-        : 'Brevo SMTP authentication failed (535). Verify SMTP_USER and active Brevo SMTP key (xsmtpsib-...), OR set EMAIL_PROVIDER=gmail with Gmail App Password.';
-    }
-    if (respCode === 550 && /5\.4\.5|quota|limit/i.test(rawMsg) || respCode === 421 || respCode === 454 || /quota|daily user sending limit/i.test(rawMsg)) {
-      return `${providerType === 'gmail' ? 'Gmail' : 'SMTP'} sending quota or temporary rate limit exceeded (${respCode || code}).`;
-    }
-    if (respCode === 550 || respCode === 554) {
-      return `Sender address rejected (${respCode}). Ensure EMAIL_FROM is authorized for this ${providerType === 'gmail' ? 'Gmail' : 'Brevo'} account.`;
-    }
-    if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') {
-      return `Connection timed out to ${host}:${port}. Ensure STARTTLS port ${port} is open from this host.`;
-    }
-    if (code === 'ECONNREFUSED') {
-      return `Connection refused by ${host}:${port}. Verify SMTP_HOST and SMTP_PORT.`;
-    }
-    return rawMsg ? rawMsg.slice(0, 220) : 'SMTP transmission failure';
-  }
-
-  /**
-   * Core mail dispatcher honoring explicit EMAIL_PROVIDER (gmail | brevo),
-   * bounded retries strictly on transient network errors, and zero silent fake fallbacks.
+   * Core mail dispatcher using Brevo Transactional Email HTTP API v3 over HTTPS (443).
+   * Rejects explicitly when credentials are missing or Brevo does not accept the email.
    */
   public static async sendMail(payload: {
     to: string;
@@ -497,112 +412,34 @@ export class EmailService {
     html: string;
   }): Promise<{ messageId: string; provider: EmailProviderType }> {
     const maskedRecipient = maskEmail(payload.to);
-    const {
-      providerType,
-      host,
-      port,
-      isGmail,
-      isBrevoSmtp,
-      user,
-      pass,
-      fromName,
-      fromAddress
-    } = this.resolveSmtpSettings();
-    const sleepFn =
-      this.hooks.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const { apiKey, fromAddress, fromName } = this.resolveBrevoConfig();
 
-    if (providerType === 'brevo') {
-      const brevoApiKey = this.resolveBrevoApiKey();
-      const hasExplicitBrevoSmtpKey = Boolean(pass && pass.startsWith('xsmtpsib-'));
-      if (brevoApiKey && !hasExplicitBrevoSmtpKey) {
-        const res = await this.sendViaBrevoHttpApi(brevoApiKey, fromName, fromAddress, payload);
-        console.log(`[EmailService:brevo-api] Queued email for ${maskedRecipient}`);
-        return { messageId: res.messageId, provider: 'brevo' };
-      }
-    }
-
-    const transporter = this.getTransporter();
-    if (!transporter) {
-      if (providerType === 'brevo') {
-        const brevoApiKey = this.resolveBrevoApiKey();
-        if (brevoApiKey) {
-          const res = await this.sendViaBrevoHttpApi(brevoApiKey, fromName, fromAddress, payload);
-          return { messageId: res.messageId, provider: 'brevo' };
-        }
-      }
-      console.log(`[EmailService:${providerType}] Delivery attempted to ${maskedRecipient} but credentials missing.`);
-      const err: any = new Error(
-        isGmail
-          ? 'Email delivery failed: Gmail SMTP credentials (SMTP_USER / Gmail App Password SMTP_PASS) are not configured.'
-          : 'Email delivery failed: Brevo credentials (BREVO_API_KEY or SMTP_USER/SMTP_PASS) are not configured.'
+    if (!apiKey) {
+      console.log(`[EmailService:brevo] Delivery skipped for ${maskedRecipient}: BREVO_API_KEY missing.`);
+      throw createEmailServiceError(
+        'Email delivery failed: BREVO_API_KEY is not configured.',
+        'MISSING_CREDENTIALS'
       );
-      err.code = 'MISSING_CREDENTIALS';
-      throw err;
     }
 
     if (!fromAddress) {
-      const err: any = new Error(
-        `Email delivery failed: EMAIL_FROM is not configured for ${providerType}.`
+      console.log(`[EmailService:brevo] Delivery skipped for ${maskedRecipient}: EMAIL_FROM missing or invalid.`);
+      throw createEmailServiceError(
+        'Email delivery failed: EMAIL_FROM is not configured with a valid sender address.',
+        'MISSING_EMAIL_FROM'
       );
-      err.code = 'MISSING_EMAIL_FROM';
+    }
+
+    try {
+      const res = await this.sendViaBrevoHttpApi(apiKey, fromName, fromAddress, payload);
+      console.log(`[EmailService:brevo-api] Accepted email for ${maskedRecipient} (${res.messageId})`);
+      return { messageId: res.messageId, provider: 'brevo' };
+    } catch (err: any) {
+      const cleanCode = sanitizeApplicationLog(err?.code || 'EMAIL_DELIVERY_FAILED');
+      const cleanMsg = sanitizeApplicationLog(err?.message || 'Brevo API delivery failed');
+      console.error(`[EmailService:brevo-api] Delivery failed for ${maskedRecipient} [${cleanCode}]: ${cleanMsg}`);
       throw err;
     }
-
-    const from = `${fromName} <${fromAddress}>`;
-    let lastErr: any = null;
-
-    for (let attempt = 0; attempt <= MAX_TRANSIENT_MAIL_RETRIES; attempt++) {
-      try {
-        const info = await transporter.sendMail({
-          from,
-          to: payload.to,
-          subject: payload.subject,
-          text: payload.text,
-          html: payload.html
-        });
-
-        console.log(`[EmailService:${providerType}] Accepted by ${host}:${port} for ${maskedRecipient} (${info.messageId})`);
-        return { messageId: info.messageId, provider: providerType };
-      } catch (err: any) {
-        lastErr = err;
-        // Brevo legacy port fallback only within Brevo provider
-        if (
-          providerType === 'brevo' &&
-          isBrevoSmtp &&
-          port !== 2525 &&
-          isTransientMailError(err)
-        ) {
-          try {
-            const fallbackTransporter = this.getTransporter(2525);
-            if (fallbackTransporter) {
-              const info = await fallbackTransporter.sendMail({
-                from,
-                to: payload.to,
-                subject: payload.subject,
-                text: payload.text,
-                html: payload.html
-              });
-              return { messageId: info.messageId, provider: 'brevo' };
-            }
-          } catch (fbErr) {
-            lastErr = fbErr;
-          }
-        }
-
-        if (!isTransientMailError(err) || attempt === MAX_TRANSIENT_MAIL_RETRIES) {
-          break;
-        }
-        await sleepFn(400 * (attempt + 1));
-      }
-    }
-
-    const formatted = EmailService.formatSmtpErrorMessage(lastErr, host, port, providerType);
-    console.log(`[EmailService:${providerType}] Delivery failed for ${maskedRecipient} [${lastErr?.code || lastErr?.responseCode || 'ERR'}]: ${formatted}`);
-    const outErr: any = new Error(`Email delivery failed: ${formatted}`);
-    outErr.code =
-      lastErr?.code || (lastErr?.responseCode === 535 ? 'EAUTH' : 'EMAIL_DELIVERY_FAILED');
-    outErr.responseCode = lastErr?.responseCode;
-    throw outErr;
   }
 
   /**
@@ -803,17 +640,16 @@ export class EmailService {
     const provider = resolveEmailProvider();
     const recipient = (targetEmail || resolveSupportNotificationEmail()).trim();
     try {
-      const { host, port } = this.resolveSmtpSettings();
       const res = await this.sendMail({
         to: recipient,
-        subject: `FinPulse – ${provider === 'gmail' ? 'Gmail SMTP' : 'Brevo'} Diagnostic Test`,
-        text: `This is a diagnostic test email dispatched from FinPulse via ${provider === 'gmail' ? `Gmail SMTP (${host}:${port})` : 'Brevo'} at ${new Date().toISOString()}.\n\nIf you received this message, your email delivery pipeline is operational!`,
+        subject: 'FinPulse – Brevo Transactional Email Diagnostic Test',
+        text: `This is a diagnostic test email dispatched from FinPulse via Brevo Transactional Email HTTP API (api.brevo.com:443) at ${new Date().toISOString()}.\n\nIf you received this message, your email delivery pipeline is operational!`,
         html: `
           <div style="font-family: sans-serif; padding: 24px; background: #0f172a; color: #ffffff; border-radius: 12px; max-width: 500px;">
-            <h2 style="color: #38bdf8; margin-top: 0;">FinPulse ${provider === 'gmail' ? 'Gmail SMTP' : 'Brevo'} Operational</h2>
-            <p style="color: #cbd5e1; font-size: 14px;">Diagnostic test message dispatched to support inbox via ${escapeHtml(provider.toUpperCase())}.</p>
+            <h2 style="color: #38bdf8; margin-top: 0;">FinPulse Brevo API Operational</h2>
+            <p style="color: #cbd5e1; font-size: 14px;">Diagnostic test message dispatched to support inbox via Brevo Transactional Email HTTP API.</p>
             <div style="background: #1e293b; padding: 12px 16px; border-radius: 8px; font-family: monospace; font-size: 12px; color: #10b981;">
-              Status: 250 OK (TLS Verified)
+              Status: 201 Accepted (HTTPS 443 Verified)
             </div>
             <p style="color: #94a3b8; font-size: 12px; margin-top: 16px;">Timestamp: ${new Date().toISOString()}</p>
           </div>
@@ -821,7 +657,12 @@ export class EmailService {
       });
       return { success: true, provider: res.provider, messageId: res.messageId };
     } catch (err: any) {
-      return { success: false, provider, error: err?.message, code: err?.code };
+      return {
+        success: false,
+        provider,
+        error: sanitizeApplicationLog(err?.message || 'Email delivery failed'),
+        code: err?.code,
+      };
     }
   }
 

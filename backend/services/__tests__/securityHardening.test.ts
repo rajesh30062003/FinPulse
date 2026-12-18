@@ -294,15 +294,17 @@ test('Gemini PII redaction, email content redaction, cross-user isolation & unau
   const restoreEnv = saveEnv([
     'SUPPORT_ENCRYPTION_KEY',
     'EMAIL_PROVIDER',
-    'SMTP_USER',
-    'SMTP_PASS',
+    'BREVO_API_KEY',
+    'EMAIL_FROM',
+    'EMAIL_FROM_NAME',
   ]);
 
   try {
     process.env.SUPPORT_ENCRYPTION_KEY = makeKeyBase64();
-    process.env.EMAIL_PROVIDER = 'gmail';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'apppassword123456';
+    process.env.EMAIL_PROVIDER = 'brevo';
+    process.env.BREVO_API_KEY = 'xkeysib-test-sec-hardening';
+    process.env.EMAIL_FROM = 'security@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Security';
 
     // 1. Gemini documentation & PII redaction checks
     assert.equal(FINPULSE_DOCUMENTATION_GUIDE.includes('rjrajeshpal30@gmail.com'), false);
@@ -330,15 +332,21 @@ test('Gemini PII redaction, email content redaction, cross-user isolation & unau
     assert.equal(logClean.includes('AQ.Ab8RN6secret'), false);
 
     // 2. Email content redaction to rjrajeshpal30@gmail.com (strictly minimal fields only)
-    const sentEmails: any[] = [];
+    const sentEmails: Array<{ to: string; subject: string; text: string; html: string }> = [];
     EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async (m: any) => {
-          sentEmails.push(m);
-          return { messageId: 'privacy-mail-1' } as any;
-        },
-      }),
+      fetchImpl: async (_input, init) => {
+        const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+        sentEmails.push({
+          to: parsed?.to?.[0]?.email || '',
+          subject: parsed?.subject || '',
+          text: parsed?.textContent || '',
+          html: parsed?.htmlContent || '',
+        });
+        return new Response(JSON.stringify({ messageId: 'privacy-mail-1' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
       sleepFn: async () => {},
     });
 

@@ -66,6 +66,38 @@ function saveEnv(keys: string[]) {
   };
 }
 
+interface CapturedEmail {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}
+
+function installBrevoCaptureHook(target: CapturedEmail[], prefix = 'mock') {
+  EmailService.setTestHooks({
+    fetchImpl: async (input, init) => {
+      if (String(input).includes('/v3/account')) {
+        return new Response(JSON.stringify({ email: 'no-reply@finpulse.app' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      target.push({
+        to: parsed?.to?.[0]?.email || '',
+        subject: parsed?.subject || '',
+        text: parsed?.textContent || '',
+        html: parsed?.htmlContent || '',
+      });
+      return new Response(JSON.stringify({ messageId: `${prefix}-${target.length}` }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+    sleepFn: async () => {},
+  });
+}
+
 function seedUsers(): {
   userA: IUser;
   userB: IUser;
@@ -157,25 +189,17 @@ function startSupportTestServer(runner?: SupportGeminiRunner) {
 
 test('1 & 2 & 3. AI Support Q&A grounded response, feature classification, and explicit confirmation before DB write', async () => {
   const restoreDb = captureStateSnapshot();
-  const restoreEnv = saveEnv(['GEMINI_SUPPORT_MODEL', 'EMAIL_PROVIDER', 'SMTP_USER', 'SMTP_PASS', 'SUPPORT_ENCRYPTION_KEY']);
-  const sentMessages: any[] = [];
+  const restoreEnv = saveEnv(['GEMINI_SUPPORT_MODEL', 'EMAIL_PROVIDER', 'BREVO_API_KEY', 'EMAIL_FROM', 'EMAIL_FROM_NAME', 'SUPPORT_ENCRYPTION_KEY']);
+  const sentMessages: CapturedEmail[] = [];
 
   try {
     process.env.SUPPORT_ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
-    process.env.EMAIL_PROVIDER = 'gmail';
-    process.env.SMTP_USER = 'test-sender@gmail.com';
-    process.env.SMTP_PASS = 'abcdefghijklmnop';
+    process.env.EMAIL_PROVIDER = 'brevo';
+    process.env.BREVO_API_KEY = 'xkeysib-test-support-key';
+    process.env.EMAIL_FROM = 'support@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Support';
 
-    EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async (mail: any) => {
-          sentMessages.push(mail);
-          return { messageId: `mock-${sentMessages.length}` } as any;
-        },
-      }),
-      sleepFn: async () => {},
-    });
+    installBrevoCaptureHook(sentMessages, 'mock');
 
     assert.equal(resolveGeminiSupportModel(), DEFAULT_GEMINI_SUPPORT_MODEL);
 
@@ -262,24 +286,16 @@ test('1 & 2 & 3. AI Support Q&A grounded response, feature classification, and e
 
 test('4. Duplicate request detection merges +1 support idempotently without duplicate records', async () => {
   const restoreDb = captureStateSnapshot();
-  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'SMTP_USER', 'SMTP_PASS', 'SUPPORT_ENCRYPTION_KEY']);
-  const sentMessages: any[] = [];
+  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'BREVO_API_KEY', 'EMAIL_FROM', 'EMAIL_FROM_NAME', 'SUPPORT_ENCRYPTION_KEY']);
+  const sentMessages: CapturedEmail[] = [];
 
   try {
     process.env.SUPPORT_ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
-    process.env.EMAIL_PROVIDER = 'gmail';
-    process.env.SMTP_USER = 'test-sender@gmail.com';
-    process.env.SMTP_PASS = 'abcdefghijklmnop';
-    EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async (mail: any) => {
-          sentMessages.push(mail);
-          return { messageId: 'msg-dup' } as any;
-        },
-      }),
-      sleepFn: async () => {},
-    });
+    process.env.EMAIL_PROVIDER = 'brevo';
+    process.env.BREVO_API_KEY = 'xkeysib-test-dup-key';
+    process.env.EMAIL_FROM = 'support@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Support';
+    installBrevoCaptureHook(sentMessages, 'msg-dup');
 
     const { userA, userB } = seedUsers();
     const { server, baseUrl } = await startSupportTestServer(async () => ({
@@ -375,25 +391,17 @@ test('4. Duplicate request detection merges +1 support idempotently without dupl
 
 test('5 & 6 & 7. Ownership isolation, admin authorization, profile SMTP hardening, status/rejection audit & CSV formula safety', async () => {
   const restoreDb = captureStateSnapshot();
-  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'SMTP_USER', 'SMTP_PASS', 'SMTP_HOST', 'SUPPORT_ENCRYPTION_KEY']);
+  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'BREVO_API_KEY', 'EMAIL_FROM', 'EMAIL_FROM_NAME', 'SMTP_HOST', 'SUPPORT_ENCRYPTION_KEY']);
 
   try {
     process.env.SUPPORT_ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
-    process.env.EMAIL_PROVIDER = 'gmail';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'abcdefghijklmnop';
+    process.env.EMAIL_PROVIDER = 'brevo';
+    process.env.BREVO_API_KEY = 'xkeysib-test-admin-key';
+    process.env.EMAIL_FROM = 'support@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Support';
 
-    const sentEmails: any[] = [];
-    EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async (mail: any) => {
-          sentEmails.push(mail);
-          return { messageId: `adm-${sentEmails.length}` } as any;
-        },
-      }),
-      sleepFn: async () => {},
-    });
+    const sentEmails: CapturedEmail[] = [];
+    installBrevoCaptureHook(sentEmails, 'adm');
 
     const { userA, userB, adminUser } = seedUsers();
     const { server, baseUrl } = await startSupportTestServer();
@@ -532,7 +540,7 @@ test('5 & 6 & 7. Ownership isolation, admin authorization, profile SMTP hardenin
   }
 });
 
-test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry failure, transient retry, and OTP email regression', async () => {
+test('8, 9, 10, 11, 12. Brevo Transactional Email HTTP API (HTTPS 443), EAUTH non-retry, transient retry, and OTP email regression', async () => {
   const restoreDb = captureStateSnapshot();
   const restoreEnv = saveEnv([
     'EMAIL_PROVIDER',
@@ -542,72 +550,76 @@ test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry
     'SMTP_USER',
     'SMTP_PASS',
     'EMAIL_FROM',
+    'EMAIL_FROM_NAME',
     'BREVO_API_KEY',
   ]);
 
   try {
-    // 8. Gmail SMTP configuration
+    // 8. Legacy Gmail SMTP variables never override Brevo HTTPS API delivery
     process.env.EMAIL_PROVIDER = 'gmail';
     process.env.SMTP_HOST = 'smtp.gmail.com';
     process.env.SMTP_PORT = '587';
-    process.env.SMTP_SECURE = 'false';
-    process.env.SMTP_USER = 'rjrajeshpal30@gmail.com';
-    process.env.SMTP_PASS = 'apppassword123456';
-    process.env.EMAIL_FROM = 'rjrajeshpal30@gmail.com';
+    process.env.BREVO_API_KEY = 'xkeysib-mocked-brevo-primary';
+    process.env.EMAIL_FROM = 'no-reply@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Security';
 
-    let capturedTransportCfg: any = null;
-    const dispatched: any[] = [];
+    let capturedEndpoint = '';
+    const dispatched: Array<{ sender: any; to: any[]; subject: string; htmlContent: string; textContent: string }> = [];
     EmailService.setTestHooks({
-      createTransporter: (cfg) => {
-        capturedTransportCfg = cfg;
-        return {
-          verify: async () => true as const,
-          sendMail: async (mail: any) => {
-            dispatched.push(mail);
-            return { messageId: 'gmail-msg-1' } as any;
-          },
-        };
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === 'https://api.brevo.com/v3/account') {
+          return new Response(JSON.stringify({ email: 'no-reply@finpulse.app' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        capturedEndpoint = url;
+        dispatched.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ messageId: '<brevo-https-1>' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
       },
       sleepFn: async () => {},
     });
 
-    assert.equal(resolveEmailProvider(), 'gmail');
-    const gmailDiag = await EmailService.verifyConnection();
-    assert.equal(gmailDiag.verified, true);
-    assert.equal(gmailDiag.providerType, 'gmail');
-    assert.equal(gmailDiag.host, 'smtp.gmail.com');
-    assert.equal(gmailDiag.port, 587);
-    assert.equal(capturedTransportCfg.secure, false);
-    assert.equal(capturedTransportCfg.requireTLS, true);
+    assert.equal(resolveEmailProvider(), 'brevo');
+    const brevoDiag = await EmailService.verifyConnection();
+    assert.equal(brevoDiag.verified, true);
+    assert.equal(brevoDiag.providerType, 'brevo');
+    assert.equal(brevoDiag.transport, 'brevo-api');
+    assert.equal(brevoDiag.host, 'api.brevo.com');
+    assert.equal(brevoDiag.port, 443);
 
-    // 12. OTP email regression through Gmail SMTP without any Brevo fallback
+    // 12. OTP verification email regression through Brevo HTTPS API
     await EmailService.sendVerificationEmail({
       email: 'verify@example.com',
       name: 'Rajesh',
       otp: '482910',
     });
+    assert.equal(capturedEndpoint, 'https://api.brevo.com/v3/smtp/email');
     assert.equal(dispatched.length, 1);
+    assert.deepEqual(dispatched[0].sender, { name: 'FinPulse Security', email: 'no-reply@finpulse.app' });
     assert.match(dispatched[0].subject, /Verification Code/i);
-    assert.match(dispatched[0].html, /482910/);
+    assert.match(dispatched[0].htmlContent, /482910/);
 
-    // 10. Gmail EAUTH (535) must NOT retry and must throw explicit auth failure
+    // 10. Brevo EAUTH (401) must NOT retry and must fail explicitly
     let eauthAttempts = 0;
     EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => {
-          const err: any = new Error('Username and Password not accepted (535 5.7.8)');
-          err.code = 'EAUTH';
-          err.responseCode = 535;
-          throw err;
-        },
-        sendMail: async () => {
-          eauthAttempts += 1;
-          const err: any = new Error('Invalid login 535');
-          err.code = 'EAUTH';
-          err.responseCode = 535;
-          throw err;
-        },
-      }),
+      fetchImpl: async (input) => {
+        if (String(input).includes('/v3/account')) {
+          return new Response(JSON.stringify({ message: 'Key not found' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        eauthAttempts += 1;
+        return new Response(JSON.stringify({ message: 'Invalid API key' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
       sleepFn: async () => {},
     });
 
@@ -623,25 +635,25 @@ test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry
           text: 'Test',
           html: '<p>Test</p>',
         }),
-      /authentication failed|Invalid login/i
+      /authentication failed|Invalid API key/i
     );
-    assert.equal(eauthAttempts, 1, 'EAUTH must not trigger transient retries');
+    assert.equal(eauthAttempts, 1, 'EAUTH (401) must not trigger transient retries');
 
     // 11. Transient ETIMEDOUT retries boundedly and recovers
     let transientAttempt = 0;
     EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async () => {
-          transientAttempt += 1;
-          if (transientAttempt < 2) {
-            const err: any = new Error('Socket timeout');
-            err.code = 'ETIMEDOUT';
-            throw err;
-          }
-          return { messageId: 'recovered-msg' } as any;
-        },
-      }),
+      fetchImpl: async () => {
+        transientAttempt += 1;
+        if (transientAttempt < 2) {
+          const err: any = new Error('Brevo API request timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return new Response(JSON.stringify({ messageId: 'recovered-msg' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
       sleepFn: async () => {},
     });
     const recovered = await EmailService.sendMail({
@@ -656,15 +668,12 @@ test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry
     // Exhausting transient retries fails loudly instead of pretending sent
     let alwaysFailAttempts = 0;
     EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async () => {
-          alwaysFailAttempts += 1;
-          const err: any = new Error('Network reset');
-          err.code = 'ECONNRESET';
-          throw err;
-        },
-      }),
+      fetchImpl: async () => {
+        alwaysFailAttempts += 1;
+        const err: any = new Error('Network reset');
+        err.code = 'ECONNRESET';
+        throw err;
+      },
       sleepFn: async () => {},
     });
     await assert.rejects(
@@ -679,53 +688,18 @@ test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry
     );
     assert.equal(alwaysFailAttempts, 3, 'Initial try + 2 retries = 3 total attempts');
 
-    // 9. Explicit Brevo provider configuration via BREVO_API_KEY (without leaking Gmail SMTP_PASS)
-    delete process.env.SMTP_HOST;
-    process.env.EMAIL_PROVIDER = 'brevo';
-    process.env.BREVO_API_KEY = 'xkeysib-mocked-brevo-key';
-    let brevoFetchCalled = false;
-    EmailService.setTestHooks({
-      fetchImpl: (async (url: any) => {
-        if (String(url).includes('api.brevo.com')) {
-          brevoFetchCalled = true;
-          return new Response(JSON.stringify({ messageId: '<brevo-1>' }), { status: 201 });
-        }
-        return new Response('{}', { status: 404 });
-      }) as any,
-      sleepFn: async () => {},
-    });
-    assert.equal(resolveEmailProvider(), 'brevo');
-    const brevoRes = await EmailService.sendMail({
-      to: 'brevo-target@example.com',
-      subject: 'Brevo Check',
-      text: 'Hello Brevo',
-      html: '<p>Hello Brevo</p>',
-    });
-    assert.equal(brevoFetchCalled, true);
-    assert.equal(brevoRes.messageId, '<brevo-1>');
-
-    // 9b. Explicit Brevo SMTP key (xsmtpsib-...) uses Brevo SMTP transport cleanly
+    // 9. Missing BREVO_API_KEY fails clearly with MISSING_CREDENTIALS
     delete process.env.BREVO_API_KEY;
-    process.env.SMTP_PASS = 'xsmtpsib-mocked-smtp-key';
-    let brevoSmtpHost = '';
-    EmailService.setTestHooks({
-      createTransporter: (cfg) => {
-        brevoSmtpHost = cfg.host;
-        return {
-          verify: async () => true as const,
-          sendMail: async () => ({ messageId: 'brevo-smtp-1' } as any),
-        };
-      },
-      sleepFn: async () => {},
-    });
-    const brevoSmtpRes = await EmailService.sendMail({
-      to: 'brevo-smtp@example.com',
-      subject: 'Brevo SMTP Check',
-      text: 'Hello Brevo SMTP',
-      html: '<p>Hello Brevo SMTP</p>',
-    });
-    assert.equal(brevoSmtpHost, 'smtp-relay.brevo.com');
-    assert.equal(brevoSmtpRes.messageId, 'brevo-smtp-1');
+    await assert.rejects(
+      () =>
+        EmailService.sendMail({
+          to: 'user@example.com',
+          subject: 'Missing Key',
+          text: 'Missing',
+          html: '<p>Missing</p>',
+        }),
+      /BREVO_API_KEY/
+    );
   } finally {
     EmailService.clearTestHooks();
     restoreEnv();
@@ -735,24 +709,16 @@ test('8, 9, 10, 11, 12. Gmail SMTP (587 STARTTLS), Brevo config, EAUTH non-retry
 
 test('13 & 14. Notification outbox deduplication and verified+consent user notification gating', async () => {
   const restoreDb = captureStateSnapshot();
-  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'SMTP_USER', 'SMTP_PASS']);
+  const restoreEnv = saveEnv(['EMAIL_PROVIDER', 'BREVO_API_KEY', 'EMAIL_FROM', 'EMAIL_FROM_NAME']);
 
   try {
-    process.env.EMAIL_PROVIDER = 'gmail';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'abcdefghijklmnop';
+    process.env.EMAIL_PROVIDER = 'brevo';
+    process.env.BREVO_API_KEY = 'xkeysib-test-outbox-key';
+    process.env.EMAIL_FROM = 'support@finpulse.app';
+    process.env.EMAIL_FROM_NAME = 'FinPulse Support';
 
-    const sent: any[] = [];
-    EmailService.setTestHooks({
-      createTransporter: () => ({
-        verify: async () => true as const,
-        sendMail: async (mail: any) => {
-          sent.push(mail);
-          return { messageId: `dedup-${sent.length}` } as any;
-        },
-      }),
-      sleepFn: async () => {},
-    });
+    const sent: CapturedEmail[] = [];
+    installBrevoCaptureHook(sent, 'dedup');
 
     const { userA, userB, userUnverified } = seedUsers();
     const sampleReq: IImprovementRequest = {

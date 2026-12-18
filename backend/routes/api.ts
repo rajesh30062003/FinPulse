@@ -629,12 +629,12 @@ router.post('/system/smtp-test', authenticate, requireAdmin, adminRateLimiter, a
       return res.status(503).json({
         success: false,
         provider: result.provider,
-        error: 'Unable to send SMTP test email right now.',
+        error: 'Unable to send test email right now.',
       });
     }
     return res.json(result);
   } catch (err: any) {
-    return sendSanitizedError(res, err, 'Unable to execute SMTP test right now.', 503, { success: false });
+    return sendSanitizedError(res, err, 'Unable to execute email delivery test right now.', 503, { success: false });
   }
 });
 
@@ -646,12 +646,12 @@ router.post('/email/test-send', authenticate, requireAdmin, adminRateLimiter, as
       return res.status(503).json({
         success: false,
         provider: result.provider,
-        error: 'Unable to send SMTP test email right now.',
+        error: 'Unable to send test email right now.',
       });
     }
     return res.json(result);
   } catch (err: any) {
-    return sendSanitizedError(res, err, 'Unable to execute SMTP test right now.', 503, { success: false });
+    return sendSanitizedError(res, err, 'Unable to execute email delivery test right now.', 503, { success: false });
   }
 });
 
@@ -1290,22 +1290,26 @@ router.get('/auth/me', authenticate, async (req: AuthRequest, res: Response) => 
   }
 });
 
-// 8. FORGOT PASSWORD - Dispatch 5-min reset code securely with 60s cooldown
+// 8. FORGOT PASSWORD - Dispatch 5-min reset code securely via Brevo HTTPS API with 60s cooldown & anti-enumeration
+const FORGOT_PASSWORD_DISPATCHED_MESSAGE =
+  'If an account exists with this email, a recovery code has been dispatched.';
+
 router.post('/auth/forgot-password', forgotPasswordLimiter, async (req: Request, res: Response) => {
   try {
     const { email } = req.body;
-    if (!email || typeof email !== 'string') {
-      return res.status(400).json({ error: 'Email address is required' });
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!email || typeof email !== 'string' || !emailRegex.test(email.trim())) {
+      return res.status(400).json({ error: 'A valid email address is required' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
     const user = await findUserByEmail(cleanEmail);
 
     if (!user) {
-      // Mitigate user enumeration
+      // Non-enumerating response identical to dispatched account response
       return res.json({
         success: true,
-        message: 'If an account exists with this email, a recovery code has been dispatched.',
+        message: FORGOT_PASSWORD_DISPATCHED_MESSAGE,
         expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
         cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
       });
@@ -1333,8 +1337,11 @@ router.post('/auth/forgot-password', forgotPasswordLimiter, async (req: Request,
         name: user.name,
         otp
       });
-    } catch (smtpErr: any) {
-      console.error(`[Forgot Password Email Failed] Could not dispatch reset code to ${maskEmail(cleanEmail)}:`, sanitizeApplicationLog(smtpErr?.message || smtpErr));
+    } catch (mailErr: any) {
+      console.error(
+        `[Forgot Password Email Failed] Could not dispatch reset code to ${maskEmail(cleanEmail)} [${sanitizeApplicationLog(mailErr?.code || 'ERR')}]:`,
+        sanitizeApplicationLog(mailErr?.message || mailErr)
+      );
       return res.status(503).json({
         error: 'We could not dispatch your password recovery code right now.',
         code: 'EMAIL_DELIVERY_FAILED'
@@ -1350,7 +1357,7 @@ router.post('/auth/forgot-password', forgotPasswordLimiter, async (req: Request,
 
     return res.json({
       success: true,
-      message: `Password reset code sent to ${maskEmail(cleanEmail)}`,
+      message: FORGOT_PASSWORD_DISPATCHED_MESSAGE,
       expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
       cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
     });
@@ -1359,11 +1366,11 @@ router.post('/auth/forgot-password', forgotPasswordLimiter, async (req: Request,
   }
 });
 
-// 9. RESET PASSWORD - Validate hashed OTP, attempt limit, expiry, and prevent reuse
+// 9. RESET PASSWORD - Validate hashed OTP, attempt limit, expiry, and consume atomically
 router.post('/auth/reset-password', resetPasswordLimiter, async (req: Request, res: Response) => {
   try {
-    const { email, otp, newPassword } = req.body;
-    if (!email || !otp || !newPassword) {
+    const { email, otp, newPassword, confirmPassword } = req.body;
+    if (!email || typeof email !== 'string' || !otp || !newPassword || typeof newPassword !== 'string') {
       return res.status(400).json({ error: 'Email, reset code, and new password are required' });
     }
 
@@ -1374,6 +1381,10 @@ router.post('/auth/reset-password', resetPasswordLimiter, async (req: Request, r
 
     if (newPassword.length < 6) {
       return res.status(400).json({ error: 'Password must be at least 6 characters in length' });
+    }
+
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -1424,10 +1435,15 @@ router.post('/auth/reset-password', resetPasswordLimiter, async (req: Request, r
     await resetPasswordAndRevokeTokensAtomic({
       user,
       newPasswordHash,
+      expectedResetOtpHash: user.resetPasswordOtp,
+      nowMs: Date.now(),
     });
 
     return res.json({ success: true, message: 'Password reset successfully. You can now log in.' });
   } catch (err: any) {
+    if (err instanceof FinancialValidationError && err.code === 'OTP_ALREADY_CONSUMED') {
+      return res.status(err.status).json({ error: err.message, code: err.code });
+    }
     return sendSanitizedError(res, err, 'Reset password failed');
   }
 });

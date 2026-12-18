@@ -45,10 +45,16 @@ async function startServer() {
   await initDatabase();
   SchedulerService.startScheduledJobs();
   try {
-    const smtpCheck = await EmailService.verifyConnection();
-    console.log(`[Brevo SMTP] Startup check: ${smtpCheck.verified ? 'Verified on ' + smtpCheck.host + ':' + smtpCheck.port : sanitizeApplicationLog(smtpCheck.message)}`);
+    const emailCheck = await EmailService.verifyConnection();
+    console.log(
+      `[Email Service:${emailCheck.providerType}] Startup check: ${
+        emailCheck.verified
+          ? `Verified on ${emailCheck.host}:${emailCheck.port}`
+          : sanitizeApplicationLog(emailCheck.message)
+      }`
+    );
   } catch (err: any) {
-    console.log('[Brevo SMTP] Startup check deferred:', sanitizeApplicationLog(err?.message || err));
+    console.log('[Email Service:brevo] Startup check deferred:', sanitizeApplicationLog(err?.message || err));
   }
 
   // Health check endpoints
