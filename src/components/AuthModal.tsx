@@ -3,6 +3,7 @@ import { X, Lock, Mail, User, ShieldCheck, KeyRound, AlertCircle, CheckCircle2, 
 import { useAuth } from '../context/AuthContext';
 import { useFinancial } from '../context/FinancialContext';
 import { getApiBase, setCustomApiUrl, api } from '../services/api';
+import { BrandMark } from './BrandMark';
 
 export const AuthModal: React.FC = () => {
   const { isAuthModalOpen, setIsAuthModalOpen, refreshAll, clearFinancialData } = useFinancial();
@@ -170,8 +171,8 @@ export const AuthModal: React.FC = () => {
       <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-blue-600" />
+          <div className="flex items-center gap-2.5">
+            <BrandMark size="xs" decorative />
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
               {tab === 'account' && 'Account Profile & Security'}
               {tab === 'login' && 'Account Login'}

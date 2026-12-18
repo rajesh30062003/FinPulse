@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Landmark,
   PiggyBank,
@@ -13,24 +13,35 @@ import {
   Calendar,
   PieChart,
   Settings,
+  Sparkles,
+  LifeBuoy,
 } from 'lucide-react';
 import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
 import { useMobilePreferences } from '../context/MobilePreferencesContext';
 import { resolveMobileApiBase } from '../services/apiConfig';
 import { secureRefreshTokenStore } from '../services/secureTokenStorage';
+import {
+  mobileNotificationService,
+  type NotificationPermissionState,
+} from '../services/mobileNotificationService';
 import type { WealthModuleType } from '../components/WealthDetailSheet';
+import type { MobileAiSection } from '../components/MobileAiAssistantSheet';
 import {
   formatCurrencyFromPaise,
   formatMaskedCurrency,
   formatMobileTransactionDate,
 } from '../utils/formatters';
+import { BrandMark } from '../../components/BrandMark';
+import { useMobileAppUpdate } from '../context/MobileAppUpdateContext';
 
 interface MoreScreenProps {
   onOpenNotifications: () => void;
   onOpenBudgetManager: () => void;
   onOpenWealthModule: (mod: Exclude<WealthModuleType, null>) => void;
   onOpenProfileSettings: () => void;
+  onOpenAiAssistant: (section?: MobileAiSection) => void;
+  onOpenSupport: () => void;
 }
 
 export const MoreScreen: React.FC<MoreScreenProps> = ({
@@ -38,6 +49,8 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
   onOpenBudgetManager,
   onOpenWealthModule,
   onOpenProfileSettings,
+  onOpenAiAssistant,
+  onOpenSupport,
 }) => {
   const { user, logout } = useMobileAuth();
   const {
@@ -51,8 +64,21 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
     clearFinancialData,
   } = useMobileFinancial();
   const { hideBalancesByDefault, showDecimals } = useMobilePreferences();
+  const {
+    installedApp,
+    latestRelease,
+    updateAvailable,
+    updateType,
+    phase: updatePhase,
+    setIsUpdateCenterOpen,
+  } = useMobileAppUpdate();
 
   const [signingOut, setSigningOut] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermissionState>('prompt');
+
+  useEffect(() => {
+    void mobileNotificationService.getPermissionStatus().then(setNotifPerm);
+  }, []);
 
   const activeUser = profile || user;
   const currency = activeUser?.currency || 'INR';
@@ -195,8 +221,27 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
         <div className="rounded-3xl bg-[#111827]/90 border border-slate-800/80 divide-y divide-slate-800/70">
           <button
             type="button"
-            onClick={onOpenBudgetManager}
+            onClick={() => onOpenAiAssistant('chat')}
             className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 first:rounded-t-3xl transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-300 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">FinPulse AI Advisor &amp; Chat</p>
+                <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                  Financial health, spending &amp; INR Q&amp;A
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-indigo-400 shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenBudgetManager}
+            className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
           >
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-9 h-9 rounded-xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center shrink-0">
@@ -255,6 +300,25 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
         <div className="rounded-3xl bg-[#111827]/90 border border-slate-800/80 divide-y divide-slate-800/70">
           <button
             type="button"
+            onClick={onOpenSupport}
+            className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+                <LifeBuoy className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">FinPulse AI Help &amp; Support</p>
+                <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                  Troubleshooting, OTP help &amp; feedback queue
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenProfileSettings}
             className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition-colors cursor-pointer rounded-t-3xl"
           >
@@ -290,14 +354,19 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              {unreadNotificationsCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-mono text-[10px] font-bold">
-                  {unreadNotificationsCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-slate-500" />
-            </div>
+              <div className="flex items-center gap-2">
+                {notifPerm === 'denied' && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
+                    Blocked
+                  </span>
+                )}
+                {unreadNotificationsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-mono text-[10px] font-bold">
+                    {unreadNotificationsCount}
+                  </span>
+                )}
+                <ChevronRight className="w-4 h-4 text-slate-500" />
+              </div>
           </button>
 
           <div className="p-4 flex items-center justify-between gap-3">
@@ -314,21 +383,45 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
             </div>
           </div>
 
-          <div className="p-4 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setIsUpdateCenterOpen(true)}
+            className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+          >
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
-                <Smartphone className="w-4 h-4" />
-              </div>
+              <BrandMark size="sm" decorative />
               <div>
-                <p className="text-xs font-semibold text-white">Android Package &amp; Storage</p>
+                <p className="text-xs font-semibold text-white">
+                  App Updates · v{installedApp.versionName} (Build {installedApp.versionCode})
+                </p>
                 <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                  com.finpulse.app ·{' '}
-                  {secureRefreshTokenStore.isHardwareBackedPlatform() ? 'Keystore' : 'Memory'}
+                  {updateAvailable && latestRelease
+                    ? `v${latestRelease.version} (Build ${latestRelease.buildNumber}) available`
+                    : updatePhase === 'checking'
+                    ? 'Checking for updates...'
+                    : `${installedApp.packageId} · ${
+                        secureRefreshTokenStore.isHardwareBackedPlatform() ? 'Keystore' : 'Memory'
+                      }`}
                 </p>
               </div>
             </div>
-            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-          </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {updateAvailable ? (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                    updateType === 'critical'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-emerald-500/20 text-emerald-300'
+                  }`}
+                >
+                  Update
+                </span>
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
+              <ChevronRight className="w-4 h-4 text-slate-500" />
+            </div>
+          </button>
         </div>
       </section>
 

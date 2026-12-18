@@ -1,0 +1,134 @@
+name: FinPulse Release & Website Distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release SemVer (e.g. 3.1.0)'
+        required: true
+        type: string
+      release_notes:
+        description: 'Changelog items separated by ;;'
+        required: true
+        type: string
+      deploy_vercel:
+        description: 'Deploy updated website and archive snapshots to Vercel'
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  verify-build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history (for website archives)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript checks & automated tests
+        run: |
+          npm run lint
+          npx tsx --test src/mobile/services/__tests__/*.test.ts src/releases/__tests__/*.test.ts
+
+      - name: Decode release keystore from GitHub Secrets (never committed)
+        env:
+          FP_RELEASE_KEYSTORE_BASE64: ${{ secrets.FP_RELEASE_KEYSTORE_BASE64 }}
+          FP_RELEASE_STORE_PASSWORD: ${{ secrets.FP_RELEASE_STORE_PASSWORD }}
+          FP_RELEASE_KEY_ALIAS: ${{ secrets.FP_RELEASE_KEY_ALIAS }}
+          FP_RELEASE_KEY_PASSWORD: ${{ secrets.FP_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$FP_RELEASE_KEYSTORE_BASE64" ]; then
+            echo "Missing FP_RELEASE_KEYSTORE_BASE64 secret — refusing unsigned/debug build."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/keystore"
+          echo "$FP_RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore/finpulse-release.jks"
+          {
+            echo "FP_RELEASE_STORE_FILE=$RUNNER_TEMP/keystore/finpulse-release.jks"
+            echo "FP_RELEASE_STORE_PASSWORD=$FP_RELEASE_STORE_PASSWORD"
+            echo "FP_RELEASE_KEY_ALIAS=$FP_RELEASE_KEY_ALIAS"
+            echo "FP_RELEASE_KEY_PASSWORD=$FP_RELEASE_KEY_PASSWORD"
+          } >> "$GITHUB_WORKSPACE/android/gradle.properties"
+
+      - name: Resolve release version and build signed Android Release APK
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+            NOTES="${{ github.event.inputs.release_notes }}"
+            node scripts/prepare-release.mjs --version "$VERSION" --notes "$NOTES"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+            npm run build:mobile
+            npx cap sync android
+            chmod +x android/gradlew
+            android/gradlew -p android assembleRelease
+            node scripts/sync-apk-release.mjs --version "$VERSION"
+          fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Verify APK signature (reject debug or unsigned builds)
+        run: |
+          APK_PATH="public/releases/apks/FinPulse-v${RELEASE_VERSION}.apk"
+          test -f "$APK_PATH"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | head -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          fi
+
+      - name: Validate release manifests, archive snapshots, and build website
+        run: |
+          node scripts/validate-releases.mjs
+          npm run build
+          npm run build:backend
+
+      - name: Clean temporary runner signing credentials
+        if: always()
+        run: |
+          git checkout -- android/gradle.properties || true
+          rm -rf "$RUNNER_TEMP/keystore"
+
+      - name: Publish immutable GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.RELEASE_VERSION }}
+          name: FinPulse v${{ env.RELEASE_VERSION }}
+          files: |
+            public/releases/apks/FinPulse-v${{ env.RELEASE_VERSION }}.apk
+            public/releases/app-releases.json
+          generate_release_notes: true
+
+      - name: Deploy production website & archives to Vercel
+        if: ${{ secrets.VERCEL_TOKEN != '' && (github.event_name != 'workflow_dispatch' || github.event.inputs.deploy_vercel == true) }}
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx vercel build --prod --token="$VERCEL_TOKEN"
+          npx vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"

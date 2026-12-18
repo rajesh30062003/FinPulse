@@ -8,6 +8,12 @@ const config: CapacitorConfig = {
   android: {
     allowMixedContent: false,
   },
+  plugins: {
+    LocalNotifications: {
+      smallIcon: 'ic_stat_finpulse',
+      iconColor: '#4F46E5',
+    },
+  },
 };
 
 export default config;

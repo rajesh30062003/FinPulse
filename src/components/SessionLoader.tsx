@@ -1,5 +1,6 @@
 import React from 'react';
-import { ShieldCheck, Lock } from 'lucide-react';
+import { Lock } from 'lucide-react';
+import { BrandMark } from './BrandMark';
 
 export const SessionLoader: React.FC = () => {
   return (
@@ -9,11 +10,9 @@ export const SessionLoader: React.FC = () => {
       <div className="absolute w-96 h-96 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none -bottom-20 -right-20"></div>
 
       <div className="relative flex flex-col items-center max-w-sm text-center">
-        {/* Animated Security Emblem */}
+        {/* Official FinPulse Security Emblem */}
         <div className="relative mb-6">
-          <div className="w-20 h-20 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center shadow-xl shadow-blue-500/20 border border-blue-400/30">
-            <ShieldCheck className="w-10 h-10 text-white animate-pulse" />
-          </div>
+          <BrandMark size="xl" priority className="shadow-xl shadow-blue-500/20" />
           <div className="absolute -inset-2 rounded-3xl border border-blue-500/20 animate-ping pointer-events-none"></div>
           <div className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-slate-900 border border-emerald-500 flex items-center justify-center">
             <Lock className="w-3 h-3 text-emerald-400" />

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
+  BarChart2,
   Filter,
   Plus,
   Search,
@@ -9,6 +10,14 @@ import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
 import { useMobilePreferences } from '../context/MobilePreferencesContext';
 import type { ITransaction } from '../types';
+import {
+  buildFilteredTransactionTrend,
+  type TrendGranularity,
+} from '../utils/analyticsCharts';
+import {
+  CashflowTimelineChart,
+  ExpenseDonutChart,
+} from '../components/MobileFinancialCharts';
 import {
   extractCalendarDate,
   extractMonthYear,
@@ -75,6 +84,8 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('date_desc');
+  const [showCharts, setShowCharts] = useState(false);
+  const [chartGranularity, setChartGranularity] = useState<TrendGranularity>('daily');
 
   const currency = profile?.currency || user?.currency || 'INR';
   const fmt = (paise: number) =>
@@ -182,6 +193,11 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({
     return { inflowPaise, expensePaise };
   }, [filtered]);
 
+  const filteredAnalytics = useMemo(
+    () => buildFilteredTransactionTrend(filtered, chartGranularity),
+    [filtered, chartGranularity]
+  );
+
   const filters: Array<{ id: FilterKind; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'income', label: 'Income' },
@@ -281,6 +297,19 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({
           </div>
           <button
             type="button"
+            onClick={() => setShowCharts((v) => !v)}
+            aria-label="Toggle transaction trend charts"
+            className={`px-3 py-2.5 rounded-2xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              showCharts
+                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200'
+                : 'bg-slate-950/90 border-slate-800 text-slate-300'
+            }`}
+          >
+            <BarChart2 className="w-3.5 h-3.5" />
+            <span>Trends</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowAdvancedFilters((v) => !v)}
             aria-label="Toggle advanced filters and sort"
             className={`px-3 py-2.5 rounded-2xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
@@ -293,6 +322,48 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({
             <span>Filter</span>
           </button>
         </div>
+
+        {showCharts && (
+          <div className="rounded-2xl bg-slate-950/80 border border-slate-800 p-3.5 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white">
+                Filtered Cash Flow &amp; Categories
+              </span>
+              <div className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-800 p-0.5 text-[10px]">
+                {(['daily', 'weekly', 'monthly'] as TrendGranularity[]).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setChartGranularity(g)}
+                    className={`px-2 py-1 rounded-lg capitalize font-medium cursor-pointer ${
+                      chartGranularity === g ? 'bg-indigo-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <CashflowTimelineChart
+              data={filteredAnalytics.series}
+              currency={currency}
+              showDecimals={showDecimals}
+              height={180}
+            />
+
+            {filteredAnalytics.categoryBreakdown.length > 0 && (
+              <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                <p className="text-[11px] font-semibold text-slate-300">Category Spending</p>
+                <ExpenseDonutChart
+                  slices={filteredAnalytics.categoryBreakdown}
+                  currency={currency}
+                  showDecimals={showDecimals}
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {showAdvancedFilters && (
           <div className="rounded-2xl bg-slate-950/80 border border-slate-800 p-3 space-y-2.5 text-xs">

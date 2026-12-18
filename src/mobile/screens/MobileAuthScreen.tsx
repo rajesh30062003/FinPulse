@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
@@ -14,22 +15,26 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useMobileAuth } from '../context/MobileAuthContext';
+import { BrandMark } from '../../components/BrandMark';
 import { resolveMobileApiBase } from '../services/apiConfig';
 import { MobileApiError } from '../services/mobileApi';
 import { secureRefreshTokenStore } from '../services/secureTokenStorage';
 import {
   validateForgotPasswordEmail,
   validateLoginForm,
+  validateOtpCode,
   validateRegisterForm,
   validateResetPasswordForm,
 } from '../services/authValidation';
 
-type AuthTab = 'login' | 'register' | 'forgot' | 'reset';
+type AuthTab = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
 
 export const MobileAuthScreen: React.FC = () => {
   const {
     login,
     register,
+    verifyEmail,
+    resendOtp,
     logout,
     forgotPassword,
     resetPassword,
@@ -48,9 +53,27 @@ export const MobileAuthScreen: React.FC = () => {
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpExpiresIn, setOtpExpiresIn] = useState(0);
+  const [resending, setResending] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (otpCooldown <= 0 && otpExpiresIn <= 0) return;
+    const timer = setInterval(() => {
+      setOtpCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+      setOtpExpiresIn((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpCooldown > 0, otpExpiresIn > 0]);
+
+  const formatMmSs = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
 
   const apiBase = resolveMobileApiBase();
   const isHardwareBacked = secureRefreshTokenStore.isHardwareBackedPlatform();
@@ -78,6 +101,14 @@ export const MobileAuthScreen: React.FC = () => {
       await login(email, password);
     } catch (err) {
       if (err instanceof MobileApiError) {
+        if (err.code === 'EMAIL_NOT_VERIFIED') {
+          setOtp('');
+          setOtpCooldown(0);
+          setOtpExpiresIn(0);
+          setTab('verify');
+          setError(err.message);
+          return;
+        }
         setError(err.message);
       } else {
         setError(err instanceof Error ? err.message : 'Unable to sign in right now.');
@@ -101,15 +132,79 @@ export const MobileAuthScreen: React.FC = () => {
 
     try {
       setSubmitting(true);
-      await register(name, email, password, confirmPassword);
+      const res = await register(name, email, password, confirmPassword);
+      if (res?.requiresVerification) {
+        setOtp('');
+        setOtpCooldown(res.cooldownSeconds ?? 60);
+        setOtpExpiresIn(res.expiresInSeconds ?? 300);
+        setSuccess(res.message || 'Verification code sent to your email.');
+        setTab('verify');
+      }
     } catch (err) {
       if (err instanceof MobileApiError) {
+        const retrySecs = Number((err.data as any)?.retryAfterSeconds);
+        if (err.code === 'RESEND_COOLDOWN' && retrySecs > 0) {
+          setOtpCooldown(retrySecs);
+          setTab('verify');
+        }
         setError(err.message);
       } else {
         setError(err instanceof Error ? err.message : 'Account registration failed.');
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVerifyEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setSuccess(null);
+
+    const validationError = validateOtpCode(otp);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    try {
+      setSubmitting(true);
+      await verifyEmail(email, otp);
+    } catch (err) {
+      if (err instanceof MobileApiError) {
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Email verification failed.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (resending || otpCooldown > 0) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      setResending(true);
+      const res = await resendOtp(email);
+      setOtpCooldown(res.cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 300);
+      setOtp('');
+      setSuccess(res.message || 'A fresh 6-digit verification code has been sent.');
+    } catch (err) {
+      if (err instanceof MobileApiError) {
+        const retrySecs = Number((err.data as any)?.retryAfterSeconds);
+        if (err.code === 'RESEND_COOLDOWN' && retrySecs > 0) {
+          setOtpCooldown(retrySecs);
+        }
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not resend verification code.');
+      }
+    } finally {
+      setResending(false);
     }
   };
 
@@ -129,12 +224,41 @@ export const MobileAuthScreen: React.FC = () => {
       setSubmitting(true);
       const res = await forgotPassword(email);
       setSuccess(res.message || 'Recovery code sent to your email.');
+      setOtpCooldown(res.cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 300);
       setOtp('');
       setTab('reset');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not dispatch recovery code.');
+      if (err instanceof MobileApiError) {
+        const retrySecs = Number((err.data as any)?.retryAfterSeconds);
+        if (err.code === 'RESEND_COOLDOWN' && retrySecs > 0) {
+          setOtpCooldown(retrySecs);
+          setTab('reset');
+        }
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not dispatch recovery code.');
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResendResetOtp = async () => {
+    if (resending || otpCooldown > 0) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      setResending(true);
+      const res = await forgotPassword(email);
+      setOtpCooldown(res.cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 300);
+      setOtp('');
+      setSuccess(res.message || 'New recovery code sent to your email.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not resend recovery code.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -172,9 +296,7 @@ export const MobileAuthScreen: React.FC = () => {
       <div className="w-full max-w-md mx-auto space-y-6">
         {/* Brand Header */}
         <div className="flex items-center gap-3 pt-2">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 via-blue-600 to-indigo-700 flex items-center justify-center shadow-lg shadow-indigo-950/70 ring-1 ring-white/15">
-            <span className="font-display font-extrabold text-sm tracking-tight text-white">FP</span>
-          </div>
+          <BrandMark size="lg" priority className="shadow-lg shadow-indigo-950/70" />
           <div>
             <div className="flex items-center gap-2">
               <h1 className="font-display font-extrabold text-xl text-white tracking-tight">FinPulse</h1>
@@ -452,6 +574,87 @@ export const MobileAuthScreen: React.FC = () => {
             </form>
           )}
 
+          {tab === 'verify' && (
+            <form onSubmit={handleVerifyEmail} className="space-y-4" noValidate>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display font-bold text-base text-white">Verify Your Email</h2>
+                  {otpExpiresIn > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 font-mono text-[10px] font-semibold">
+                      <Clock className="w-3 h-3" />
+                      {formatMmSs(otpExpiresIn)}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Enter the 6-digit verification code sent to{' '}
+                  <span className="font-mono text-slate-200">{email}</span>.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="mobile-verify-otp" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  6-Digit Verification Code
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="mobile-verify-otp"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                    placeholder="••••••"
+                    className="w-full pl-10 pr-4 py-3.5 rounded-2xl bg-slate-950 border border-slate-800 text-lg font-mono tracking-[0.4em] text-center text-white focus:outline-hidden focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-950/60 transition-all cursor-pointer"
+              >
+                {submitting ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>Verifying Code...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Verify &amp; Activate Account</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={resending || otpCooldown > 0}
+                  onClick={() => void handleResendOtp()}
+                  className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {resending
+                    ? 'Sending new code...'
+                    : otpCooldown > 0
+                    ? `Resend code in ${otpCooldown}s`
+                    : 'Resend verification code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchTab('register')}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Change email
+                </button>
+              </div>
+            </form>
+          )}
+
           {tab === 'forgot' && (
             <form onSubmit={handleForgotPassword} className="space-y-4" noValidate>
               <div>
@@ -531,13 +734,27 @@ export const MobileAuthScreen: React.FC = () => {
               >
                 {submitting ? 'Updating Password...' : 'Update Password'}
               </button>
-              <button
-                type="button"
-                onClick={() => switchTab('login')}
-                className="w-full py-2 text-xs text-slate-400 hover:text-white cursor-pointer"
-              >
-                Cancel
-              </button>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={resending || otpCooldown > 0}
+                  onClick={() => void handleResendResetOtp()}
+                  className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {resending
+                    ? 'Sending...'
+                    : otpCooldown > 0
+                    ? `Resend in ${otpCooldown}s`
+                    : 'Resend recovery code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchTab('login')}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
             </form>
           )}
         </div>

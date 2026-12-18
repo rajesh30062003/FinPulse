@@ -14,15 +14,18 @@ import {
   Sparkles,
   Check,
   Eye,
-  EyeOff
+  EyeOff,
+  Download
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getApiBase, setCustomApiUrl } from '../services/api';
+import { BrandMark } from './BrandMark';
+import { ReleaseCenterSection } from './ReleaseCenterSection';
 
 export const AuthView: React.FC = () => {
-  const { login, register, forgotPassword, resetPassword } = useAuth();
+  const { login, register, verifyEmail, resendOtp, forgotPassword, resetPassword } = useAuth();
 
-  const [tab, setTab] = useState<'login' | 'register' | 'forgot' | 'reset'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'verify' | 'forgot' | 'reset'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -31,10 +34,21 @@ export const AuthView: React.FC = () => {
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpExpiresIn, setOtpExpiresIn] = useState(0);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (otpCooldown <= 0 && otpExpiresIn <= 0) return;
+    const t = setInterval(() => {
+      setOtpCooldown(prev => (prev > 0 ? prev - 1 : 0));
+      setOtpExpiresIn(prev => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [otpCooldown > 0, otpExpiresIn > 0]);
 
   // Backend connection drawer
   const [showServerConfig, setShowServerConfig] = useState(false);
@@ -88,7 +102,11 @@ export const AuthView: React.FC = () => {
       setLoading(true);
       await login(email, password);
     } catch (err: any) {
-      if (err.status === 403 && err.data?.code === 'ACCOUNT_LOCKED') {
+      if (err.status === 403 && err.data?.code === 'EMAIL_NOT_VERIFIED') {
+        setOtp('');
+        setTab('verify');
+        setError(err.message || 'Please verify your email address with the 6-digit code.');
+      } else if (err.status === 403 && err.data?.code === 'ACCOUNT_LOCKED') {
         setError(err.message || 'Account temporarily locked due to multiple failed login attempts.');
       } else if (err.status === 403 && err.data?.code === 'ACCOUNT_SUSPENDED') {
         setError(err.message || 'Account suspended. Please contact support.');
@@ -120,13 +138,57 @@ export const AuthView: React.FC = () => {
     try {
       setLoading(true);
       const res = await register(name, email, password, confirmPassword);
-      setSuccess(res.message || 'Account created successfully! Loading your financial vault...');
+      if (res?.requiresVerification) {
+        setOtp('');
+        setOtpCooldown(res.cooldownSeconds ?? 60);
+        setOtpExpiresIn(res.expiresInSeconds ?? 300);
+        setSuccess(res.message || 'Verification code sent to your email.');
+        setTab('verify');
+      } else {
+        setSuccess(res.message || 'Account created successfully! Loading your financial vault...');
+      }
     } catch (err: any) {
       if (err.status === 409 || (err.status === 400 && err.data?.code === 'EMAIL_EXISTS')) {
         setError('An account with this email address already exists. Please sign in.');
       } else {
         setError(err.message || 'Registration failed');
       }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+    if (!/^\d{6}$/.test(otp.trim())) {
+      setError('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+    try {
+      setLoading(true);
+      await verifyEmail(email, otp.trim());
+    } catch (err: any) {
+      setError(err.message || 'Verification failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (loading || otpCooldown > 0) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      setLoading(true);
+      const res = await resendOtp(email);
+      setOtpCooldown((res as any).cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 300);
+      setOtp('');
+      setSuccess(res.message || 'Verification code resent.');
+    } catch (err: any) {
+      setError(err.message || 'Failed to resend verification code');
     } finally {
       setLoading(false);
     }
@@ -186,11 +248,9 @@ export const AuthView: React.FC = () => {
       <div className="absolute -bottom-40 left-1/3 w-96 h-96 bg-emerald-600/10 rounded-full blur-[128px] pointer-events-none" />
 
       {/* Top Bar with brand and server health */}
-      <header className="relative z-10 w-full max-w-7xl mx-auto px-6 py-6 flex items-center justify-between">
+      <header className="relative z-10 w-full max-w-7xl mx-auto px-6 py-6 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center font-black text-white text-base shadow-lg shadow-blue-500/20 border border-blue-400/30">
-            FP
-          </div>
+          <BrandMark size="md" priority className="shadow-lg shadow-blue-500/20" />
           <div>
             <div className="flex items-center gap-2">
               <span className="font-display font-extrabold text-xl text-white tracking-tight">FinPulse</span>
@@ -203,10 +263,18 @@ export const AuthView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          <a
+            href="#release-center"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/20 border border-blue-500/30 text-xs font-semibold text-blue-300 hover:bg-blue-600/30 hover:text-white transition-colors"
+          >
+            <Download className="w-3.5 h-3.5 text-blue-400" />
+            <span className="hidden sm:inline">Android App &amp; Releases</span>
+            <span className="sm:hidden">App APK</span>
+          </a>
           <button
             type="button"
             onClick={() => setShowServerConfig(!showServerConfig)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white hover:bg-slate-800/80 transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer"
           >
             <Server className="w-3.5 h-3.5 text-blue-400" />
             <span className="hidden sm:inline">API Config</span>
@@ -600,6 +668,68 @@ export const AuthView: React.FC = () => {
                 </form>
               )}
 
+              {/* ---------------- 3. VERIFY EMAIL OTP FORM ---------------- */}
+              {tab === 'verify' && (
+                <form onSubmit={handleVerifyEmail} className="space-y-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-white">Verify Email Address</h3>
+                      {otpExpiresIn > 0 && (
+                        <span className="text-[11px] font-mono text-blue-400">
+                          {Math.floor(otpExpiresIn / 60)}:{String(otpExpiresIn % 60).padStart(2, '0')}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Enter the 6-digit verification code sent to <strong className="text-white">{email}</strong>.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      6-Digit Verification Code
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      required
+                      maxLength={6}
+                      value={otp}
+                      onChange={e => setOtp(e.target.value.replace(/\D/g, ''))}
+                      placeholder="••••••"
+                      className="w-full py-2.5 text-center text-xl font-mono tracking-widest rounded-xl bg-slate-950 border border-slate-800 text-white font-bold focus:outline-hidden focus:border-blue-500"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                  >
+                    {loading ? 'Verifying...' : 'Verify & Activate Account'}
+                  </button>
+
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <button
+                      type="button"
+                      disabled={loading || otpCooldown > 0}
+                      onClick={handleResendOtp}
+                      className="text-blue-400 hover:underline disabled:text-slate-500 disabled:no-underline cursor-pointer"
+                    >
+                      {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : 'Resend Code'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setTab('register'); setError(null); }}
+                      className="text-slate-400 hover:text-white hover:underline cursor-pointer"
+                    >
+                      Change Email
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {/* ---------------- 4. FORGOT PASSWORD FORM ---------------- */}
               {tab === 'forgot' && (
                 <form onSubmit={handleForgotPassword} className="space-y-4">
@@ -752,9 +882,28 @@ export const AuthView: React.FC = () => {
         </div>
       </main>
 
-      {/* Footer */}
-      <footer className="relative z-10 w-full max-w-7xl mx-auto px-6 py-6 border-t border-slate-900 text-center text-xs text-slate-500">
-        <p>FinPulse Multi-Tenant Financial Ledger · Secured with Cryptographic Authentication &amp; MongoDB Atlas Storage</p>
+      {/* Public Release & Version History Center (Zero Financial Data Exposed) */}
+      <div className="relative z-10 w-full max-w-7xl mx-auto px-6 pb-14 pt-6 border-t border-slate-900/90">
+        <ReleaseCenterSection variant="dark" />
+      </div>
+
+      {/* Branded Footer */}
+      <footer className="relative z-10 w-full max-w-7xl mx-auto px-6 py-6 border-t border-slate-900 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
+        <div className="flex items-center gap-2.5">
+          <BrandMark size="xs" decorative />
+          <p>FinPulse Multi-Tenant Financial Ledger · Secured with Cryptographic Authentication &amp; MongoDB Atlas Storage</p>
+        </div>
+        <div className="flex items-center gap-4 shrink-0">
+          <a href="#app-download" className="text-slate-400 hover:text-white transition-colors">
+            Download APK
+          </a>
+          <a href="#release-history" className="text-slate-400 hover:text-white transition-colors">
+            App Releases
+          </a>
+          <a href="#website-history" className="text-slate-400 hover:text-white transition-colors">
+            Website Versions
+          </a>
+        </div>
       </footer>
     </div>
   );

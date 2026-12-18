@@ -10,6 +10,11 @@
     --safe-bottom: env(safe-area-inset-bottom, 0px);
     --safe-left: env(safe-area-inset-left, 0px);
     --safe-right: env(safe-area-inset-right, 0px);
+    color-scheme: dark;
+  }
+
+  html:not(.dark) {
+    color-scheme: light;
   }
 
   html,
@@ -35,6 +40,34 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    touch-action: manipulation;
+  }
+
+  input,
+  select,
+  textarea {
+    font-size: max(0.875rem, 14px);
+    min-height: 44px;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    min-height: 18px;
+    width: 18px;
+    height: 18px;
+    accent-color: #4f46e5;
+  }
+
+  :focus-visible {
+    outline: 2px solid #6366f1;
+    outline-offset: 2px;
+  }
 }
 
 .mobile-safe-top {
@@ -46,7 +79,7 @@
 }
 
 .mobile-content-bottom {
-  padding-bottom: calc(6rem + var(--safe-bottom));
+  padding-bottom: calc(6.5rem + var(--safe-bottom));
 }
 
 /* Subtle horizontal pill scroller without visible scrollbars */
@@ -56,6 +89,58 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Smooth GPU-composited screen & sheet transitions */
+@keyframes fpScreenIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes fpSheetIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 20px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes fpBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.fp-screen-enter {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: fpScreenIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+.fp-sheet-panel {
+  overscroll-behavior: contain;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: fpSheetIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+.fp-sheet-backdrop {
+  overscroll-behavior: contain;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: fpBackdropIn 180ms ease-out both;
+  }
 }
 
 /* Light theme surface adaptation when user selects Light mode in Profile & Settings */
@@ -107,6 +192,7 @@ html:not(.dark) .finpulse-mobile-shell .text-white {
   color: #0f172a;
 }
 
+html:not(.dark) .finpulse-mobile-shell .text-slate-100,
 html:not(.dark) .finpulse-mobile-shell .text-slate-200 {
   color: #1e293b;
 }
@@ -117,6 +203,37 @@ html:not(.dark) .finpulse-mobile-shell .text-slate-300 {
 
 html:not(.dark) .finpulse-mobile-shell .text-slate-400 {
   color: #475569;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-slate-500 {
+  color: #64748b;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-indigo-300 {
+  color: #4338ca;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-indigo-400 {
+  color: #4f46e5;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-emerald-300,
+html:not(.dark) .finpulse-mobile-shell .text-emerald-400 {
+  color: #047857;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-rose-300,
+html:not(.dark) .finpulse-mobile-shell .text-rose-400 {
+  color: #be123c;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-amber-300,
+html:not(.dark) .finpulse-mobile-shell .text-amber-400 {
+  color: #b45309;
+}
+
+html:not(.dark) .finpulse-mobile-shell .text-sky-400 {
+  color: #0369a1;
 }
 
 /* Preserve light text inside dark gradient hero cards and solid accent buttons */
@@ -139,11 +256,23 @@ html:not(.dark) .finpulse-mobile-shell button[class*="bg-emerald-600"] .text-whi
 html:not(.dark) .finpulse-mobile-shell button[class*="bg-rose-600"],
 html:not(.dark) .finpulse-mobile-shell button[class*="bg-rose-600"] .text-white,
 html:not(.dark) .finpulse-mobile-shell button[class*="bg-amber-600"],
-html:not(.dark) .finpulse-mobile-shell button[class*="bg-amber-600"] .text-white {
+html:not(.dark) .finpulse-mobile-shell button[class*="bg-amber-600"] .text-white,
+html:not(.dark) .finpulse-mobile-shell button[class*="bg-sky-600"],
+html:not(.dark) .finpulse-mobile-shell button[class*="bg-sky-600"] .text-white {
   color: #ffffff;
 }
 
 html:not(.dark) .finpulse-mobile-shell [class*="from-[#162044]"] .text-slate-400,
-html:not(.dark) .finpulse-mobile-shell [class*="from-[#141D3B]"] .text-slate-400 {
+html:not(.dark) .finpulse-mobile-shell [class*="from-[#141D3B]"] .text-slate-400,
+html:not(.dark) .finpulse-mobile-shell [class*="from-[#162044]"] .text-indigo-300,
+html:not(.dark) .finpulse-mobile-shell [class*="from-[#141D3B]"] .text-indigo-300 {
   color: #cbd5e1;
+}
+
+html:not(.dark) .finpulse-mobile-shell [class*="from-[#141D3B]"] .text-emerald-300 {
+  color: #6ee7b7;
+}
+
+html:not(.dark) .finpulse-mobile-shell [class*="from-[#141D3B]"] .text-rose-300 {
+  color: #fda4af;
 }

@@ -9,7 +9,8 @@ import { getCurrentMonthYear, shiftMonthYear } from '../utils/formatters';
 
 interface MobileFinancialContextType extends MobileFinancialSnapshot {
   setSelectedMonthYear: (monthYear: string) => void;
-  setAnalyticsPeriod: (period: MobileAnalyticsPeriod) => void;
+  setAnalyticsPeriod: (period: MobileAnalyticsPeriod, customRange?: { startDate?: string; endDate?: string }) => void;
+  setCustomAnalyticsRange: (startDate: string, endDate: string) => void;
   goToPrevMonth: () => void;
   goToNextMonth: () => void;
   goToCurrentMonth: () => void;
@@ -78,20 +79,35 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
   );
 
   const setAnalyticsPeriod = useCallback(
-    (period: MobileAnalyticsPeriod) => {
-      const currentMonth = store.getSnapshot().selectedMonthYear;
-      store.setPeriodSelection(currentMonth, period);
+    (period: MobileAnalyticsPeriod, customRange?: { startDate?: string; endDate?: string }) => {
+      const snap = store.getSnapshot();
+      const currentMonth = snap.selectedMonthYear;
+      const startDate = customRange?.startDate ?? snap.customStartDate;
+      const endDate = customRange?.endDate ?? snap.customEndDate;
+      store.setPeriodSelection(currentMonth, period, { startDate, endDate });
       if (sessionState === 'authenticated' && isAuthenticated && userId) {
+        if (period === 'custom' && (!startDate || !endDate || startDate > endDate)) {
+          return;
+        }
         void store.fetchForUser({
           userId,
           isAuthenticated: true,
           monthYear: currentMonth,
           period,
+          startDate,
+          endDate,
           force: true,
         });
       }
     },
     [store, sessionState, isAuthenticated, userId]
+  );
+
+  const setCustomAnalyticsRange = useCallback(
+    (startDate: string, endDate: string) => {
+      setAnalyticsPeriod('custom', { startDate, endDate });
+    },
+    [setAnalyticsPeriod]
   );
 
   const goToPrevMonth = useCallback(() => {
@@ -155,6 +171,7 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
       ...snapshot,
       setSelectedMonthYear,
       setAnalyticsPeriod,
+      setCustomAnalyticsRange,
       goToPrevMonth,
       goToNextMonth,
       goToCurrentMonth,
@@ -169,6 +186,7 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
       snapshot,
       setSelectedMonthYear,
       setAnalyticsPeriod,
+      setCustomAnalyticsRange,
       goToPrevMonth,
       goToNextMonth,
       goToCurrentMonth,

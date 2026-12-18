@@ -3,6 +3,14 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import {
+  DatabaseUnavailableError,
+  FinancialValidationError,
+  evaluateLockUntil,
+  generateSecureId,
+  consumeEmailVerificationAtomic,
+  activateVerifiedUserWithStarterAccountsAtomic,
+  resetPasswordAndRevokeTokensAtomic,
+  collectAuthoritativeAtlasDiagnostics,
   getDb,
   saveDatabase,
   seedDemoUserAndScenarios,
@@ -23,6 +31,7 @@ import {
   deleteFixedDeposit,
   persistRefreshToken,
   findRefreshTokenByHash,
+  rotateRefreshTokenStrict,
   revokeRefreshToken,
   revokeAllUserRefreshTokens,
   persistCreditCard,
@@ -32,10 +41,48 @@ import {
   persistEmailVerification,
   findEmailVerification,
   deleteEmailVerification,
+  persistNotification,
   reconcileUserData,
   getEffectiveUserId,
   isOwner,
   getOwnerFilter,
+  auditDatabaseSecurity,
+  persistAdminAuditLog,
+  getAdminAuditLogs,
+  queryBankAccounts,
+  updateBankAccountForUser,
+  resetFinancialSetupForUserAtomic,
+  getOrCreateCashWalletForUser,
+  adjustCashWalletForUser,
+  queryCreditCards,
+  updateCreditCardForUser,
+  payCreditCardBillAtomic,
+  queryTransactions,
+  recordTransferAtomic,
+  createTransactionAtomic,
+  updateTransactionAtomic,
+  deleteTransactionAtomic,
+  upsertBudgetForUser,
+  queryInvestments,
+  createInvestmentAtomic,
+  updateInvestmentForUser,
+  deleteInvestmentForUser,
+  queryFixedDeposits,
+  createFixedDepositAtomic,
+  updateFixedDepositForUser,
+  withdrawFixedDepositAtomic,
+  deleteFixedDepositForUser,
+  queryEmergencyFund,
+  getOrCreateEmergencyFundForUser,
+  updateEmergencyFundTargetForUser,
+  depositEmergencyFundAtomic,
+  withdrawEmergencyFundAtomic,
+  querySavingsGoals,
+  contributeSavingsGoalAtomic,
+  deleteSavingsGoalForUser,
+  queryNotifications,
+  markNotificationReadForUser,
+  markAllNotificationsReadForUser,
   MigrationModel,
   UserModel,
   BankAccountModel,
@@ -46,8 +93,10 @@ import {
   InvestmentModel,
   FixedDepositModel,
   EmergencyFundModel,
-  SavingsGoalModel
+  SavingsGoalModel,
+  NotificationModel
 } from '../db.js';
+import { sanitizeApplicationLog } from '../services/cryptoService.js';
 import { LedgerService } from '../services/ledgerService.js';
 import {
   getDashboardSummaryReport,
@@ -66,7 +115,22 @@ import {
 import { EmailService, maskEmail } from '../services/emailService.js';
 import { SchedulerService } from '../services/scheduler.js';
 import {
+  FinPulseGeminiService,
+  GeminiServiceError,
+  finPulseGeminiService,
+} from '../services/geminiService.js';
+import {
+  FinPulseSupportService,
+  finPulseSupportService,
+  isAdminUser,
+} from '../services/supportService.js';
+import { EmailService as SupportEmailService, maskEmail as maskSupportEmail, resolveSupportNotificationEmail } from '../services/emailService.js';
+import { resolveJwtSecrets } from '../services/securityConfig.js';
+import { createRateLimitMiddleware, extractClientIp } from '../services/rateLimiter.js';
+import {
   ITransaction,
+  TransactionType,
+  PaymentMethodType,
   IUser,
   IBankAccount,
   ICashWallet,
@@ -77,6 +141,38 @@ import {
   IRefreshToken,
   IEmailVerification
 } from '../types.js';
+
+const VALID_TRANSACTION_TYPES = [
+  'income',
+  'expense',
+  'transfer',
+  'credit_card_expense',
+  'credit_card_payment',
+  'cash_withdrawal',
+  'cash_deposit',
+  'investment_deposit',
+  'emergency_deposit',
+  'emergency_withdrawal',
+  'savings_deposit',
+  'fd_withdrawal',
+] as const satisfies readonly TransactionType[];
+
+const VALID_PAYMENT_METHODS = [
+  'Cash',
+  'Bank Account',
+  'Credit Card',
+  'UPI',
+] as const satisfies readonly PaymentMethodType[];
+
+function parseTransactionType(value: unknown): TransactionType | null {
+  if (typeof value !== 'string') return null;
+  return VALID_TRANSACTION_TYPES.find((t) => t === value) ?? null;
+}
+
+function parsePaymentMethod(value: unknown): PaymentMethodType | null {
+  if (typeof value !== 'string') return null;
+  return VALID_PAYMENT_METHODS.find((m) => m === value) ?? null;
+}
 
 const userLocks = new Map<string, Promise<void>>();
 
@@ -107,12 +203,318 @@ function addMonthsIso(startDate: Date, months: number): string {
   return d.toISOString();
 }
 
+function sendFinancialError(
+  res: Response,
+  err: any,
+  fallbackMessage: string,
+  fallbackStatus = 500
+) {
+  if (err instanceof DatabaseUnavailableError) {
+    return res.status(503).json({
+      error: 'Authoritative database is temporarily unavailable. Please try again later.',
+      code: err.code,
+    });
+  }
+  if (err instanceof FinancialValidationError) {
+    return res.status(err.status).json({
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.details || {}),
+    });
+  }
+  const rawMsg = typeof err?.message === 'string' ? err.message : '';
+  const isInternalDbErr = /mongo|mongoose|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|replica set/i.test(rawMsg);
+  const safeMsg = isInternalDbErr ? fallbackMessage : sanitizeApplicationLog(rawMsg || fallbackMessage);
+  return res.status(fallbackStatus).json({ error: safeMsg || fallbackMessage });
+}
+
+function sendSanitizedError(
+  res: Response,
+  err: any,
+  fallbackMessage: string,
+  fallbackStatus = 500,
+  extra?: Record<string, any>
+) {
+  if (err instanceof DatabaseUnavailableError) {
+    return res.status(503).json({
+      error: 'Authoritative database is temporarily unavailable. Please try again later.',
+      code: err.code,
+    });
+  }
+  if (err instanceof FinancialValidationError) {
+    return res.status(err.status).json({
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.details || {}),
+    });
+  }
+  console.error(`[API Error] ${fallbackMessage}:`, sanitizeApplicationLog(err?.message || err));
+  return res.status(fallbackStatus).json({
+    error: fallbackMessage,
+    ...(extra || {}),
+  });
+}
+
+function parseStrictIntegerInPaise(
+  raw: unknown,
+  opts: { allowZero: boolean; fieldName: string }
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === null || raw === undefined || typeof raw === 'boolean' || typeof raw === 'object') {
+    return {
+      ok: false,
+      error: `${opts.fieldName} must be a valid ${opts.allowZero ? 'non-negative' : 'positive'} integer.`,
+    };
+  }
+  let num: number;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+      return {
+        ok: false,
+        error: `${opts.fieldName} must be a valid ${opts.allowZero ? 'non-negative' : 'positive'} integer.`,
+      };
+    }
+    num = Number(trimmed);
+  } else {
+    return {
+      ok: false,
+      error: `${opts.fieldName} must be a valid ${opts.allowZero ? 'non-negative' : 'positive'} integer.`,
+    };
+  }
+
+  if (!Number.isFinite(num) || !Number.isInteger(num) || !Number.isSafeInteger(num)) {
+    return {
+      ok: false,
+      error: `${opts.fieldName} must be a finite integer.`,
+    };
+  }
+  if (opts.allowZero ? num < 0 : num <= 0) {
+    return {
+      ok: false,
+      error: opts.allowZero
+        ? `${opts.fieldName} must be zero or a positive integer.`
+        : `${opts.fieldName} must be a positive integer greater than zero.`,
+    };
+  }
+  return { ok: true, value: num };
+}
+
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'finpulse_jwt_secret_dev_2026';
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || `${JWT_SECRET}_refresh_token_vault_2026`;
+const getJwtSecret = () => resolveJwtSecrets().jwtSecret;
+const getJwtRefreshSecret = () => resolveJwtSecrets().jwtRefreshSecret;
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
+
+const authIpAndEmailKey = (prefix: string) => (req: Request) => {
+  const ip = extractClientIp(req);
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  return email ? `${prefix}:ip-email:${ip}:${crypto.createHash('sha256').update(email).digest('hex').slice(0, 16)}` : `${prefix}:ip:${ip}`;
+};
+
+const loginIpLimiter = createRateLimitMiddleware({
+  name: 'auth-login-ip',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_LOGIN_IP_MAX,
+  defaultMaxRequests: 30,
+  message: 'Too many authentication attempts from this network. Please try again later.',
+});
+
+const loginAccountLimiter = createRateLimitMiddleware({
+  name: 'auth-login-acct',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_LOGIN_MAX,
+  defaultMaxRequests: 10,
+  keyGenerator: authIpAndEmailKey('login'),
+  message: 'Too many authentication attempts. Please try again later.',
+});
+
+const registerLimiter = createRateLimitMiddleware({
+  name: 'auth-register',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_REGISTER_MAX,
+  defaultMaxRequests: 10,
+  keyGenerator: authIpAndEmailKey('register'),
+  message: 'Too many registration requests. Please try again later.',
+});
+
+const verifyOtpLimiter = createRateLimitMiddleware({
+  name: 'auth-verify-otp',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_VERIFY_OTP_MAX,
+  defaultMaxRequests: 15,
+  keyGenerator: authIpAndEmailKey('verify-otp'),
+  message: 'Too many verification attempts. Please wait before trying again.',
+});
+
+const resendOtpLimiter = createRateLimitMiddleware({
+  name: 'auth-resend-otp',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_RESEND_OTP_MAX,
+  defaultMaxRequests: 6,
+  keyGenerator: authIpAndEmailKey('resend-otp'),
+  message: 'If your request is eligible, please wait a few minutes before requesting another code.',
+});
+
+const forgotPasswordLimiter = createRateLimitMiddleware({
+  name: 'auth-forgot-password',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_FORGOT_PW_MAX,
+  defaultMaxRequests: 6,
+  keyGenerator: authIpAndEmailKey('forgot-password'),
+  message: 'Too many password recovery requests. Please try again later.',
+});
+
+const resetPasswordLimiter = createRateLimitMiddleware({
+  name: 'auth-reset-password',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_RESET_PW_MAX,
+  defaultMaxRequests: 10,
+  keyGenerator: authIpAndEmailKey('reset-password'),
+  message: 'Too many password reset attempts. Please try again later.',
+});
+
+const adminRateLimiter = createRateLimitMiddleware({
+  name: 'admin-ops',
+  windowMs: 5 * 60 * 1000,
+  defaultWindowMs: 5 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_ADMIN_MAX,
+  defaultMaxRequests: 60,
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthRequest).user?.id || 'anon';
+    return `admin:${uid}:${extractClientIp(req)}`;
+  },
+  message: 'Too many administrative requests. Please slow down and try again.',
+});
+
+const refreshTokenLimiter = createRateLimitMiddleware({
+  name: 'auth-refresh',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_REFRESH_MAX,
+  defaultMaxRequests: 45,
+  message: 'Too many session refresh requests. Please try again later.',
+});
+
+const supportFeedbackIpLimiter = createRateLimitMiddleware({
+  name: 'support-feedback-ip',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_SUPPORT_IP_MAX,
+  defaultMaxRequests: 40,
+  message: 'Too many support submission requests from this network. Please try again later.',
+});
+
+const supportFeedbackUserLimiter = createRateLimitMiddleware({
+  name: 'support-feedback-user',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_SUPPORT_USER_MAX,
+  defaultMaxRequests: 12,
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthRequest).user?.id || 'anon';
+    return `support-fb:user:${uid}`;
+  },
+  message: 'Too many feedback submissions. Please wait a few minutes before submitting again.',
+});
+
+const aiIpLimiter = createRateLimitMiddleware({
+  name: 'ai-ip',
+  windowMs: 10 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_AI_IP_MAX,
+  defaultMaxRequests: 60,
+  message: 'Too many AI analysis requests from this network. Please wait before trying again.',
+});
+
+const supportChatIpLimiter = createRateLimitMiddleware({
+  name: 'support-chat-ip',
+  windowMs: 10 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_SUPPORT_CHAT_IP_MAX,
+  defaultMaxRequests: 40,
+  message: 'Too many support chat requests from this network. Please wait before trying again.',
+});
+
+const notificationTriggerIpLimiter = createRateLimitMiddleware({
+  name: 'notif-trigger-ip',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_NOTIF_TRIGGER_IP_MAX,
+  defaultMaxRequests: 30,
+  message: 'Too many reminder check requests from this network. Please try again later.',
+});
+
+const notificationTriggerUserLimiter = createRateLimitMiddleware({
+  name: 'notif-trigger-user',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_NOTIF_TRIGGER_USER_MAX,
+  defaultMaxRequests: 6,
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthRequest).user?.id || 'anon';
+    return `notif-trigger:user:${uid}`;
+  },
+  message: 'Too many manual reminder checks. Please wait before checking again.',
+});
 
 function hashToken(val: string): string {
   return crypto.createHash('sha256').update(val).digest('hex');
+}
+
+function hashOtp(purpose: 'verify' | 'reset', email: string, otp: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`)
+    .digest('hex');
+}
+
+function safeHexEqual(a?: string, b?: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+async function seedStarterAccountsForUser(userId: string, cleanName: string) {
+  const existingBanks = await queryBankAccounts(userId);
+  if (existingBanks.length === 0) {
+    const bankAccount: IBankAccount = {
+      id: generateSecureId('bank'),
+      userId,
+      bankName: 'Primary Bank',
+      accountHolderName: cleanName,
+      accountType: 'Savings',
+      accountNickname: 'Primary Savings',
+      accountNumberMasked: '•••• 1234',
+      balanceInPaise: 0,
+      openingBalanceInPaise: 0,
+      isActive: true,
+      createdAt: new Date().toISOString()
+    };
+    await persistBankAccount(bankAccount);
+  }
+
+  await getOrCreateCashWalletForUser(userId);
+
+  const now = new Date();
+  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  await upsertBudgetForUser(
+    userId,
+    currentMonthYear,
+    4000000,
+    { essential: 2000000, fun: 500000, investment: 500000, emergency: 500000, savings: 500000 },
+    () => ({})
+  );
+
+  const existingEf = await queryEmergencyFund(userId);
+  if (!existingEf) {
+    const emergencyFund: IEmergencyFund = {
+      id: generateSecureId('ef'),
+      userId,
+      targetAmountInPaise: 10000000,
+      currentBalanceInPaise: 0,
+      updatedAt: new Date().toISOString()
+    };
+    await persistEmergencyFund(emergencyFund);
+  }
 }
 
 function setRefreshTokenCookie(res: Response, token: string) {
@@ -151,150 +553,112 @@ router.get('/health', (req: Request, res: Response) => {
   });
 });
 
-// Non-destructive read-only Atlas Diagnostics endpoint
-router.get('/system/atlas-diagnostics', async (req: Request, res: Response) => {
-  const db = getDb();
-  const mongoStatus = getMongoStatus();
-
-  let atlasCounts = {
-    users: 0,
-    bankAccounts: 0,
-    cashWallets: 0,
-    creditCards: 0,
-    transactions: 0,
-    budgetAllocations: 0,
-    investments: 0,
-    fixedDeposits: 0,
-    emergencyFunds: 0,
-    savingsGoals: 0
-  };
-
-  let distinctUserIdsInAtlas: Record<string, string[]> = {};
-
-  if (mongoStatus.connected) {
-    try {
-      const [
-        users,
-        bankAccounts,
-        cashWallets,
-        creditCards,
-        transactions,
-        budgetAllocations,
-        investments,
-        fixedDeposits,
-        emergencyFunds,
-        savingsGoals
-      ] = await Promise.all([
-        UserModel.countDocuments(),
-        BankAccountModel.countDocuments(),
-        CashWalletModel.countDocuments(),
-        CreditCardModel.countDocuments(),
-        TransactionModel.countDocuments(),
-        BudgetAllocationModel.countDocuments(),
-        InvestmentModel.countDocuments(),
-        FixedDepositModel.countDocuments(),
-        EmergencyFundModel.countDocuments(),
-        SavingsGoalModel.countDocuments()
-      ]);
-
-      atlasCounts = {
-        users,
-        bankAccounts,
-        cashWallets,
-        creditCards,
-        transactions,
-        budgetAllocations,
-        investments,
-        fixedDeposits,
-        emergencyFunds,
-        savingsGoals
-      };
-
-      const accountUsers = await BankAccountModel.distinct('userId');
-      const cardUsers = await CreditCardModel.distinct('userId');
-      const txUsers = await TransactionModel.distinct('userId');
-      distinctUserIdsInAtlas = {
-        bankAccountUserIds: accountUsers,
-        creditCardUserIds: cardUsers,
-        transactionUserIds: txUsers
-      };
-    } catch (err: any) {
-      console.error('Atlas diagnostics count error:', err);
-    }
+// Admin-only read-only Atlas Diagnostics endpoint (PII and userId lists removed)
+router.get('/system/atlas-diagnostics', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+  try {
+    const diag = await collectAuthoritativeAtlasDiagnostics();
+    return res.json({
+      status: 'ok',
+      database: diag.database,
+      migration: diag.migration,
+      atlasCounts: diag.atlasCounts,
+      ...(diag.authoritativeMongo ? {} : { memoryDbCounts: diag.memoryDbCounts }),
+    });
+  } catch (err: any) {
+    const mongoStatus = getMongoStatus();
+    console.error('[Diagnostics] Atlas diagnostics error:', sanitizeApplicationLog(err?.message || err));
+    return res.status(503).json({
+      status: 'unavailable',
+      code: 'ATLAS_DIAGNOSTICS_UNAVAILABLE',
+      database: {
+        connected: mongoStatus.connected,
+        connectionState: mongoStatus.connectionState,
+        tlsEnforced: mongoStatus.tlsEnforced,
+      },
+      error: 'Authoritative Atlas diagnostics are currently unavailable.',
+    });
   }
+});
 
-  const migration = await MigrationModel.findOne({ version: 1 }).lean().catch(() => null);
-  const canonicalRajesh = await findUserByEmail('rjrajeshpal30062003@gmail.com');
-
-  res.json({
-    status: 'ok',
-    database: mongoStatus,
-    migration,
-    canonicalUser: canonicalRajesh ? { id: canonicalRajesh.id, name: canonicalRajesh.name, email: canonicalRajesh.email } : null,
-    atlasCounts,
-    memoryDbCounts: {
-      users: db.users.length,
-      bankAccounts: db.bankAccounts.length,
-      cashWallets: db.cashWallets.length,
-      creditCards: db.creditCards.length,
-      transactions: db.transactions.length,
-      budgetAllocations: db.budgetAllocations.length,
-      investments: db.investments.length,
-      fixedDeposits: db.fixedDeposits.length,
-      emergencyFunds: db.emergencyFunds.length,
-      savingsGoals: db.savingsGoals.length
-    },
-    distinctUserIdsInAtlas,
-    distinctUserIdsInMemory: {
-      bankAccountUserIds: [...new Set(db.bankAccounts.map(b => b.userId))],
-      creditCardUserIds: [...new Set(db.creditCards.map(c => c.userId))],
-      transactionUserIds: [...new Set(db.transactions.map(t => t.userId))]
-    }
+// Admin-only SMTP Status and Diagnostics (minimum info; never exposes passwords, tokens, or unmasked sender addresses)
+router.get('/system/smtp-status', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+  const status = await EmailService.verifyConnection();
+  return res.json({
+    configured: status.configured,
+    provider: status.provider,
+    providerType: status.providerType,
+    transport: status.transport,
+    host: status.host,
+    port: status.port,
+    secure: status.secure,
+    requireTLS: status.requireTLS,
+    userMasked: status.userMasked,
+    supportNotificationEmailMasked: status.supportNotificationEmailMasked,
+    verified: status.verified,
+    errorCode: status.errorCode,
+    message: status.message ? sanitizeApplicationLog(status.message) : status.message,
+    timestamp: status.timestamp,
   });
 });
 
-
-// SMTP Status and Diagnostics (safe; never exposes passwords or secrets)
-router.get('/system/smtp-status', async (req: Request, res: Response) => {
+router.get('/email/diagnostics', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
   const status = await EmailService.verifyConnection();
-  res.json(status);
+  return res.json({
+    configured: status.configured,
+    provider: status.provider,
+    providerType: status.providerType,
+    transport: status.transport,
+    host: status.host,
+    port: status.port,
+    secure: status.secure,
+    requireTLS: status.requireTLS,
+    userMasked: status.userMasked,
+    supportNotificationEmailMasked: status.supportNotificationEmailMasked,
+    verified: status.verified,
+    errorCode: status.errorCode,
+    message: status.message ? sanitizeApplicationLog(status.message) : status.message,
+    timestamp: status.timestamp,
+  });
 });
 
-router.get('/email/diagnostics', async (req: Request, res: Response) => {
-  const status = await EmailService.verifyConnection();
-  res.json(status);
-});
-
-router.post('/system/smtp-test', async (req: Request, res: Response) => {
+router.post('/system/smtp-test', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const targetEmail = req.body?.email || process.env.SMTP_USER || 'rjrajeshpal30@gmail.com';
+    const targetEmail = resolveSupportNotificationEmail();
     const result = await EmailService.sendTestEmail(targetEmail);
     if (!result.success) {
-      return res.status(503).json(result);
+      return res.status(503).json({
+        success: false,
+        provider: result.provider,
+        error: 'Unable to send SMTP test email right now.',
+      });
     }
     return res.json(result);
   } catch (err: any) {
-    return res.status(503).json({ success: false, error: err.message });
+    return sendSanitizedError(res, err, 'Unable to execute SMTP test right now.', 503, { success: false });
   }
 });
 
-router.post('/email/test-send', async (req: Request, res: Response) => {
+router.post('/email/test-send', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const targetEmail = req.body?.email || process.env.SMTP_USER || 'rjrajeshpal30@gmail.com';
+    const targetEmail = resolveSupportNotificationEmail();
     const result = await EmailService.sendTestEmail(targetEmail);
     if (!result.success) {
-      return res.status(503).json(result);
+      return res.status(503).json({
+        success: false,
+        provider: result.provider,
+        error: 'Unable to send SMTP test email right now.',
+      });
     }
     return res.json(result);
   } catch (err: any) {
-    return res.status(503).json({ success: false, error: err.message });
+    return sendSanitizedError(res, err, 'Unable to execute SMTP test right now.', 503, { success: false });
   }
 });
 
 // ================= AUTHENTICATION MIDDLEWARE ================= //
 
 export interface AuthRequest extends Request {
-  user?: { id: string; email: string };
+  user?: { id: string; email: string; role?: string };
 }
 
 export function authenticate(req: AuthRequest, res: Response, next: NextFunction) {
@@ -305,8 +669,7 @@ export function authenticate(req: AuthRequest, res: Response, next: NextFunction
 
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: string; email: string };
-    decoded.id = getEffectiveUserId(decoded.id, decoded.email);
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; email: string; role?: string };
     req.user = decoded;
     next();
   } catch (err: any) {
@@ -317,14 +680,60 @@ export function authenticate(req: AuthRequest, res: Response, next: NextFunction
   }
 }
 
+export async function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  let dbUser: IUser | null = null;
+  try {
+    dbUser = await findUserById(req.user.id, { strictExact: true });
+  } catch (err) {
+    console.error('[Security] Authoritative administrator lookup failed:', err);
+    return res.status(503).json({
+      error: 'Authorization service temporarily unavailable. Please try again later.',
+      code: 'AUTH_DB_UNAVAILABLE',
+    });
+  }
+
+  // Fail closed when database record does not exist, is unverified, locked, suspended, or demoted.
+  // Never fall back to req.user JWT role, email, or canonical ID mapping when dbUser is missing.
+  const authorized = Boolean(
+    dbUser &&
+      dbUser.isVerified === true &&
+      isAdminUser({
+        id: dbUser.id,
+        email: dbUser.email,
+        role: dbUser.role,
+        isVerified: dbUser.isVerified,
+        accountStatus: dbUser.accountStatus,
+        lockUntil: dbUser.lockUntil,
+      })
+  );
+
+  if (!authorized) {
+    await persistAdminAuditLog({
+      id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      actorId: req.user.id,
+      actorEmailMasked: maskEmail(dbUser?.email || req.user.email),
+      action: `denied:${req.method}:${req.path}`,
+      targetType: 'admin_route',
+      status: 'denied',
+      summary: `Blocked unauthorized admin route attempt by ${req.user.id}`,
+      createdAt: new Date().toISOString(),
+    }).catch(() => {});
+    return res.status(403).json({ error: 'Administrator permission required.' });
+  }
+  next();
+}
+
 // ================= AUTHENTICATION CONTROLLER ================= //
 
-// 1. REGISTRATION - Direct active account creation with bcrypt password hashing and immediate session issuance
-router.post('/auth/register', async (req: Request, res: Response) => {
+// 1. REGISTRATION - Generates secure 6-digit OTP, emails via active provider, and stages pending verification (5 min TTL)
+router.post('/auth/register', registerLimiter, async (req: Request, res: Response) => {
   try {
     const { name, email, password, confirmPassword } = req.body;
 
-    // Validate inputs
     if (!name || typeof name !== 'string' || name.trim().length < 2) {
       return res.status(400).json({ error: 'Full name is required (minimum 2 characters)' });
     }
@@ -345,9 +754,8 @@ router.post('/auth/register', async (req: Request, res: Response) => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = name.trim();
 
-    // Prevent duplicate accounts
     const existingUser = await findUserByEmail(cleanEmail);
-    if (existingUser) {
+    if (existingUser && existingUser.isVerified) {
       return res.status(409).json({
         success: false,
         error: 'An account with this email address already exists. Please log in.',
@@ -355,152 +763,285 @@ router.post('/auth/register', async (req: Request, res: Response) => {
       });
     }
 
-    // Hash password with bcrypt
-    const passwordHash = await bcrypt.hash(password, 10);
-    const userId = `user-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-
-    // Create directly activated user record
-    const newUser: IUser = {
-      id: userId,
-      name: cleanName,
-      email: cleanEmail,
-      passwordHash,
-      isVerified: true, // Auto-activated (email OTP verification disabled)
-      accountStatus: 'active',
-      failedLoginAttempts: 0,
-      lockUntil: null,
-      currency: 'INR',
-      monthlyBudgetInPaise: 4000000,
-      reminderDayOfMonth: 25,
-      emailNotificationsEnabled: true,
-      createdAt: new Date().toISOString()
-    };
-    await persistUser(newUser);
-
-    // Initialize starter accounts for the new user
-    try {
-      const bankAccount: IBankAccount = {
-        id: `bank-${Date.now()}`,
-        userId,
-        bankName: 'Primary Bank',
-        accountHolderName: cleanName,
-        accountType: 'Savings',
-        accountNickname: 'Primary Savings',
-        accountNumberMasked: '•••• 1234',
-        balanceInPaise: 0,
-        openingBalanceInPaise: 0,
-        isActive: true,
-        createdAt: new Date().toISOString()
-      };
-      await persistBankAccount(bankAccount);
-
-      const cashWallet: ICashWallet = {
-        id: `cash-${Date.now()}`,
-        userId,
-        balanceInPaise: 0,
-        notes: 'Primary Cash Wallet',
-        updatedAt: new Date().toISOString()
-      };
-      await persistCashWallet(cashWallet);
-
-      const now = new Date();
-      const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-      const budgetAllocation: IBudgetAllocation = {
-        id: `budget-${userId}`,
-        userId,
-        monthYear: currentMonthYear,
-        essentialBudgetInPaise: 2000000,
-        funBudgetInPaise: 500000,
-        investmentBudgetInPaise: 500000,
-        emergencyBudgetInPaise: 500000,
-        savingsBudgetInPaise: 500000,
-        carryForwardEnabled: false
-      };
-      await persistBudgetAllocation(budgetAllocation);
-
-      const emergencyFund: IEmergencyFund = {
-        id: `ef-${Date.now()}`,
-        userId,
-        targetAmountInPaise: 10000000,
-        currentBalanceInPaise: 0,
-        updatedAt: new Date().toISOString()
-      };
-      await persistEmergencyFund(emergencyFund);
-    } catch (seedErr) {
-      console.log('Non-critical ledger seeding note:', seedErr);
+    const existingVerif = await findEmailVerification(cleanEmail);
+    if (
+      existingVerif &&
+      !existingVerif.verified &&
+      existingVerif.lastSentAt &&
+      Date.now() - existingVerif.lastSentAt < OTP_RESEND_COOLDOWN_MS
+    ) {
+      const retryAfterSeconds = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (Date.now() - existingVerif.lastSentAt)) / 1000
+      );
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${retryAfterSeconds}s before requesting another verification code.`,
+        code: 'RESEND_COOLDOWN',
+        retryAfterSeconds
+      });
     }
 
-    // Issue Access Token (15m) and Refresh Token (7d)
-    const accessToken = jwt.sign({ id: newUser.id, email: newUser.email }, JWT_SECRET, { expiresIn: '15m' });
-    const refreshToken = jwt.sign(
-      { id: newUser.id, email: newUser.email, jti: crypto.randomUUID() },
-      JWT_REFRESH_SECRET,
-      { expiresIn: '7d' }
-    );
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const passwordHash = await bcrypt.hash(password, 10);
+    const otpHash = hashOtp('verify', cleanEmail, otp);
 
-    // Store hashed refresh token in database
-    await persistRefreshToken({
-      id: `token-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      userId: newUser.id,
-      tokenHash: hashToken(refreshToken),
-      expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
-      revoked: false,
-      createdAt: new Date().toISOString()
-    });
+    // Dispatch email BEFORE storing/activating; never fake success if delivery fails
+    try {
+      await EmailService.sendVerificationEmail({
+        email: cleanEmail,
+        name: cleanName,
+        otp
+      });
+    } catch (mailErr: any) {
+      console.error(`[Register OTP Failed] Could not send verification code to ${maskEmail(cleanEmail)}:`, sanitizeApplicationLog(mailErr?.message || mailErr));
+      return res.status(503).json({
+        success: false,
+        error: 'Unable to deliver verification email. Please try again later.',
+        code: 'EMAIL_DELIVERY_FAILED'
+      });
+    }
 
-    setRefreshTokenCookie(res, refreshToken);
+    const nowMs = Date.now();
+    const verificationRecord: IEmailVerification = {
+      id: existingVerif?.id || generateSecureId('verif'),
+      email: cleanEmail,
+      name: cleanName,
+      passwordHash,
+      otpHash,
+      purpose: 'verify',
+      expiresAt: nowMs + OTP_TTL_MS,
+      attempts: 0,
+      verified: false,
+      lastSentAt: nowMs,
+      createdAt: existingVerif?.createdAt || new Date(nowMs).toISOString()
+    };
+    await persistEmailVerification(verificationRecord);
 
     return res.status(201).json({
       success: true,
-      message: 'Account created successfully',
-      accessToken,
-      refreshToken,
-      user: {
-        id: newUser.id,
-        name: newUser.name,
-        email: newUser.email,
-        isVerified: true,
-        currency: newUser.currency,
-        monthlyBudgetInPaise: newUser.monthlyBudgetInPaise
-      }
+      requiresVerification: true,
+      email: cleanEmail,
+      emailMasked: maskEmail(cleanEmail),
+      message: `A 6-digit verification code has been sent to ${maskEmail(cleanEmail)}.`,
+      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
     });
   } catch (err: any) {
-    console.error('Registration error:', err);
-    return res.status(500).json({ error: err.message || 'Registration failed' });
+    return sendSanitizedError(res, err, 'Registration failed');
   }
 });
 
-// 2. EMAIL VERIFICATION - Deprecated non-blocking route (verification disabled)
-router.post('/auth/verify-email', async (req: Request, res: Response) => {
+// 2. EMAIL VERIFICATION - Atomically consumes hashed 6-digit OTP, checks purpose/expiry/attempts, and activates account + starter ledger
+router.post('/auth/verify-email', verifyOtpLimiter, async (req: Request, res: Response) => {
   try {
-    const { email } = req.body;
-    if (email) {
-      const user = await findUserByEmail(email.trim().toLowerCase());
-      if (user && !user.isVerified) {
-        user.isVerified = true;
-        await persistUser(user);
+    const { email, otp } = req.body;
+    if (!email || typeof email !== 'string' || !otp || typeof otp !== 'string') {
+      return res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Verification code must be a 6-digit number.', code: 'INVALID_OTP_FORMAT' });
+    }
+
+    const existingUser = await findUserByEmail(cleanEmail);
+    if (existingUser && existingUser.isVerified) {
+      return res.status(409).json({
+        error: 'This email address is already verified. Please sign in.',
+        code: 'ALREADY_VERIFIED'
+      });
+    }
+
+    const expectedHash = hashOtp('verify', cleanEmail, cleanOtp);
+    const legacyHash = hashToken(cleanOtp);
+    const otpResult = await consumeEmailVerificationAtomic({
+      email: cleanEmail,
+      expectedHashes: [expectedHash, legacyHash],
+      expectedPurpose: 'verify',
+      nowMs: Date.now(),
+      maxAttempts: OTP_MAX_ATTEMPTS,
+    });
+
+    if (otpResult.status === 'consumed') {
+      const consumedVerification = otpResult.verification;
+      let activeUser: IUser;
+      try {
+        activeUser = await activateVerifiedUserWithStarterAccountsAtomic({
+          existingUser,
+          verification: consumedVerification,
+          cleanEmail,
+        });
+      } catch (activateErr: any) {
+        // Restore unverified OTP only if starter/activation write failed so legitimate users can retry once DB recovers.
+        await persistEmailVerification({ ...consumedVerification, verified: false }).catch(() => {});
+        throw activateErr;
+      }
+
+      const sessionUserId = activeUser.id;
+      const accessToken = jwt.sign({ id: sessionUserId, email: activeUser.email }, getJwtSecret(), { expiresIn: '15m' });
+      const refreshToken = jwt.sign(
+        { id: sessionUserId, email: activeUser.email, jti: crypto.randomUUID() },
+        getJwtRefreshSecret(),
+        { expiresIn: '7d' }
+      );
+
+      await persistRefreshToken({
+        id: generateSecureId('token'),
+        userId: sessionUserId,
+        tokenHash: hashToken(refreshToken),
+        expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
+        revoked: false,
+        createdAt: new Date().toISOString()
+      });
+
+      setRefreshTokenCookie(res, refreshToken);
+
+      return res.json({
+        success: true,
+        message: 'Email verified and FinPulse account activated.',
+        accessToken,
+        refreshToken,
+        user: {
+          id: sessionUserId,
+          name: activeUser.name,
+          email: activeUser.email,
+          isVerified: true,
+          isAdmin: isAdminUser(activeUser),
+          currency: activeUser.currency,
+          monthlyBudgetInPaise: activeUser.monthlyBudgetInPaise
+        }
+      });
+    }
+
+    switch (otpResult.status) {
+      case 'not_found':
+        return res.status(400).json({
+          error: 'No active verification code found. Please register or request a new code.',
+          code: 'OTP_NOT_FOUND'
+        });
+      case 'invalid_purpose':
+        return res.status(400).json({
+          error: 'Verification code purpose is invalid for account activation.',
+          code: 'INVALID_OTP_PURPOSE'
+        });
+      case 'max_attempts':
+        return res.status(429).json({
+          error: 'Too many incorrect verification attempts. Please request a new verification code.',
+          code: 'OTP_MAX_ATTEMPTS'
+        });
+      case 'expired':
+        return res.status(400).json({
+          error: 'Verification code has expired. Please request a new code.',
+          code: 'OTP_EXPIRED'
+        });
+      case 'invalid_otp': {
+        if (otpResult.remainingAttempts === 0) {
+          return res.status(429).json({
+            error: 'Maximum incorrect attempts reached. Please request a new verification code.',
+            code: 'OTP_MAX_ATTEMPTS',
+            remainingAttempts: 0
+          });
+        }
+        return res.status(400).json({
+          error: `Incorrect verification code. ${otpResult.remainingAttempts} attempt(s) remaining.`,
+          code: 'INVALID_OTP',
+          remainingAttempts: otpResult.remainingAttempts
+        });
       }
     }
-    return res.json({
-      success: true,
-      message: 'Email verification is disabled. All accounts are active directly.'
-    });
-  } catch {
-    return res.json({ success: true, message: 'Account is active.' });
+  } catch (err: any) {
+    return sendSanitizedError(res, err, 'Email verification failed');
   }
 });
 
-// 3. RESEND OTP - Deprecated non-blocking route (verification disabled)
-router.post('/auth/resend-otp', async (req: Request, res: Response) => {
-  return res.json({
-    success: true,
-    message: 'Email verification is disabled. You can log in directly.',
-    expiresInSeconds: 0
-  });
+// 3. RESEND OTP - Enforces 60s cooldown, generates fresh 6-digit OTP
+router.post('/auth/resend-otp', resendOtpLimiter, async (req: Request, res: Response) => {
+  try {
+    const { email } = req.body;
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ error: 'Email address is required.' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const existingUser = await findUserByEmail(cleanEmail);
+    if (existingUser && existingUser.isVerified) {
+      return res.status(409).json({
+        error: 'Account is already verified. Please sign in.',
+        code: 'ALREADY_VERIFIED'
+      });
+    }
+
+    const existingVerif = await findEmailVerification(cleanEmail);
+    if (!existingVerif && !existingUser) {
+      return res.status(404).json({
+        error: 'No pending registration found for this email. Please create an account first.',
+        code: 'NO_PENDING_VERIFICATION'
+      });
+    }
+
+    if (
+      existingVerif?.lastSentAt &&
+      Date.now() - existingVerif.lastSentAt < OTP_RESEND_COOLDOWN_MS
+    ) {
+      const retryAfterSeconds = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (Date.now() - existingVerif.lastSentAt)) / 1000
+      );
+      return res.status(429).json({
+        error: `Please wait ${retryAfterSeconds}s before requesting a new verification code.`,
+        code: 'RESEND_COOLDOWN',
+        retryAfterSeconds
+      });
+    }
+
+    const targetName = existingVerif?.name || existingUser?.name || 'FinPulse User';
+    const targetPasswordHash = existingVerif?.passwordHash || existingUser?.passwordHash || '';
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = hashOtp('verify', cleanEmail, otp);
+
+    try {
+      await EmailService.sendVerificationEmail({
+        email: cleanEmail,
+        name: targetName,
+        otp
+      });
+    } catch (mailErr: any) {
+      console.error(`[Resend OTP Failed] Could not send verification code to ${maskEmail(cleanEmail)}:`, sanitizeApplicationLog(mailErr?.message || mailErr));
+      return res.status(503).json({
+        success: false,
+        error: 'Unable to deliver verification email right now.',
+        code: 'EMAIL_DELIVERY_FAILED'
+      });
+    }
+
+    const nowMs = Date.now();
+    await persistEmailVerification({
+      id: existingVerif?.id || generateSecureId('verif'),
+      email: cleanEmail,
+      name: targetName,
+      passwordHash: targetPasswordHash,
+      otpHash,
+      purpose: 'verify',
+      expiresAt: nowMs + OTP_TTL_MS,
+      attempts: 0,
+      verified: false,
+      lastSentAt: nowMs,
+      createdAt: existingVerif?.createdAt || new Date(nowMs).toISOString()
+    });
+
+    return res.json({
+      success: true,
+      message: `A new verification code has been sent to ${maskEmail(cleanEmail)}.`,
+      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
+    });
+  } catch (err: any) {
+    return sendSanitizedError(res, err, 'Failed to resend verification code');
+  }
 });
 
 // 4. LOGIN - Credentials check, lockout check, verified check, returns access & refresh tokens
-router.post('/auth/login', async (req: Request, res: Response) => {
+router.post('/auth/login', loginIpLimiter, loginAccountLimiter, async (req: Request, res: Response) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) {
@@ -514,9 +1055,16 @@ router.post('/auth/login', async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    // 1. Check account temporary lockout
-    if (user.lockUntil && user.lockUntil > Date.now()) {
-      const minutesLeft = Math.ceil((user.lockUntil - Date.now()) / 60000);
+    // 1. Check account temporary lockout using shared fail-closed evaluator
+    const lockState = evaluateLockUntil(user.lockUntil);
+    if (lockState.isLocked) {
+      if (!lockState.isValid || lockState.timestampMs === null) {
+        return res.status(403).json({
+          error: 'Account security lock is active. Please contact support.',
+          code: 'ACCOUNT_LOCKED',
+        });
+      }
+      const minutesLeft = Math.max(1, Math.ceil((lockState.timestampMs - Date.now()) / 60000));
       return res.status(403).json({
         error: `Account is temporarily locked due to multiple failed attempts. Please try again in ${minutesLeft} minute(s).`,
         code: 'ACCOUNT_LOCKED',
@@ -546,9 +1094,13 @@ router.post('/auth/login', async (req: Request, res: Response) => {
       });
     }
 
-    // 4. Auto-activate any legacy unverified accounts once the password matches
+    // 4. Require verified email (existing active users already have isVerified=true)
     if (!user.isVerified) {
-      user.isVerified = true;
+      return res.status(403).json({
+        error: 'Please verify your email address with the 6-digit code before signing in.',
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email
+      });
     }
 
     // Reset failed login counter on success
@@ -556,20 +1108,20 @@ router.post('/auth/login', async (req: Request, res: Response) => {
     user.lockUntil = null;
     await persistUser(user);
 
-    // Resolve canonical user ID for session issuance
-    user.id = getEffectiveUserId(user.id, user.email);
+    // Use authoritative database user identity
+    const sessionUserId = user.id;
 
     // Issue Access Token (15 minutes) and Refresh Token (7 days)
-    const accessToken = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '15m' });
+    const accessToken = jwt.sign({ id: sessionUserId, email: user.email }, getJwtSecret(), { expiresIn: '15m' });
     const refreshToken = jwt.sign(
       { id: user.id, email: user.email, jti: crypto.randomUUID() },
-      JWT_REFRESH_SECRET,
+      getJwtRefreshSecret(),
       { expiresIn: '7d' }
     );
 
     // Store hashed refresh token in database
     await persistRefreshToken({
-      id: `token-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      id: generateSecureId('token'),
       userId: user.id,
       tokenHash: hashToken(refreshToken),
       expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
@@ -589,17 +1141,18 @@ router.post('/auth/login', async (req: Request, res: Response) => {
         name: user.name,
         email: user.email,
         isVerified: user.isVerified,
+        isAdmin: isAdminUser(user),
         currency: user.currency,
         monthlyBudgetInPaise: user.monthlyBudgetInPaise
       }
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Login failed' });
+    return sendSanitizedError(res, err, 'Login failed');
   }
 });
 
 // 5. REFRESH TOKEN - Token rotation, HttpOnly cookie or header fallback, issues fresh access token
-router.post('/auth/refresh', async (req: Request, res: Response) => {
+router.post('/auth/refresh', refreshTokenLimiter, async (req: Request, res: Response) => {
   try {
     const rawRefreshToken =
       req.cookies?.finpulse_refresh_token ||
@@ -613,7 +1166,7 @@ router.post('/auth/refresh', async (req: Request, res: Response) => {
 
     let decoded: any;
     try {
-      decoded = jwt.verify(rawRefreshToken, JWT_REFRESH_SECRET);
+      decoded = jwt.verify(rawRefreshToken, getJwtRefreshSecret());
     } catch (err) {
       clearRefreshTokenCookie(res);
       return res.status(401).json({ error: 'Invalid or expired refresh token. Please sign in again.' });
@@ -633,32 +1186,46 @@ router.post('/auth/refresh', async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Refresh token expired' });
     }
 
-    const user = await findUserById(decoded.id);
-    if (!user || user.accountStatus === 'locked') {
+    const user = await findUserById(decoded.id, { strictExact: true });
+    if (
+      !user ||
+      user.isVerified !== true ||
+      user.accountStatus === 'locked' ||
+      user.accountStatus === 'suspended' ||
+      evaluateLockUntil(user.lockUntil).isLocked
+    ) {
       clearRefreshTokenCookie(res);
       return res.status(401).json({ error: 'User account not active' });
     }
 
-    // Refresh Token Rotation: Revoke previous token and issue fresh pair
-    await revokeRefreshToken(tokenHash);
-
-    user.id = getEffectiveUserId(user.id, user.email);
-
-    const newAccessToken = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '15m' });
+    // Atomic fail-closed Refresh Token Rotation: conditionally revoke old unrevoked token + insert replacement in one transaction
+    const newAccessToken = jwt.sign({ id: user.id, email: user.email }, getJwtSecret(), { expiresIn: '15m' });
     const newRefreshToken = jwt.sign(
       { id: user.id, email: user.email, jti: crypto.randomUUID() },
-      JWT_REFRESH_SECRET,
+      getJwtRefreshSecret(),
       { expiresIn: '7d' }
     );
 
-    await persistRefreshToken({
-      id: `token-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    const newRefreshTokenRecord: IRefreshToken = {
+      id: generateSecureId('token'),
       userId: user.id,
       tokenHash: hashToken(newRefreshToken),
       expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
       revoked: false,
       createdAt: new Date().toISOString()
+    };
+
+    const rotation = await rotateRefreshTokenStrict({
+      oldTokenHash: tokenHash,
+      newToken: newRefreshTokenRecord,
     });
+
+    if (!rotation.rotated) {
+      clearRefreshTokenCookie(res);
+      return res.status(401).json({
+        error: rotation.reason === 'expired' ? 'Refresh token expired' : 'Refresh token revoked or invalid',
+      });
+    }
 
     setRefreshTokenCookie(res, newRefreshToken);
 
@@ -671,13 +1238,20 @@ router.post('/auth/refresh', async (req: Request, res: Response) => {
         name: user.name,
         email: user.email,
         isVerified: user.isVerified,
+        isAdmin: isAdminUser(user),
         currency: user.currency,
         monthlyBudgetInPaise: user.monthlyBudgetInPaise
       }
     });
   } catch (err: any) {
+    if (err instanceof DatabaseUnavailableError) {
+      return res.status(503).json({
+        error: 'Authoritative database is temporarily unavailable. Please try again later.',
+        code: err.code,
+      });
+    }
     clearRefreshTokenCookie(res);
-    return res.status(500).json({ error: err.message || 'Token refresh failed' });
+    return sendSanitizedError(res, err, 'Token refresh failed');
   }
 });
 
@@ -709,18 +1283,18 @@ router.get('/auth/me', authenticate, async (req: AuthRequest, res: Response) => 
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    const { passwordHash, verificationToken, verificationOtp, ...safeUser } = user;
-    return res.json(safeUser);
+    const { passwordHash, verificationToken, verificationOtp, resetPasswordToken, resetPasswordOtp, smtpConfig: _smtp, ...safeUser } = user;
+    return res.json({ ...safeUser, isAdmin: isAdminUser(user) });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to fetch user' });
+    return sendSanitizedError(res, err, 'Failed to fetch user');
   }
 });
 
-// 8. FORGOT PASSWORD - Dispatch reset code securely without exposing code in response
-router.post('/auth/forgot-password', async (req: Request, res: Response) => {
+// 8. FORGOT PASSWORD - Dispatch 5-min reset code securely with 60s cooldown
+router.post('/auth/forgot-password', forgotPasswordLimiter, async (req: Request, res: Response) => {
   try {
     const { email } = req.body;
-    if (!email) {
+    if (!email || typeof email !== 'string') {
       return res.status(400).json({ error: 'Email address is required' });
     }
 
@@ -729,12 +1303,30 @@ router.post('/auth/forgot-password', async (req: Request, res: Response) => {
 
     if (!user) {
       // Mitigate user enumeration
-      return res.json({ success: true, message: 'If an account exists with this email, a recovery code has been dispatched.' });
+      return res.json({
+        success: true,
+        message: 'If an account exists with this email, a recovery code has been dispatched.',
+        expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+        cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
+      });
+    }
+
+    if (
+      user.resetPasswordLastSentAt &&
+      Date.now() - user.resetPasswordLastSentAt < OTP_RESEND_COOLDOWN_MS
+    ) {
+      const retryAfterSeconds = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (Date.now() - user.resetPasswordLastSentAt)) / 1000
+      );
+      return res.status(429).json({
+        error: `Please wait ${retryAfterSeconds}s before requesting another password reset code.`,
+        code: 'RESEND_COOLDOWN',
+        retryAfterSeconds
+      });
     }
 
     const otp = crypto.randomInt(100000, 1000000).toString();
 
-    // Dispatch via real Gmail SMTP
     try {
       await EmailService.sendPasswordResetEmail({
         email: user.email,
@@ -742,33 +1334,42 @@ router.post('/auth/forgot-password', async (req: Request, res: Response) => {
         otp
       });
     } catch (smtpErr: any) {
-      console.error(`[Forgot Password SMTP Failed] Could not dispatch reset code to ${maskEmail(cleanEmail)}:`, smtpErr?.message);
+      console.error(`[Forgot Password Email Failed] Could not dispatch reset code to ${maskEmail(cleanEmail)}:`, sanitizeApplicationLog(smtpErr?.message || smtpErr));
       return res.status(503).json({
-        error: smtpErr?.message || "We couldn't dispatch your password recovery code via Brevo SMTP. Please verify your Brevo credentials.",
-        code: smtpErr?.code
+        error: 'We could not dispatch your password recovery code right now.',
+        code: 'EMAIL_DELIVERY_FAILED'
       });
     }
 
-    user.resetPasswordOtp = hashToken(otp); // Securely hash reset OTP
-    user.resetPasswordExpires = Date.now() + 15 * 60 * 1000; // 15 mins
+    const nowMs = Date.now();
+    user.resetPasswordOtp = hashOtp('reset', cleanEmail, otp);
+    user.resetPasswordExpires = nowMs + OTP_TTL_MS; // 5 minutes
+    user.resetPasswordLastSentAt = nowMs;
+    user.resetPasswordAttempts = 0;
     await persistUser(user);
 
     return res.json({
       success: true,
       message: `Password reset code sent to ${maskEmail(cleanEmail)}`,
-      expiresInSeconds: 900
+      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Forgot password request failed' });
+    return sendSanitizedError(res, err, 'Forgot password request failed');
   }
 });
 
-// 9. RESET PASSWORD - Validate hashed OTP and update password
-router.post('/auth/reset-password', async (req: Request, res: Response) => {
+// 9. RESET PASSWORD - Validate hashed OTP, attempt limit, expiry, and prevent reuse
+router.post('/auth/reset-password', resetPasswordLimiter, async (req: Request, res: Response) => {
   try {
     const { email, otp, newPassword } = req.body;
     if (!email || !otp || !newPassword) {
       return res.status(400).json({ error: 'Email, reset code, and new password are required' });
+    }
+
+    const cleanOtp = String(otp).trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Reset code must be a 6-digit number.' });
     }
 
     if (newPassword.length < 6) {
@@ -778,60 +1379,122 @@ router.post('/auth/reset-password', async (req: Request, res: Response) => {
     const cleanEmail = email.trim().toLowerCase();
     const user = await findUserByEmail(cleanEmail);
 
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
+    if (!user || !user.resetPasswordOtp) {
+      return res.status(400).json({ error: 'Invalid or expired reset code. Please request a new one.' });
+    }
+
+    if ((user.resetPasswordAttempts || 0) >= OTP_MAX_ATTEMPTS) {
+      user.resetPasswordOtp = undefined;
+      user.resetPasswordExpires = undefined;
+      await persistUser(user);
+      return res.status(429).json({
+        error: 'Too many incorrect reset attempts. Please request a new recovery code.',
+        code: 'OTP_MAX_ATTEMPTS'
+      });
     }
 
     if (!user.resetPasswordExpires || user.resetPasswordExpires < Date.now()) {
+      user.resetPasswordOtp = undefined;
+      user.resetPasswordExpires = undefined;
+      await persistUser(user);
       return res.status(400).json({ error: 'Password reset code has expired. Please request a new one.' });
     }
 
-    const matchOtp = user.resetPasswordOtp === hashToken(otp.trim());
+    const expectedHash = hashOtp('reset', cleanEmail, cleanOtp);
+    const legacyHash = hashToken(cleanOtp);
+    const matchOtp = safeHexEqual(user.resetPasswordOtp, expectedHash) || safeHexEqual(user.resetPasswordOtp, legacyHash);
+
     if (!matchOtp) {
-      return res.status(400).json({ error: 'Invalid or incorrect reset code' });
+      const nextAttempts = (user.resetPasswordAttempts || 0) + 1;
+      user.resetPasswordAttempts = nextAttempts;
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+      if (remaining === 0) {
+        user.resetPasswordOtp = undefined;
+        user.resetPasswordExpires = undefined;
+      }
+      await persistUser(user);
+      return res.status(remaining === 0 ? 429 : 400).json({
+        error: remaining === 0
+          ? 'Too many incorrect reset attempts. Please request a new recovery code.'
+          : `Invalid or incorrect reset code. ${remaining} attempt(s) remaining.`
+      });
     }
 
-    user.passwordHash = await bcrypt.hash(newPassword, 10);
-    user.resetPasswordOtp = undefined;
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpires = undefined;
-    user.failedLoginAttempts = 0;
-    user.lockUntil = null;
-    await persistUser(user);
-
-    // Revoke previous refresh tokens for security
-    await revokeAllUserRefreshTokens(user.id);
+    const newPasswordHash = await bcrypt.hash(newPassword, 10);
+    await resetPasswordAndRevokeTokensAtomic({
+      user,
+      newPasswordHash,
+    });
 
     return res.json({ success: true, message: 'Password reset successfully. You can now log in.' });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Reset password failed' });
+    return sendSanitizedError(res, err, 'Reset password failed');
   }
 });
 
 router.put('/auth/profile', authenticate, async (req: AuthRequest, res: Response) => {
-  const user = await findUserById(req.user!.id);
-  if (!user) return res.status(404).json({ error: 'User not found' });
+  try {
+    const user = await findUserById(req.user!.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
 
-  const { name, currency, monthlyBudgetInPaise, reminderDayOfMonth, emailNotificationsEnabled, smtpConfig } = req.body;
-  if (name) user.name = name;
-  if (currency) user.currency = currency;
-  if (monthlyBudgetInPaise !== undefined) user.monthlyBudgetInPaise = monthlyBudgetInPaise;
-  if (reminderDayOfMonth !== undefined) user.reminderDayOfMonth = reminderDayOfMonth;
-  if (emailNotificationsEnabled !== undefined) user.emailNotificationsEnabled = emailNotificationsEnabled;
-  if (smtpConfig !== undefined) {
-    user.smtpConfig = smtpConfig;
-    if (smtpConfig.host) process.env.SMTP_HOST = smtpConfig.host.trim();
-    if (smtpConfig.port) process.env.SMTP_PORT = String(smtpConfig.port).trim();
-    if (smtpConfig.user) process.env.SMTP_USER = smtpConfig.user.trim();
-    if (smtpConfig.pass) process.env.SMTP_PASS = smtpConfig.pass.trim();
-    if (smtpConfig.from) process.env.EMAIL_FROM = smtpConfig.from.trim();
-    if (smtpConfig.fromName) process.env.EMAIL_FROM_NAME = smtpConfig.fromName.trim();
-    EmailService.resetTransporter();
+    const { name, currency, monthlyBudgetInPaise, reminderDayOfMonth, emailNotificationsEnabled } = req.body || {};
+    const updates: Partial<Pick<IUser, 'name' | 'currency' | 'monthlyBudgetInPaise' | 'reminderDayOfMonth' | 'emailNotificationsEnabled'>> = {};
+
+    if (name !== undefined) {
+      if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80) {
+        return res.status(400).json({ error: 'Name must be a string between 2 and 80 characters.' });
+      }
+      updates.name = name.trim();
+    }
+
+    if (currency !== undefined) {
+      if (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency.trim())) {
+        return res.status(400).json({ error: 'Currency must be a valid 3-letter ISO currency code.' });
+      }
+      updates.currency = currency.trim().toUpperCase();
+    }
+
+    if (monthlyBudgetInPaise !== undefined) {
+      const budgetCheck = parseStrictIntegerInPaise(monthlyBudgetInPaise, {
+        allowZero: false,
+        fieldName: 'monthlyBudgetInPaise',
+      });
+      if (!budgetCheck.ok) {
+        return res.status(400).json({ error: budgetCheck.error });
+      }
+      updates.monthlyBudgetInPaise = budgetCheck.value;
+    }
+
+    if (reminderDayOfMonth !== undefined) {
+      const dayCheck = parseStrictIntegerInPaise(reminderDayOfMonth, {
+        allowZero: false,
+        fieldName: 'reminderDayOfMonth',
+      });
+      if (!dayCheck.ok || dayCheck.value < 1 || dayCheck.value > 31) {
+        return res.status(400).json({ error: 'reminderDayOfMonth must be an integer between 1 and 31.' });
+      }
+      updates.reminderDayOfMonth = dayCheck.value;
+    }
+
+    if (emailNotificationsEnabled !== undefined) {
+      if (typeof emailNotificationsEnabled !== 'boolean') {
+        return res.status(400).json({ error: 'emailNotificationsEnabled must be a boolean.' });
+      }
+      updates.emailNotificationsEnabled = emailNotificationsEnabled;
+    }
+
+    // Apply only validated allowlisted fields so protected attributes (role, isVerified, accountStatus, etc.) cannot be mass-assigned.
+    const nextUser: IUser = {
+      ...user,
+      ...updates,
+    };
+
+    await persistUser(nextUser);
+    const { passwordHash, verificationToken, verificationOtp, resetPasswordToken, resetPasswordOtp, smtpConfig: _smtp, ...safeUser } = nextUser;
+    return res.json({ message: 'Profile updated successfully', user: { ...safeUser, isAdmin: isAdminUser(nextUser) } });
+  } catch (err: any) {
+    return sendSanitizedError(res, err, 'Failed to update profile');
   }
-
-  await persistUser(user);
-  const { passwordHash, ...safeUser } = user;
-  res.json({ message: 'Profile updated successfully', user: safeUser });
 });
 
 // ================= DASHBOARD AGGREGATE & ANALYTICS ================= //
@@ -847,8 +1510,8 @@ router.get('/dashboard/summary', authenticate, async (req: AuthRequest, res: Res
     );
     return res.json(summary);
   } catch (err: any) {
-    console.error('Dashboard summary error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to compute dashboard summary' });
+    console.error('Dashboard summary error:', sanitizeApplicationLog(err?.message || err));
+    return sendFinancialError(res, err, 'Failed to compute dashboard summary');
   }
 });
 
@@ -860,12 +1523,14 @@ router.get('/analytics/overview', authenticate, async (req: AuthRequest, res: Re
       req.query.month,
       req.query.year,
       req.query.monthNum,
-      req.query.period
+      req.query.period,
+      req.query.startDate,
+      req.query.endDate
     );
     return res.json(overview);
   } catch (err: any) {
-    console.error('Analytics overview error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to compute analytics overview' });
+    console.error('Analytics overview error:', sanitizeApplicationLog(err?.message || err));
+    return sendFinancialError(res, err, 'Failed to compute analytics overview');
   }
 });
 
@@ -877,163 +1542,159 @@ router.get('/analytics', authenticate, async (req: AuthRequest, res: Response) =
       req.query.month,
       req.query.year,
       req.query.monthNum,
-      req.query.period
+      req.query.period,
+      req.query.startDate,
+      req.query.endDate
     );
     return res.json(overview);
   } catch (err: any) {
-    console.error('Analytics error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to compute analytics' });
+    console.error('Analytics error:', sanitizeApplicationLog(err?.message || err));
+    return sendFinancialError(res, err, 'Failed to compute analytics');
   }
 });
 
 // ================= BANK ACCOUNTS ================= //
 
-router.get('/accounts', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const accounts = db.bankAccounts.filter(b => isOwner(b.userId, req.user!.id));
-  res.json(accounts);
+router.get('/accounts', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const accounts = await queryBankAccounts(req.user!.id);
+    return res.json(accounts);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load bank accounts');
+  }
 });
 
 router.post('/accounts', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const { bankName, accountHolderName, accountType, accountNickname, accountNumber, openingBalanceInPaise, notes } = req.body;
+  try {
+    const { bankName, accountHolderName, accountType, accountNickname, accountNumber, openingBalanceInPaise, notes } = req.body || {};
 
-  if (!bankName || !accountHolderName) {
-    return res.status(400).json({ error: 'Bank name and account holder name are required' });
+    if (!bankName || typeof bankName !== 'string' || !bankName.trim() || !accountHolderName || typeof accountHolderName !== 'string' || !accountHolderName.trim()) {
+      return res.status(400).json({ error: 'Bank name and account holder name are required' });
+    }
+
+    let validatedOpeningBalance = 0;
+    if (openingBalanceInPaise !== undefined) {
+      const balanceCheck = parseStrictIntegerInPaise(openingBalanceInPaise, {
+        allowZero: true,
+        fieldName: 'openingBalanceInPaise',
+      });
+      if (!balanceCheck.ok) {
+        return res.status(400).json({ error: balanceCheck.error });
+      }
+      validatedOpeningBalance = balanceCheck.value;
+    }
+
+    const cleanBankName = bankName.trim();
+    const cleanHolderName = accountHolderName.trim();
+    const cleanAccountNumber = typeof accountNumber === 'string' ? accountNumber.trim() : '';
+    const masked = cleanAccountNumber ? `•••• ${cleanAccountNumber.slice(-4)}` : '•••• 0000';
+    const newAccount: IBankAccount = {
+      id: generateSecureId('bank'),
+      userId: req.user!.id,
+      bankName: cleanBankName,
+      accountHolderName: cleanHolderName,
+      accountType: accountType || 'Savings',
+      accountNickname: typeof accountNickname === 'string' && accountNickname.trim() ? accountNickname.trim() : cleanBankName,
+      accountNumberMasked: masked,
+      openingBalanceInPaise: validatedOpeningBalance,
+      balanceInPaise: validatedOpeningBalance,
+      isActive: true,
+      notes: typeof notes === 'string' ? notes : undefined,
+      createdAt: new Date().toISOString()
+    };
+
+    await persistBankAccount(newAccount);
+    return res.status(201).json(newAccount);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to create bank account');
   }
-
-  const masked = accountNumber ? `•••• ${accountNumber.slice(-4)}` : '•••• 0000';
-  const newAccount = {
-    id: `bank-${Date.now()}`,
-    userId: req.user!.id,
-    bankName,
-    accountHolderName,
-    accountType: accountType || 'Savings',
-    accountNickname: accountNickname || bankName,
-    accountNumberMasked: masked,
-    openingBalanceInPaise: openingBalanceInPaise || 0,
-    balanceInPaise: openingBalanceInPaise || 0,
-    isActive: true,
-    notes,
-    createdAt: new Date().toISOString()
-  };
-
-  db.bankAccounts.push(newAccount);
-  saveDatabase();
-  await persistBankAccount(newAccount);
-  res.status(201).json(newAccount);
 });
 
 router.put('/accounts/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const account = db.bankAccounts.find(b => b.id === req.params.id && isOwner(b.userId, req.user!.id));
-  if (!account) return res.status(404).json({ error: 'Account not found' });
-
-  const { bankName, accountHolderName, accountType, accountNickname, notes, isActive, status } = req.body;
-  if (bankName) account.bankName = bankName;
-  if (accountHolderName) account.accountHolderName = accountHolderName;
-  if (accountType) account.accountType = accountType;
-  if (accountNickname) account.accountNickname = accountNickname;
-  if (notes !== undefined) account.notes = notes;
-  if (isActive !== undefined) account.isActive = isActive;
-  if (status !== undefined) account.status = status;
-  else if (isActive === false) account.status = 'Closed';
-  else if (isActive === true) account.status = 'Active';
-
-  saveDatabase();
-  await persistBankAccount(account);
-  res.json(account);
+  try {
+    const { bankName, accountHolderName, accountType, accountNickname, notes, isActive, status } = req.body || {};
+    if (isActive !== undefined && typeof isActive !== 'boolean') {
+      return res.status(400).json({ error: 'isActive must be a boolean.' });
+    }
+    if (status !== undefined && status !== 'Active' && status !== 'Closed') {
+      return res.status(400).json({ error: 'status must be Active or Closed.' });
+    }
+    const account = await updateBankAccountForUser(req.params.id, req.user!.id, (acc) => {
+      if (typeof bankName === 'string' && bankName.trim()) acc.bankName = bankName.trim();
+      if (typeof accountHolderName === 'string' && accountHolderName.trim()) acc.accountHolderName = accountHolderName.trim();
+      if (typeof accountType === 'string' && accountType.trim()) acc.accountType = accountType.trim() as IBankAccount['accountType'];
+      if (typeof accountNickname === 'string' && accountNickname.trim()) acc.accountNickname = accountNickname.trim();
+      if (notes !== undefined) acc.notes = typeof notes === 'string' ? notes : undefined;
+      if (isActive !== undefined) acc.isActive = isActive;
+      if (status !== undefined) acc.status = status;
+      else if (isActive === false) acc.status = 'Closed';
+      else if (isActive === true) acc.status = 'Active';
+    });
+    return res.json(account);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update bank account');
+  }
 });
 
 router.delete('/accounts/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const account = db.bankAccounts.find(b => b.id === req.params.id && isOwner(b.userId, req.user!.id));
-  if (!account) return res.status(404).json({ error: 'Account not found' });
-  
-  // Soft close to protect historical transactions and foreign key integrity
-  account.isActive = false;
-  account.status = 'Closed';
-  saveDatabase();
-  await persistBankAccount(account);
-  res.json({ message: 'Account closed successfully without removing transaction history', account });
+  try {
+    const account = await updateBankAccountForUser(req.params.id, req.user!.id, (acc) => {
+      acc.isActive = false;
+      acc.status = 'Closed';
+    });
+    return res.json({ message: 'Account closed successfully without removing transaction history', account });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to close bank account');
+  }
 });
 
 router.post('/accounts/:id/close', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const account = db.bankAccounts.find(b => b.id === req.params.id && isOwner(b.userId, req.user!.id));
-  if (!account) return res.status(404).json({ error: 'Account not found' });
-
-  account.isActive = false;
-  account.status = 'Closed';
-  saveDatabase();
-  await persistBankAccount(account);
-  res.json({ message: 'Account closed successfully', account });
+  try {
+    const account = await updateBankAccountForUser(req.params.id, req.user!.id, (acc) => {
+      acc.isActive = false;
+      acc.status = 'Closed';
+    });
+    return res.json({ message: 'Account closed successfully', account });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to close bank account');
+  }
 });
 
 router.post('/accounts/:id/reopen', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const account = db.bankAccounts.find(b => b.id === req.params.id && isOwner(b.userId, req.user!.id));
-  if (!account) return res.status(404).json({ error: 'Account not found' });
-
-  account.isActive = true;
-  account.status = 'Active';
-  saveDatabase();
-  await persistBankAccount(account);
-  res.json({ message: 'Account reopened successfully', account });
+  try {
+    const account = await updateBankAccountForUser(req.params.id, req.user!.id, (acc) => {
+      acc.isActive = true;
+      acc.status = 'Active';
+    });
+    return res.json({ message: 'Account reopened successfully', account });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to reopen bank account');
+  }
 });
 
 // Reset Bank & Card Setup (Fresh Start)
 router.post('/accounts/reset-financial-setup', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const { confirmation } = req.body;
-    if (confirmation !== 'RESET') {
-      return res.status(400).json({ error: 'Please enter "RESET" to confirm closing all bank accounts and credit cards.' });
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { confirmation } = req.body;
+      if (confirmation !== 'RESET') {
+        return res.status(400).json({ error: 'Please enter "RESET" to confirm closing all bank accounts and credit cards.' });
+      }
+
+      const { closedBankCount, closedCardCount } = await resetFinancialSetupForUserAtomic(req.user!.id);
+
+      return res.json({
+        success: true,
+        message: `Reset complete: Closed ${closedBankCount} bank account(s) and ${closedCardCount} credit card(s). Historical transactions and all other records have been preserved.`,
+        closedAccountsCount: closedBankCount,
+        closedCardsCount: closedCardCount,
+        closedBankCount,
+        closedCardCount
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Reset financial setup failed');
     }
-
-    const db = getDb();
-    const userId = req.user!.id;
-
-    // 1. Close all active bank accounts for this user
-    const userBanks = db.bankAccounts.filter(b => isOwner(b.userId, userId) && b.isActive !== false && b.status !== 'Closed');
-    for (const bank of userBanks) {
-      bank.isActive = false;
-      bank.status = 'Closed';
-    }
-
-    // 2. Close all active credit cards for this user
-    const userCards = db.creditCards.filter(c => isOwner(c.userId, userId) && c.isActive !== false && c.status !== 'Closed');
-    for (const card of userCards) {
-      card.isActive = false;
-      card.status = 'Closed';
-    }
-
-    saveDatabase();
-
-    // 3. Update MongoDB Atlas
-    const status = getMongoStatus();
-    if (status.connected) {
-      const ownerFilter = getOwnerFilter(userId);
-      await BankAccountModel.updateMany(
-        { userId: ownerFilter, isActive: { $ne: false }, status: { $ne: 'Closed' } },
-        { $set: { isActive: false, status: 'Closed' } }
-      );
-      await CreditCardModel.updateMany(
-        { userId: ownerFilter, isActive: { $ne: false }, status: { $ne: 'Closed' } },
-        { $set: { isActive: false, status: 'Closed' } }
-      );
-    }
-
-    res.json({
-      success: true,
-      message: `Reset complete: Closed ${userBanks.length} bank account(s) and ${userCards.length} credit card(s). Historical transactions and all other records have been preserved.`,
-      closedAccountsCount: userBanks.length,
-      closedCardsCount: userCards.length,
-      closedBankCount: userBanks.length,
-      closedCardCount: userCards.length
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Reset financial setup failed' });
-  }
+  });
 });
 
 router.post('/settings/reset-bank-card-setup', authenticate, async (req: AuthRequest, res: Response) => {
@@ -1043,297 +1704,279 @@ router.post('/settings/reset-bank-card-setup', authenticate, async (req: AuthReq
 // ================= CASH WALLET ================= //
 
 router.get('/cash', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  let wallet = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-
-  // If MongoDB is connected, verify/hydrate directly from MongoDB Atlas
-  const status = getMongoStatus();
-  if (status.connected) {
-    try {
-      const atlasWallet = await CashWalletModel.findOne({ userId: getOwnerFilter(req.user!.id) }).lean();
-      if (atlasWallet) {
-        const { _id, __v, ...cleanWallet } = atlasWallet as any;
-        wallet = cleanWallet;
-        const idx = db.cashWallets.findIndex(w => isOwner(w.userId, req.user!.id));
-        if (idx >= 0) db.cashWallets[idx] = cleanWallet;
-        else db.cashWallets.push(cleanWallet);
-        saveDatabase();
-      }
-    } catch (err) {
-      console.warn('Atlas cash wallet query error:', err);
-    }
+  try {
+    const wallet = await getOrCreateCashWalletForUser(req.user!.id);
+    return res.json(wallet);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load cash wallet');
   }
-
-  if (!wallet) {
-    // Only if no wallet exists anywhere: create with ZERO balance (NEVER ₹4,500)
-    wallet = {
-      id: `cash-${Date.now()}`,
-      userId: req.user!.id,
-      balanceInPaise: 0,
-      notes: 'Physical cash on hand',
-      updatedAt: new Date().toISOString()
-    };
-    db.cashWallets.push(wallet);
-    saveDatabase();
-    await persistCashWallet(wallet);
-  }
-  res.json(wallet);
 });
 
 router.post('/cash/adjust', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const { newBalanceInPaise, reason } = req.body;
-  const parsedAmt = Number(newBalanceInPaise);
-  if (isNaN(parsedAmt) || parsedAmt < 0) {
-    return res.status(400).json({ error: 'Valid non-negative balance in paise is required' });
-  }
-
-  let wallet = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-  if (!wallet) {
-    wallet = {
-      id: `cash-${Date.now()}`,
-      userId: req.user!.id,
-      balanceInPaise: 0,
-      notes: 'Physical cash on hand',
-      updatedAt: new Date().toISOString()
-    };
-    db.cashWallets.push(wallet);
-  }
-
-  wallet.balanceInPaise = Math.round(parsedAmt);
-  wallet.notes = reason || 'Manual balance adjustment';
-  wallet.updatedAt = new Date().toISOString();
-  saveDatabase();
-  await persistCashWallet(wallet);
-  res.json(wallet);
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { newBalanceInPaise, reason } = req.body || {};
+      const balCheck = parseStrictIntegerInPaise(newBalanceInPaise, {
+        allowZero: true,
+        fieldName: 'newBalanceInPaise',
+      });
+      if (!balCheck.ok) {
+        return res.status(400).json({ error: 'Valid non-negative integer balance in paise is required' });
+      }
+      const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : 'Manual balance adjustment';
+      const wallet = await adjustCashWalletForUser(req.user!.id, balCheck.value, cleanReason);
+      return res.json(wallet);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to adjust cash balance');
+    }
+  });
 });
 
 // ================= CREDIT CARDS ================= //
 
-router.get('/credit-cards', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const cards = db.creditCards.filter(c => isOwner(c.userId, req.user!.id));
-  res.json(cards);
+router.get('/credit-cards', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const cards = await queryCreditCards(req.user!.id);
+    return res.json(cards);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load credit cards');
+  }
 });
 
 router.post('/credit-cards', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const { cardName, bankName, cardNickname, lastFourDigits, creditLimitInPaise, statementDay, dueDay, billingCycle, notes } = req.body;
+  try {
+    const { cardName, bankName, cardNickname, lastFourDigits, creditLimitInPaise, statementDay, dueDay, billingCycle, notes } = req.body || {};
 
-  if (!cardName || !bankName || !creditLimitInPaise) {
-    return res.status(400).json({ error: 'Card name, bank name, and credit limit are required' });
+    if (!cardName || typeof cardName !== 'string' || !cardName.trim() || !bankName || typeof bankName !== 'string' || !bankName.trim()) {
+      return res.status(400).json({ error: 'Card name, bank name, and credit limit are required' });
+    }
+
+    const limitCheck = parseStrictIntegerInPaise(creditLimitInPaise, {
+      allowZero: false,
+      fieldName: 'creditLimitInPaise',
+    });
+    if (!limitCheck.ok) {
+      return res.status(400).json({ error: limitCheck.error });
+    }
+
+    let validStatementDay = 15;
+    if (statementDay !== undefined) {
+      const stmtCheck = parseStrictIntegerInPaise(statementDay, { allowZero: false, fieldName: 'statementDay' });
+      if (!stmtCheck.ok || stmtCheck.value < 1 || stmtCheck.value > 31) {
+        return res.status(400).json({ error: 'statementDay must be an integer between 1 and 31.' });
+      }
+      validStatementDay = stmtCheck.value;
+    }
+
+    let validDueDay = 5;
+    if (dueDay !== undefined) {
+      const dueCheck = parseStrictIntegerInPaise(dueDay, { allowZero: false, fieldName: 'dueDay' });
+      if (!dueCheck.ok || dueCheck.value < 1 || dueCheck.value > 31) {
+        return res.status(400).json({ error: 'dueDay must be an integer between 1 and 31.' });
+      }
+      validDueDay = dueCheck.value;
+    }
+
+    const cleanCardName = cardName.trim();
+    const cleanBankName = bankName.trim();
+    const newCard = {
+      id: generateSecureId('cc'),
+      userId: req.user!.id,
+      cardName: cleanCardName,
+      bankName: cleanBankName,
+      cardNickname: typeof cardNickname === 'string' && cardNickname.trim() ? cardNickname.trim() : cleanCardName,
+      lastFourDigits: (typeof lastFourDigits === 'string' ? lastFourDigits : '0000').slice(-4),
+      creditLimitInPaise: limitCheck.value,
+      outstandingBalanceInPaise: 0,
+      availableCreditInPaise: limitCheck.value,
+      statementDay: validStatementDay,
+      dueDay: validDueDay,
+      billingCycle: typeof billingCycle === 'string' && billingCycle.trim() ? billingCycle.trim() : 'Monthly',
+      notes: typeof notes === 'string' ? notes : undefined,
+      isActive: true,
+      status: 'Active' as const
+    };
+
+    await persistCreditCard(newCard);
+    return res.status(201).json(newCard);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to create credit card');
   }
-
-  const newCard = {
-    id: `cc-${Date.now()}`,
-    userId: req.user!.id,
-    cardName,
-    bankName,
-    cardNickname: cardNickname || cardName,
-    lastFourDigits: (lastFourDigits || '0000').slice(-4),
-    creditLimitInPaise: Number(creditLimitInPaise),
-    outstandingBalanceInPaise: 0,
-    availableCreditInPaise: Number(creditLimitInPaise),
-    statementDay: statementDay || 15,
-    dueDay: dueDay || 5,
-    billingCycle: billingCycle || 'Monthly',
-    notes,
-    isActive: true,
-    status: 'Active' as const
-  };
-
-  db.creditCards.push(newCard);
-  saveDatabase();
-  await persistCreditCard(newCard);
-  res.status(201).json(newCard);
 });
 
 router.put('/credit-cards/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const card = db.creditCards.find(c => c.id === req.params.id && isOwner(c.userId, req.user!.id));
-  if (!card) return res.status(404).json({ error: 'Credit card not found or unauthorized' });
-
-  const { cardName, bankName, cardNickname, notes, isActive, status, creditLimitInPaise } = req.body;
-  if (cardName) card.cardName = cardName.trim();
-  if (bankName) card.bankName = bankName.trim();
-  if (cardNickname) card.cardNickname = cardNickname.trim();
-  if (notes !== undefined) card.notes = notes;
-  if (isActive !== undefined) card.isActive = isActive;
-  if (status !== undefined) card.status = status;
-  else if (isActive === false) card.status = 'Closed';
-  else if (isActive === true) card.status = 'Active';
-
-  if (creditLimitInPaise !== undefined) {
-    const numLimit = Math.round(Number(creditLimitInPaise));
-    if (isNaN(numLimit) || numLimit <= 0) {
-      return res.status(400).json({ error: 'Credit limit must be a positive monetary value greater than zero' });
+  try {
+    const { cardName, bankName, cardNickname, notes, isActive, status, creditLimitInPaise } = req.body || {};
+    if (isActive !== undefined && typeof isActive !== 'boolean') {
+      return res.status(400).json({ error: 'isActive must be a boolean.' });
     }
-    if (numLimit < card.outstandingBalanceInPaise) {
-      const outstandingRupees = (card.outstandingBalanceInPaise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-      return res.status(400).json({
-        error: `Credit limit cannot be less than current outstanding debt of ${outstandingRupees}`
+    if (status !== undefined && status !== 'Active' && status !== 'Closed') {
+      return res.status(400).json({ error: 'status must be Active or Closed.' });
+    }
+    let validatedLimit: number | undefined;
+    if (creditLimitInPaise !== undefined) {
+      const limitCheck = parseStrictIntegerInPaise(creditLimitInPaise, {
+        allowZero: false,
+        fieldName: 'creditLimitInPaise',
       });
+      if (!limitCheck.ok) {
+        return res.status(400).json({ error: 'Credit limit must be a positive integer greater than zero' });
+      }
+      validatedLimit = limitCheck.value;
     }
-    card.creditLimitInPaise = numLimit;
-    card.availableCreditInPaise = numLimit - card.outstandingBalanceInPaise;
-  }
 
-  saveDatabase();
-  await persistCreditCard(card);
-  res.json(card);
+    const card = await updateCreditCardForUser(req.params.id, req.user!.id, (c) => {
+      if (typeof cardName === 'string' && cardName.trim()) c.cardName = cardName.trim();
+      if (typeof bankName === 'string' && bankName.trim()) c.bankName = bankName.trim();
+      if (typeof cardNickname === 'string' && cardNickname.trim()) c.cardNickname = cardNickname.trim();
+      if (notes !== undefined) c.notes = typeof notes === 'string' ? notes : undefined;
+      if (isActive !== undefined) c.isActive = isActive;
+      if (status !== undefined) c.status = status;
+      else if (isActive === false) c.status = 'Closed';
+      else if (isActive === true) c.status = 'Active';
+
+      if (validatedLimit !== undefined) {
+        if (validatedLimit < c.outstandingBalanceInPaise) {
+          const outstandingRupees = (c.outstandingBalanceInPaise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+          throw new FinancialValidationError(
+            `Credit limit cannot be less than current outstanding debt of ${outstandingRupees}`,
+            400
+          );
+        }
+        c.creditLimitInPaise = validatedLimit;
+        c.availableCreditInPaise = validatedLimit - c.outstandingBalanceInPaise;
+      }
+    });
+    return res.json(card);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update credit card');
+  }
 });
 
 // Dedicated endpoint for updating credit card limit with safety checks
 router.put('/credit-cards/:id/limit', authenticate, async (req: AuthRequest, res: Response) => {
   try {
-    const db = getDb();
-    const card = db.creditCards.find(c => c.id === req.params.id && isOwner(c.userId, req.user!.id));
-    if (!card) return res.status(404).json({ error: 'Credit card not found or unauthorized' });
-
-    const { creditLimitInPaise } = req.body;
-    if (creditLimitInPaise === undefined || creditLimitInPaise === null) {
-      return res.status(400).json({ error: 'Credit limit is required' });
+    const { creditLimitInPaise } = req.body || {};
+    const limitCheck = parseStrictIntegerInPaise(creditLimitInPaise, {
+      allowZero: false,
+      fieldName: 'creditLimitInPaise',
+    });
+    if (!limitCheck.ok) {
+      return res.status(400).json({ error: 'Credit limit must be a positive integer greater than zero' });
     }
+    const numLimit = limitCheck.value;
 
-    const numLimit = Math.round(Number(creditLimitInPaise));
-    if (isNaN(numLimit) || numLimit <= 0) {
-      return res.status(400).json({ error: 'Credit limit must be a positive monetary value greater than zero' });
-    }
-
-    // Safety check: Cannot reduce limit below current outstanding debt
-    if (numLimit < card.outstandingBalanceInPaise) {
-      const outstandingRupees = (card.outstandingBalanceInPaise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-      const newLimitRupees = (numLimit / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-      return res.status(400).json({
-        error: `Cannot reduce credit limit to ${newLimitRupees}. The new limit cannot be lower than the current outstanding balance of ${outstandingRupees}.`
-      });
-    }
-
-    // Atomically update limit and available credit
-    card.creditLimitInPaise = numLimit;
-    card.availableCreditInPaise = numLimit - card.outstandingBalanceInPaise;
-
-    saveDatabase();
-    await persistCreditCard(card);
+    const card = await updateCreditCardForUser(req.params.id, req.user!.id, (c) => {
+      if (numLimit < c.outstandingBalanceInPaise) {
+        const outstandingRupees = (c.outstandingBalanceInPaise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+        const newLimitRupees = (numLimit / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+        throw new FinancialValidationError(
+          `Cannot reduce credit limit to ${newLimitRupees}. The new limit cannot be lower than the current outstanding balance of ${outstandingRupees}.`,
+          400
+        );
+      }
+      c.creditLimitInPaise = numLimit;
+      c.availableCreditInPaise = numLimit - c.outstandingBalanceInPaise;
+    });
 
     return res.json(card);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to update credit limit' });
+    return sendFinancialError(res, err, 'Failed to update credit limit');
   }
 });
 
 router.delete('/credit-cards/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const card = db.creditCards.find(c => c.id === req.params.id && isOwner(c.userId, req.user!.id));
-  if (!card) return res.status(404).json({ error: 'Credit card not found' });
-  
-  // Soft close to protect historical transactions and any unpaid balance
-  card.isActive = false;
-  card.status = 'Closed';
-  saveDatabase();
-  await persistCreditCard(card);
-  res.json({ message: 'Credit card closed successfully without removing transaction or bill history', card });
+  try {
+    const card = await updateCreditCardForUser(req.params.id, req.user!.id, (c) => {
+      c.isActive = false;
+      c.status = 'Closed';
+    });
+    return res.json({ message: 'Credit card closed successfully without removing transaction or bill history', card });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to close credit card');
+  }
 });
 
 router.post('/credit-cards/:id/close', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const card = db.creditCards.find(c => c.id === req.params.id && isOwner(c.userId, req.user!.id));
-  if (!card) return res.status(404).json({ error: 'Credit card not found' });
-
-  card.isActive = false;
-  card.status = 'Closed';
-  saveDatabase();
-  await persistCreditCard(card);
-  res.json({ message: 'Credit card closed successfully', card });
+  try {
+    const card = await updateCreditCardForUser(req.params.id, req.user!.id, (c) => {
+      c.isActive = false;
+      c.status = 'Closed';
+    });
+    return res.json({ message: 'Credit card closed successfully', card });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to close credit card');
+  }
 });
 
 router.post('/credit-cards/:id/reopen', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const card = db.creditCards.find(c => c.id === req.params.id && isOwner(c.userId, req.user!.id));
-  if (!card) return res.status(404).json({ error: 'Credit card not found' });
-
-  card.isActive = true;
-  card.status = 'Active';
-  saveDatabase();
-  await persistCreditCard(card);
-  res.json({ message: 'Credit card reopened successfully', card });
+  try {
+    const card = await updateCreditCardForUser(req.params.id, req.user!.id, (c) => {
+      c.isActive = true;
+      c.status = 'Active';
+    });
+    return res.json({ message: 'Credit card reopened successfully', card });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to reopen credit card');
+  }
 });
 
 router.post('/credit-cards/pay-bill', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const { creditCardId, sourceAccountId, paymentAmountInPaise, notes } = req.body;
-    if (!creditCardId || !sourceAccountId || !paymentAmountInPaise) {
-      return res.status(400).json({ error: 'Card, bank account, and payment amount are required' });
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { creditCardId, sourceAccountId, paymentAmountInPaise, notes, idempotencyKey } = req.body || {};
+      if (!creditCardId || typeof creditCardId !== 'string' || !sourceAccountId || typeof sourceAccountId !== 'string') {
+        return res.status(400).json({ error: 'Card, bank account, and payment amount are required' });
+      }
+      const amtCheck = parseStrictIntegerInPaise(paymentAmountInPaise, {
+        allowZero: false,
+        fieldName: 'paymentAmountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+
+      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const result = await payCreditCardBillAtomic(req.user!.id, {
+        creditCardId,
+        sourceAccountId,
+        paymentAmountInPaise: amtCheck.value,
+        notes: typeof notes === 'string' ? notes : undefined,
+        idempotencyKey: cleanKey
+      });
+
+      return res.json({
+        message: 'Credit card bill paid successfully. Outstanding updated without duplicate expense generation.',
+        transaction: result.transaction,
+        card: result.card,
+        bank: result.bank
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Bill payment failed');
     }
-
-    const db = getDb();
-    const card = db.creditCards.find(c => c.id === creditCardId && isOwner(c.userId, req.user!.id));
-    const bank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-
-    if (!card || !bank) return res.status(404).json({ error: 'Credit card or source bank not found' });
-    if (bank.isActive === false || bank.status === 'Closed') {
-      return res.status(400).json({ error: 'Cannot pay credit card bill using a closed bank account' });
-    }
-    if (bank.balanceInPaise < paymentAmountInPaise) {
-      return res.status(400).json({ error: 'Insufficient bank account balance to complete bill payment' });
-    }
-
-    const tx: ITransaction = {
-      id: `tx-bill-${Date.now()}`,
-      userId: req.user!.id,
-      date: new Date().toISOString(),
-      type: 'credit_card_payment',
-      mainCategory: 'Liability Settlement',
-      subCategory: 'Credit Card Bill Payment',
-      amountInPaise: Number(paymentAmountInPaise),
-      paymentMethod: 'Bank Account',
-      sourceAccountId,
-      creditCardId,
-      description: `Bill Payment for ${card.cardName}`,
-      notes: notes || 'Settlement of outstanding balance',
-      status: 'Completed',
-      createdAt: new Date().toISOString()
-    };
-
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    saveDatabase();
-
-    await persistTransaction(tx);
-    await persistCreditCard(card);
-    await persistBankAccount(bank);
-
-    res.json({
-      message: 'Credit card bill paid successfully. Outstanding updated without duplicate expense generation.',
-      transaction: tx,
-      card,
-      bank
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Bill payment failed' });
-  }
+  });
 });
 
 // ================= TRANSFERS (CASH TO BANK & BANK TO BANK) ================= //
 
-router.get('/transfers', authenticate, (req: AuthRequest, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const db = getDb();
-  const transfers = deduplicateTransactions(
-    db.transactions.filter(
-      t =>
-        isOwner(t.userId, req.user!.id) &&
-        isActiveTransaction(t as any) &&
-        (t.type === 'transfer' || t.type === 'cash_deposit')
-    )
-  ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-  res.json(transfers);
+router.get('/transfers', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const rawTransfers = await queryTransactions(req.user!.id, {
+      activeOnly: true,
+      types: ['transfer', 'cash_deposit']
+    });
+    const transfers = deduplicateTransactions(rawTransfers).sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+    );
+    return res.json(transfers);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to fetch transfers');
+  }
 });
 
 router.post('/transfers', authenticate, async (req: AuthRequest, res: Response) => {
   return withUserLock(req.user!.id, async () => {
-    const db = getDb();
     try {
       const {
         transferType,
@@ -1350,533 +1993,274 @@ router.post('/transfers', authenticate, async (req: AuthRequest, res: Response) 
         return res.status(400).json({ error: 'Invalid transferType. Must be cash_to_bank or bank_to_bank.' });
       }
 
-      const numAmount = Math.round(Number(amountInPaise));
-      if (!Number.isFinite(numAmount) || numAmount <= 0) {
-        return res.status(400).json({ error: 'Valid positive transfer amount is required.' });
+      const amtCheck = parseStrictIntegerInPaise(amountInPaise, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: 'Valid positive integer transfer amount is required.' });
       }
-
-      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
-      if (cleanKey) {
-        const dupMem = db.transactions.find(
-          t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any) && t.idempotencyKey === cleanKey
-        );
-        if (dupMem) {
-          return res.status(409).json({
-            error: 'Duplicate transfer prevented. This transfer was already processed.',
-            transaction: dupMem
-          });
-        }
-        if (getMongoStatus().connected) {
-          const dupAtlas = await TransactionModel.findOne({
-            userId: getOwnerFilter(req.user!.id),
-            idempotencyKey: cleanKey,
-            isDeleted: { $ne: true }
-          }).lean();
-          if (dupAtlas) {
-            return res.status(409).json({
-              error: 'Duplicate transfer prevented. This transfer was already processed.'
-            });
-          }
-        }
-      }
+      const numAmount = amtCheck.value;
 
       if (!destinationAccountId || typeof destinationAccountId !== 'string') {
         return res.status(400).json({ error: 'Destination bank account is required.' });
       }
 
-      const destBank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-      if (!destBank) {
-        return res.status(404).json({ error: 'Destination bank account not found or unauthorized.' });
+      if (transferType === 'bank_to_bank') {
+        if (!sourceAccountId || typeof sourceAccountId !== 'string') {
+          return res.status(400).json({ error: 'Source bank account is required.' });
+        }
+        if (sourceAccountId === destinationAccountId) {
+          return res.status(400).json({ error: 'Source and destination bank accounts must be different.' });
+        }
       }
-      if (destBank.isActive === false || destBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot transfer funds into a closed bank account.' });
-      }
+
+      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const result = await recordTransferAtomic(req.user!.id, {
+        transferType,
+        sourceAccountId,
+        destinationAccountId,
+        amountInPaise: numAmount,
+        description: description ? String(description) : undefined,
+        notes: notes ? String(notes) : undefined,
+        dateIso: normalizeTransactionDate(date),
+        idempotencyKey: cleanKey
+      });
 
       if (transferType === 'cash_to_bank') {
-        const cashWallet = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-        const availableCash = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
-        if (!cashWallet || availableCash < numAmount) {
-          const availFormatted = (availableCash / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-          return res.status(400).json({
-            error: `Insufficient Cash in Hand balance. Available: ${availFormatted}`
-          });
-        }
-
-        const prevCashBalance = cashWallet.balanceInPaise;
-        const prevCashUpdatedAt = cashWallet.updatedAt;
-        const prevDestBalance = destBank.balanceInPaise;
-
-        const tx: ITransaction = {
-          id: `tx-c2b-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-          userId: req.user!.id,
-          date: normalizeTransactionDate(date),
-          type: 'cash_deposit',
-          mainCategory: 'Transfer',
-          subCategory: 'Cash to Bank Transfer',
-          amountInPaise: numAmount,
-          paymentMethod: 'Cash',
-          destinationAccountId: destBank.id,
-          description: (description && String(description).trim()) || `Cash to ${destBank.bankName}`,
-          notes: notes ? String(notes).trim() : undefined,
-          status: 'Completed',
-          idempotencyKey: cleanKey,
-          createdAt: new Date().toISOString()
-        };
-
-        try {
-          LedgerService.applyTransaction(tx);
-          db.transactions.unshift(tx);
-          saveDatabase();
-
-          await Promise.all([
-            persistTransaction(tx),
-            persistCashWallet(cashWallet),
-            persistBankAccount(destBank)
-          ]);
-
-          return res.status(201).json({
-            message: 'Cash transferred to bank account successfully.',
-            transaction: tx,
-            cash: cashWallet,
-            destinationAccount: destBank
-          });
-        } catch (persistErr: any) {
-          cashWallet.balanceInPaise = prevCashBalance;
-          cashWallet.updatedAt = prevCashUpdatedAt;
-          destBank.balanceInPaise = prevDestBalance;
-          db.transactions = db.transactions.filter(t => t.id !== tx.id);
-          saveDatabase();
-          throw persistErr;
-        }
-      }
-
-      // bank_to_bank
-      if (!sourceAccountId || typeof sourceAccountId !== 'string') {
-        return res.status(400).json({ error: 'Source bank account is required.' });
-      }
-      if (sourceAccountId === destinationAccountId) {
-        return res.status(400).json({ error: 'Source and destination bank accounts must be different.' });
-      }
-      const srcBank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-      if (!srcBank) {
-        return res.status(404).json({ error: 'Source bank account not found or unauthorized.' });
-      }
-      if (srcBank.isActive === false || srcBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot transfer funds from a closed bank account.' });
-      }
-
-      const prevSrcBalance = srcBank.balanceInPaise;
-      const prevDestBalance = destBank.balanceInPaise;
-
-      const tx: ITransaction = {
-        id: `tx-b2b-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-        userId: req.user!.id,
-        date: normalizeTransactionDate(date),
-        type: 'transfer',
-        mainCategory: 'Transfer',
-        subCategory: 'Bank to Bank Transfer',
-        amountInPaise: numAmount,
-        paymentMethod: 'Bank Account',
-        sourceAccountId: srcBank.id,
-        destinationAccountId: destBank.id,
-        description: (description && String(description).trim()) || `${srcBank.bankName} to ${destBank.bankName}`,
-        notes: notes ? String(notes).trim() : undefined,
-        status: 'Completed',
-        idempotencyKey: cleanKey,
-        createdAt: new Date().toISOString()
-      };
-
-      try {
-        LedgerService.applyTransaction(tx);
-        db.transactions.unshift(tx);
-        saveDatabase();
-
-        await Promise.all([
-          persistTransaction(tx),
-          persistBankAccount(srcBank),
-          persistBankAccount(destBank)
-        ]);
-
         return res.status(201).json({
-          message: 'Bank to bank transfer completed successfully.',
-          transaction: tx,
-          sourceAccount: srcBank,
-          destinationAccount: destBank
+          message: 'Cash transferred to bank account successfully.',
+          transaction: result.transaction,
+          cash: result.cash,
+          destinationAccount: result.destinationAccount
         });
-      } catch (persistErr: any) {
-        srcBank.balanceInPaise = prevSrcBalance;
-        destBank.balanceInPaise = prevDestBalance;
-        db.transactions = db.transactions.filter(t => t.id !== tx.id);
-        saveDatabase();
-        throw persistErr;
       }
+
+      return res.status(201).json({
+        message: 'Bank to bank transfer completed successfully.',
+        transaction: result.transaction,
+        sourceAccount: result.sourceAccount,
+        destinationAccount: result.destinationAccount
+      });
     } catch (err: any) {
-      return res.status(400).json({ error: err.message || 'Transfer failed' });
+      return sendFinancialError(res, err, 'Transfer failed', 400);
     }
   });
 });
 
 // ================= TRANSACTIONS (CRUD & LEDGER) ================= //
 
-router.get('/transactions', authenticate, (req: AuthRequest, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const db = getDb();
-  let txs = deduplicateTransactions(
-    db.transactions.filter(t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any))
-  );
+router.get('/transactions', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    let txs = deduplicateTransactions(await queryTransactions(req.user!.id, { activeOnly: true }));
 
-  const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
+    const { search, category, paymentMethod, type, startDate, endDate, month, year } = req.query;
 
-  if (month && typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
-    const parsed = parseMonthYear(month.trim());
-    const bounds = getMonthBounds(parsed.year, parsed.month);
-    txs = txs.filter(t => isDateInRange(t.date, bounds.startDate, bounds.endDate));
-  } else if (year && /^\d{4}$/.test(String(year).trim())) {
-    const yBounds = getYearBounds(parseInt(String(year).trim(), 10));
-    txs = txs.filter(t => isDateInRange(t.date, yBounds.startDate, yBounds.endDate));
-  }
+    if (month && typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())) {
+      const parsed = parseMonthYear(month.trim());
+      const bounds = getMonthBounds(parsed.year, parsed.month);
+      txs = txs.filter(t => isDateInRange(t.date, bounds.startDate, bounds.endDate));
+    } else if (year && /^\d{4}$/.test(String(year).trim())) {
+      const yBounds = getYearBounds(parseInt(String(year).trim(), 10));
+      txs = txs.filter(t => isDateInRange(t.date, yBounds.startDate, yBounds.endDate));
+    }
 
-  if (search) {
-    const q = (search as string).toLowerCase();
-    txs = txs.filter(t => (t.description || '').toLowerCase().includes(q) || (t.subCategory || '').toLowerCase().includes(q));
-  }
-  if (category) {
-    txs = txs.filter(t => t.mainCategory === category);
-  }
-  if (paymentMethod) {
-    txs = txs.filter(t => t.paymentMethod === paymentMethod);
-  }
-  if (type) {
-    txs = txs.filter(t => t.type === type);
-  }
-  if (startDate || endDate) {
-    const startCal = startDate ? String(startDate).slice(0, 10) : '1900-01-01';
-    const endCal = endDate ? String(endDate).slice(0, 10) : '2100-12-31';
-    txs = txs.filter(t => isDateInRange(t.date, startCal, endCal));
-  }
+    if (search) {
+      const q = (search as string).toLowerCase();
+      txs = txs.filter(t => (t.description || '').toLowerCase().includes(q) || (t.subCategory || '').toLowerCase().includes(q));
+    }
+    if (category) {
+      txs = txs.filter(t => t.mainCategory === category);
+    }
+    if (paymentMethod) {
+      txs = txs.filter(t => t.paymentMethod === paymentMethod);
+    }
+    if (type) {
+      txs = txs.filter(t => t.type === type);
+    }
+    if (startDate || endDate) {
+      const startCal = startDate ? String(startDate).slice(0, 10) : '1900-01-01';
+      const endCal = endDate ? String(endDate).slice(0, 10) : '2100-12-31';
+      txs = txs.filter(t => isDateInRange(t.date, startCal, endCal));
+    }
 
-  txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  res.json(txs);
+    txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return res.json(txs);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to fetch transactions');
+  }
 });
 
 router.post('/transactions', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const {
-      type,
-      mainCategory,
-      subCategory,
-      customSubCategory,
-      amountInPaise,
-      paymentMethod,
-      sourceAccountId,
-      destinationAccountId,
-      creditCardId,
-      description,
-      notes,
-      date,
-      idempotencyKey
-    } = req.body;
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
+      if (!body) {
+        return res.status(400).json({ error: 'Invalid transaction request payload.' });
+      }
 
-    if (!type || !amountInPaise || !paymentMethod) {
-      return res.status(400).json({ error: 'Type, amount, and payment method are required' });
-    }
+      const {
+        type,
+        mainCategory,
+        subCategory,
+        customSubCategory,
+        amountInPaise,
+        paymentMethod,
+        sourceAccountId,
+        destinationAccountId,
+        creditCardId,
+        description,
+        notes,
+        date,
+        idempotencyKey
+      } = body;
 
-    const numAmount = Math.round(Number(amountInPaise));
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ error: 'Valid positive amount in paise is required' });
-    }
+      if (type === undefined || type === null || paymentMethod === undefined || paymentMethod === null || amountInPaise === undefined || amountInPaise === null) {
+        return res.status(400).json({ error: 'Type, amount, and payment method are required' });
+      }
 
-    const db = getDb();
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
-    if (cleanKey) {
-      const dupMem = db.transactions.find(
-        t => isOwner(t.userId, req.user!.id) && isActiveTransaction(t as any) && t.idempotencyKey === cleanKey
-      );
-      if (dupMem) {
-        return res.status(409).json({ error: 'Duplicate transaction prevented.', transaction: dupMem });
+      const validatedType = parseTransactionType(type);
+      if (!validatedType) {
+        return res.status(400).json({ error: 'Unsupported transaction type.' });
       }
-    }
 
-    let effectiveCreditCardId: string | undefined = undefined;
-    let effectiveSourceAccountId: string | undefined = undefined;
-    let effectiveDestinationAccountId: string | undefined = undefined;
+      const validatedPaymentMethod = parsePaymentMethod(paymentMethod);
+      if (!validatedPaymentMethod) {
+        return res.status(400).json({ error: 'Unsupported payment method.' });
+      }
 
-    // 1. Credit Card Expense Validation
-    if (paymentMethod === 'Credit Card' || type === 'credit_card_expense') {
-      if (!creditCardId || typeof creditCardId !== 'string' || !creditCardId.trim()) {
-        return res.status(400).json({ error: 'Please select a valid credit card' });
+      const amtCheck = parseStrictIntegerInPaise(amountInPaise, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: 'Valid positive integer amount in paise is required' });
       }
-      const card = db.creditCards.find(c => c.id === creditCardId.trim());
-      if (!card) {
-        return res.status(404).json({ error: 'Selected credit card not found' });
-      }
-      if (!isOwner(card.userId, req.user!.id)) {
-        return res.status(403).json({ error: 'Access denied: Credit card belongs to another user' });
-      }
-      if (card.isActive === false || card.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot charge new expenses to a closed or deactivated credit card' });
-      }
-      effectiveCreditCardId = card.id;
-    }
-    // 2. Transfer Validation
-    else if (type === 'transfer') {
-      if (!sourceAccountId || !destinationAccountId || sourceAccountId === destinationAccountId) {
-        return res.status(400).json({ error: 'Select two different accounts for transfer' });
-      }
-      const srcBank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-      const destBank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-      if (!srcBank || !destBank) {
-        return res.status(404).json({ error: 'Bank accounts for transfer not found or unauthorized' });
-      }
-      if (srcBank.isActive === false || srcBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot transfer funds from a closed bank account' });
-      }
-      if (destBank.isActive === false || destBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot transfer funds to a closed bank account' });
-      }
-      effectiveSourceAccountId = srcBank.id;
-      effectiveDestinationAccountId = destBank.id;
-    }
-    // 2b. Cash Deposit (Cash to Bank) Validation
-    else if (type === 'cash_deposit') {
-      if (!destinationAccountId) {
-        return res.status(400).json({ error: 'Destination bank account is required for cash deposit' });
-      }
-      const destBank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-      if (!destBank) {
-        return res.status(404).json({ error: 'Destination bank account not found or unauthorized' });
-      }
-      if (destBank.isActive === false || destBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot deposit cash into a closed bank account' });
-      }
-      const cashWallet = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-      const availableCash = cashWallet ? Number(cashWallet.balanceInPaise) || 0 : 0;
-      if (!cashWallet || availableCash < numAmount) {
-        const availFormatted = (availableCash / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-        return res.status(400).json({
-          error: `Insufficient Cash in Hand balance. Available: ${availFormatted}`
-        });
-      }
-      effectiveDestinationAccountId = destBank.id;
-    }
-    // 3. Bank Account Validation
-    else if (paymentMethod === 'Bank Account') {
-      if (type === 'expense' && !sourceAccountId) {
-        return res.status(400).json({ error: 'Please select a source bank account' });
-      }
-      if (sourceAccountId) {
-        const bank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-        if (!bank) {
-          return res.status(404).json({ error: 'Selected bank account not found or unauthorized' });
-        }
-        if (bank.isActive === false || bank.status === 'Closed') {
-          return res.status(400).json({ error: 'Cannot transact using a closed bank account' });
-        }
-        effectiveSourceAccountId = bank.id;
-      }
-      if (destinationAccountId) {
-        const bank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-        if (!bank) {
-          return res.status(404).json({ error: 'Receiving bank account not found or unauthorized' });
-        }
-        if (bank.isActive === false || bank.status === 'Closed') {
-          return res.status(400).json({ error: 'Cannot deposit funds into a closed bank account' });
-        }
-        effectiveDestinationAccountId = bank.id;
-      }
-    }
-    // 4. Cash Payment
-    else if (paymentMethod === 'Cash') {
-      // Cash payment requires neither bank account nor credit card
-    }
+      const numAmount = amtCheck.value;
 
-    // Ensure investments are strictly categorized as investment asset allocation, never ordinary consumption expenses
-    const resolvedType = mainCategory === 'Investment' 
-      ? 'investment_deposit' 
-      : (paymentMethod === 'Credit Card' ? 'credit_card_expense' : type);
+      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const tx = await createTransactionAtomic(req.user!.id, {
+        type: validatedType,
+        mainCategory: typeof mainCategory === 'string' ? mainCategory : undefined,
+        subCategory: typeof subCategory === 'string' ? subCategory : undefined,
+        customSubCategory: typeof customSubCategory === 'string' ? customSubCategory : undefined,
+        amountInPaise: numAmount,
+        paymentMethod: validatedPaymentMethod,
+        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId : undefined,
+        destinationAccountId: typeof destinationAccountId === 'string' ? destinationAccountId : undefined,
+        creditCardId: typeof creditCardId === 'string' ? creditCardId : undefined,
+        description: typeof description === 'string' ? description : undefined,
+        notes: typeof notes === 'string' ? notes : undefined,
+        dateIso: normalizeTransactionDate(date),
+        idempotencyKey: cleanKey
+      });
 
-    const tx: ITransaction = {
-      id: `tx-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      userId: req.user!.id,
-      date: normalizeTransactionDate(date),
-      type: resolvedType,
-      mainCategory: mainCategory || 'Other',
-      subCategory: customSubCategory || subCategory || 'General',
-      customSubCategory,
-      amountInPaise: numAmount,
-      paymentMethod: paymentMethod === 'Credit Card' ? 'Credit Card' : paymentMethod,
-      sourceAccountId: effectiveSourceAccountId,
-      destinationAccountId: effectiveDestinationAccountId,
-      creditCardId: effectiveCreditCardId,
-      description: description || `${type} transaction`,
-      notes,
-      status: 'Completed',
-      idempotencyKey: cleanKey,
-      createdAt: new Date().toISOString()
-    };
-
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    saveDatabase();
-
-    // Persist to MongoDB Atlas
-    await persistTransaction(tx);
-    if (effectiveCreditCardId) {
-      const card = db.creditCards.find(c => c.id === effectiveCreditCardId);
-      if (card) await persistCreditCard(card);
+      return res.status(201).json(tx);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Transaction recording failed', 400);
     }
-    if (effectiveSourceAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === effectiveSourceAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (effectiveDestinationAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === effectiveDestinationAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (paymentMethod === 'Cash' || type === 'cash_withdrawal' || type === 'cash_deposit' || type === 'emergency_deposit' || type === 'investment_deposit') {
-      const userCash = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-      if (userCash) await persistCashWallet(userCash);
-    }
-
-    return res.status(201).json(tx);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Transaction recording failed' });
-  }
+  });
 });
 
 router.put('/transactions/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const db = getDb();
-    const existingIndex = db.transactions.findIndex(t => t.id === req.params.id && isOwner(t.userId, req.user!.id));
-    if (existingIndex === -1) return res.status(404).json({ error: 'Transaction not found' });
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const allowedPatch: Record<string, string | number | null> = {};
 
-    const existingTx = db.transactions[existingIndex];
+      if (body.type !== undefined) {
+        const validatedType = parseTransactionType(body.type);
+        if (!validatedType) {
+          return res.status(400).json({ error: 'Unsupported transaction type.' });
+        }
+        allowedPatch.type = validatedType;
+      }
 
-    // 1. Reverse previous financial impact completely
-    LedgerService.reverseTransaction(existingTx);
+      if (body.paymentMethod !== undefined) {
+        const validatedPaymentMethod = parsePaymentMethod(body.paymentMethod);
+        if (!validatedPaymentMethod) {
+          return res.status(400).json({ error: 'Unsupported payment method.' });
+        }
+        allowedPatch.paymentMethod = validatedPaymentMethod;
+      }
 
-    // 2. Build updated transaction object
-    const incomingDate = req.body.date !== undefined ? normalizeTransactionDate(req.body.date) : existingTx.date;
-    const nextMainCategory = req.body.mainCategory ?? existingTx.mainCategory;
-    const nextPaymentMethod = req.body.paymentMethod ?? existingTx.paymentMethod;
-    const requestedType = req.body.type ?? existingTx.type;
-    const nextType =
-      nextMainCategory === 'Investment'
-        ? 'investment_deposit'
-        : nextPaymentMethod === 'Credit Card' && requestedType === 'expense'
-        ? 'credit_card_expense'
-        : nextPaymentMethod !== 'Credit Card' && requestedType === 'credit_card_expense'
-        ? 'expense'
-        : requestedType;
+      if (body.amountInPaise !== undefined) {
+        const amtCheck = parseStrictIntegerInPaise(body.amountInPaise, {
+          allowZero: false,
+          fieldName: 'amountInPaise',
+        });
+        if (!amtCheck.ok) {
+          return res.status(400).json({ error: amtCheck.error });
+        }
+        allowedPatch.amountInPaise = amtCheck.value;
+      }
 
-    const updatedTx: ITransaction = {
-      ...existingTx,
-      ...req.body,
-      date: incomingDate,
-      type: nextType,
-      mainCategory: nextMainCategory,
-      paymentMethod: nextPaymentMethod,
-      amountInPaise: req.body.amountInPaise !== undefined ? Math.round(Number(req.body.amountInPaise)) : existingTx.amountInPaise,
-      id: existingTx.id,
-      userId: existingTx.userId
-    };
+      for (const strKey of [
+        'mainCategory',
+        'subCategory',
+        'customSubCategory',
+        'sourceAccountId',
+        'destinationAccountId',
+        'creditCardId',
+        'description',
+        'notes',
+      ] as const) {
+        if (body[strKey] !== undefined) {
+          if (body[strKey] !== null && typeof body[strKey] !== 'string') {
+            return res.status(400).json({ error: `${strKey} must be a string.` });
+          }
+          allowedPatch[strKey] = body[strKey];
+        }
+      }
 
-    // 3. Apply updated financial impact atomically
-    LedgerService.applyTransaction(updatedTx);
-    db.transactions[existingIndex] = updatedTx;
-    saveDatabase();
-
-    await persistTransaction(updatedTx);
-    const affectedCardIds = new Set([existingTx.creditCardId, updatedTx.creditCardId].filter(Boolean) as string[]);
-    for (const cid of affectedCardIds) {
-      const card = db.creditCards.find(c => c.id === cid);
-      if (card) await persistCreditCard(card);
+      const incomingDate = body.date !== undefined ? normalizeTransactionDate(body.date) : undefined;
+      const updatedTx = await updateTransactionAtomic(req.params.id, req.user!.id, allowedPatch, incomingDate);
+      return res.json(updatedTx);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Transaction update failed', 400);
     }
-    const affectedBankIds = new Set([
-      existingTx.sourceAccountId,
-      existingTx.destinationAccountId,
-      updatedTx.sourceAccountId,
-      updatedTx.destinationAccountId
-    ].filter(Boolean) as string[]);
-    for (const bid of affectedBankIds) {
-      const bank = db.bankAccounts.find(b => b.id === bid);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (
-      updatedTx.paymentMethod === 'Cash' || existingTx.paymentMethod === 'Cash' ||
-      updatedTx.type === 'cash_withdrawal' || updatedTx.type === 'cash_deposit' ||
-      existingTx.type === 'cash_withdrawal' || existingTx.type === 'cash_deposit'
-    ) {
-      const userCash = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-      if (userCash) await persistCashWallet(userCash);
-    }
-
-    res.json(updatedTx);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Transaction update failed' });
-  }
+  });
 });
 
 router.delete('/transactions/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const db = getDb();
-    const existingIndex = db.transactions.findIndex(t => t.id === req.params.id && isOwner(t.userId, req.user!.id));
-    if (existingIndex === -1) return res.status(404).json({ error: 'Transaction not found' });
-
-    const existingTx = db.transactions[existingIndex];
-    LedgerService.reverseTransaction(existingTx);
-
-    db.transactions.splice(existingIndex, 1);
-    saveDatabase();
-
-    await deleteTransaction(existingTx.id, req.user!.id);
-    if (existingTx.creditCardId) {
-      const card = db.creditCards.find(c => c.id === existingTx.creditCardId);
-      if (card) await persistCreditCard(card);
+  return withUserLock(req.user!.id, async () => {
+    try {
+      await deleteTransactionAtomic(req.params.id, req.user!.id);
+      return res.json({ message: 'Transaction reversed and deleted successfully' });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Transaction deletion failed', 400);
     }
-    if (existingTx.sourceAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === existingTx.sourceAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (existingTx.destinationAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === existingTx.destinationAccountId);
-      if (bank) await persistBankAccount(bank);
-    }
-    if (existingTx.paymentMethod === 'Cash' || existingTx.type === 'cash_withdrawal' || existingTx.type === 'cash_deposit') {
-      const userCash = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-      if (userCash) await persistCashWallet(userCash);
-    }
-
-    res.json({ message: 'Transaction reversed and deleted successfully' });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Transaction deletion failed' });
-  }
+  });
 });
 
 // CSV Export
-router.get('/transactions/export/csv', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const txs = db.transactions.filter(t => isOwner(t.userId, req.user!.id));
-  txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+router.get('/transactions/export/csv', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const txs = await queryTransactions(req.user!.id, { activeOnly: false });
+    txs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
-  const headers = ['Transaction ID', 'Date', 'Type', 'Main Category', 'Subcategory', 'Amount (INR)', 'Payment Method', 'Description', 'Notes', 'Status'];
-  const rows = txs.map(t => [
-    t.id,
-    new Date(t.date).toISOString().split('T')[0],
-    t.type,
-    t.mainCategory,
-    t.subCategory,
-    (t.amountInPaise / 100).toFixed(2),
-    t.paymentMethod,
-    `"${(t.description || '').replace(/"/g, '""')}"`,
-    `"${(t.notes || '').replace(/"/g, '""')}"`,
-    t.status
-  ]);
+    const headers = ['Transaction ID', 'Date', 'Type', 'Main Category', 'Subcategory', 'Amount (INR)', 'Payment Method', 'Description', 'Notes', 'Status'];
+    const rows = txs.map(t => [
+      t.id,
+      new Date(t.date).toISOString().split('T')[0],
+      t.type,
+      t.mainCategory,
+      t.subCategory,
+      (t.amountInPaise / 100).toFixed(2),
+      t.paymentMethod,
+      `"${(t.description || '').replace(/"/g, '""')}"`,
+      `"${(t.notes || '').replace(/"/g, '""')}"`,
+      t.status
+    ]);
 
-  const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-  res.setHeader('Content-Type', 'text/csv');
-  res.setHeader('Content-Disposition', 'attachment; filename=finpulse_transactions.csv');
-  res.send(csvContent);
+    const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', 'attachment; filename=finpulse_transactions.csv');
+    return res.send(csvContent);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to export transactions CSV');
+  }
 });
 
 // ================= BUDGET ALLOCATION ================= //
@@ -1892,159 +2276,181 @@ router.get('/budget', authenticate, async (req: AuthRequest, res: Response) => {
     );
     return res.json(report);
   } catch (err: any) {
-    console.error('Budget fetch error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to fetch budget allocation' });
+    console.error('Budget fetch error:', sanitizeApplicationLog(err?.message || err));
+    return sendFinancialError(res, err, 'Failed to fetch budget allocation');
   }
 });
 
 router.post('/budget', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const userId = req.user!.id;
-  const now = new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const targetMonthYear = (req.body.monthYear as string) || currentMonthYear;
+  try {
+    const userId = req.user!.id;
+    const now = new Date();
+    const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const rawMonthYear = req.body?.monthYear;
+    if (rawMonthYear !== undefined && (typeof rawMonthYear !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonthYear.trim()))) {
+      return res.status(400).json({ error: 'monthYear must be in YYYY-MM format.' });
+    }
+    const targetMonthYear = typeof rawMonthYear === 'string' && rawMonthYear.trim() ? rawMonthYear.trim() : currentMonthYear;
 
-  const user = db.users.find(u => isOwner(u.id, userId));
-  const userDefaultBudget = user?.monthlyBudgetInPaise || 4000000;
+    const {
+      totalBudgetInPaise,
+      essentialBudgetInPaise,
+      funBudgetInPaise,
+      investmentBudgetInPaise,
+      emergencyBudgetInPaise,
+      savingsBudgetInPaise,
+      carryForwardEnabled
+    } = req.body || {};
 
-  let allocation = db.budgetAllocations.find(b => isOwner(b.userId, userId) && b.monthYear === targetMonthYear);
-  if (!allocation) {
-    allocation = {
-      id: `budget-${userId}-${targetMonthYear}`,
+    let validatedTotal: number | undefined;
+    if (totalBudgetInPaise !== undefined) {
+      const budgetCheck = parseStrictIntegerInPaise(totalBudgetInPaise, {
+        allowZero: false,
+        fieldName: 'totalBudgetInPaise',
+      });
+      if (!budgetCheck.ok) {
+        return res.status(400).json({ error: 'Monthly budget must be a positive integer greater than zero.' });
+      }
+      validatedTotal = budgetCheck.value;
+    }
+
+    const categoryFields: Array<[string, unknown]> = [
+      ['essentialBudgetInPaise', essentialBudgetInPaise],
+      ['funBudgetInPaise', funBudgetInPaise],
+      ['investmentBudgetInPaise', investmentBudgetInPaise],
+      ['emergencyBudgetInPaise', emergencyBudgetInPaise],
+      ['savingsBudgetInPaise', savingsBudgetInPaise],
+    ];
+    const validatedCategories: Partial<Record<
+      'essentialBudgetInPaise' | 'funBudgetInPaise' | 'investmentBudgetInPaise' | 'emergencyBudgetInPaise' | 'savingsBudgetInPaise',
+      number
+    >> = {};
+    for (const [field, rawVal] of categoryFields) {
+      if (rawVal !== undefined) {
+        const check = parseStrictIntegerInPaise(rawVal, { allowZero: true, fieldName: field });
+        if (!check.ok) {
+          return res.status(400).json({ error: check.error });
+        }
+        validatedCategories[field as keyof typeof validatedCategories] = check.value;
+      }
+    }
+
+    if (carryForwardEnabled !== undefined && typeof carryForwardEnabled !== 'boolean') {
+      return res.status(400).json({ error: 'carryForwardEnabled must be a boolean.' });
+    }
+
+    const user = await findUserById(userId);
+    const userDefaultBudget = user?.monthlyBudgetInPaise || 4000000;
+
+    const allocation = await upsertBudgetForUser(
       userId,
-      monthYear: targetMonthYear,
-      totalBudgetInPaise: userDefaultBudget,
-      essentialBudgetInPaise: 0,
-      funBudgetInPaise: 0,
-      investmentBudgetInPaise: 0,
-      emergencyBudgetInPaise: 0,
-      savingsBudgetInPaise: 0,
-      carryForwardEnabled: false
-    };
-    db.budgetAllocations.push(allocation);
+      targetMonthYear,
+      userDefaultBudget,
+      { essential: 0, fun: 0, investment: 0, emergency: 0, savings: 0 },
+      (alloc) => {
+        let updatedTotalBudgetInPaise: number | undefined;
+        if (validatedTotal !== undefined) {
+          alloc.totalBudgetInPaise = validatedTotal;
+          updatedTotalBudgetInPaise = validatedTotal;
+        }
+        if (validatedCategories.essentialBudgetInPaise !== undefined) alloc.essentialBudgetInPaise = validatedCategories.essentialBudgetInPaise;
+        if (validatedCategories.funBudgetInPaise !== undefined) alloc.funBudgetInPaise = validatedCategories.funBudgetInPaise;
+        if (validatedCategories.investmentBudgetInPaise !== undefined) alloc.investmentBudgetInPaise = validatedCategories.investmentBudgetInPaise;
+        if (validatedCategories.emergencyBudgetInPaise !== undefined) alloc.emergencyBudgetInPaise = validatedCategories.emergencyBudgetInPaise;
+        if (validatedCategories.savingsBudgetInPaise !== undefined) alloc.savingsBudgetInPaise = validatedCategories.savingsBudgetInPaise;
+        if (carryForwardEnabled !== undefined) alloc.carryForwardEnabled = carryForwardEnabled;
+        return { updatedTotalBudgetInPaise };
+      }
+    );
+
+    return res.json({ message: 'Budget allocation updated successfully', allocation });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update budget allocation');
   }
-
-  const {
-    totalBudgetInPaise,
-    essentialBudgetInPaise,
-    funBudgetInPaise,
-    investmentBudgetInPaise,
-    emergencyBudgetInPaise,
-    savingsBudgetInPaise,
-    carryForwardEnabled
-  } = req.body;
-
-  if (totalBudgetInPaise !== undefined) {
-    const numBudget = Number(totalBudgetInPaise);
-    if (isNaN(numBudget) || !isFinite(numBudget) || numBudget <= 0) {
-      return res.status(400).json({ error: 'Monthly budget must be a positive number greater than zero.' });
-    }
-    allocation.totalBudgetInPaise = numBudget;
-    if (user) {
-      user.monthlyBudgetInPaise = numBudget;
-      await persistUser(user);
-    }
-  }
-
-  if (essentialBudgetInPaise !== undefined) allocation.essentialBudgetInPaise = Number(essentialBudgetInPaise);
-  if (funBudgetInPaise !== undefined) allocation.funBudgetInPaise = Number(funBudgetInPaise);
-  if (investmentBudgetInPaise !== undefined) allocation.investmentBudgetInPaise = Number(investmentBudgetInPaise);
-  if (emergencyBudgetInPaise !== undefined) allocation.emergencyBudgetInPaise = Number(emergencyBudgetInPaise);
-  if (savingsBudgetInPaise !== undefined) allocation.savingsBudgetInPaise = Number(savingsBudgetInPaise);
-  if (carryForwardEnabled !== undefined) allocation.carryForwardEnabled = carryForwardEnabled;
-
-  saveDatabase();
-  await persistBudgetAllocation(allocation);
-  res.json({ message: 'Budget allocation updated successfully', allocation });
 });
 
 router.post('/budget/total', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const userId = req.user!.id;
-  const now = new Date();
-  const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const targetMonthYear = (req.body.monthYear as string) || currentMonthYear;
+  try {
+    const userId = req.user!.id;
+    const now = new Date();
+    const currentMonthYear = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const rawMonthYear = req.body?.monthYear;
+    if (rawMonthYear !== undefined && (typeof rawMonthYear !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonthYear.trim()))) {
+      return res.status(400).json({ error: 'monthYear must be in YYYY-MM format.' });
+    }
+    const targetMonthYear = typeof rawMonthYear === 'string' && rawMonthYear.trim() ? rawMonthYear.trim() : currentMonthYear;
 
-  const { totalBudgetInPaise } = req.body;
-  const numBudget = Number(totalBudgetInPaise);
-
-  if (typeof totalBudgetInPaise === 'undefined' || isNaN(numBudget) || !isFinite(numBudget) || numBudget <= 0) {
-    return res.status(400).json({
-      error: 'Invalid total monthly budget. Amount must be a positive number greater than zero.'
+    const { totalBudgetInPaise } = req.body || {};
+    const budgetCheck = parseStrictIntegerInPaise(totalBudgetInPaise, {
+      allowZero: false,
+      fieldName: 'totalBudgetInPaise',
     });
-  }
+    if (!budgetCheck.ok) {
+      return res.status(400).json({
+        error: 'Invalid total monthly budget. Amount must be a positive integer greater than zero.'
+      });
+    }
+    const numBudget = budgetCheck.value;
 
-  let allocation = db.budgetAllocations.find(b => isOwner(b.userId, userId) && b.monthYear === targetMonthYear);
-  if (!allocation) {
-    allocation = {
-      id: `budget-${userId}-${targetMonthYear}`,
+    await upsertBudgetForUser(
       userId,
-      monthYear: targetMonthYear,
-      totalBudgetInPaise: numBudget,
-      essentialBudgetInPaise: 1800000,
-      funBudgetInPaise: 400000,
-      investmentBudgetInPaise: 800000,
-      emergencyBudgetInPaise: 500000,
-      savingsBudgetInPaise: 500000,
-      carryForwardEnabled: false
-    };
-    db.budgetAllocations.push(allocation);
-  } else {
-    // PRESERVE the five bucket allocations without resetting or modifying them
-    allocation.totalBudgetInPaise = numBudget;
+      targetMonthYear,
+      numBudget,
+      { essential: 1800000, fun: 400000, investment: 800000, emergency: 500000, savings: 500000 },
+      (alloc) => {
+        alloc.totalBudgetInPaise = numBudget;
+        return { updatedTotalBudgetInPaise: numBudget };
+      }
+    );
+
+    const report = await getBudgetReport(userId, targetMonthYear);
+    return res.json({
+      message: 'Total monthly budget updated successfully',
+      ...report
+    });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update total monthly budget');
   }
-
-  const user = db.users.find(u => isOwner(u.id, userId));
-  if (user) {
-    user.monthlyBudgetInPaise = numBudget;
-    await persistUser(user);
-  }
-
-  saveDatabase();
-  await persistBudgetAllocation(allocation);
-
-  const report = await getBudgetReport(userId, targetMonthYear);
-  return res.json({
-    message: 'Total monthly budget updated successfully',
-    ...report
-  });
 });
 
 // ================= INVESTMENTS & FIXED DEPOSITS ================= //
 
-router.get('/investments', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const investments = db.investments.filter(i => isOwner(i.userId, req.user!.id));
+router.get('/investments', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const investments = await queryInvestments(req.user!.id);
 
-  const totalInvested = investments.reduce((sum, i) => sum + (Number(i.investedAmountInPaise) || 0), 0);
-  const totalCurrent = investments.reduce((sum, i) => sum + (Number(i.currentValueInPaise) || 0), 0);
-  const totalGainLoss = totalCurrent - totalInvested;
-  const returnPercentage = totalInvested > 0 ? Number(((totalGainLoss / totalInvested) * 100).toFixed(2)) : 0;
+    const totalInvested = investments.reduce((sum, i) => sum + (Number(i.investedAmountInPaise) || 0), 0);
+    const totalCurrent = investments.reduce((sum, i) => sum + (Number(i.currentValueInPaise) || 0), 0);
+    const totalGainLoss = totalCurrent - totalInvested;
+    const returnPercentage = totalInvested > 0 ? Number(((totalGainLoss / totalInvested) * 100).toFixed(2)) : 0;
 
-  const enrichedInvestments = investments.map(inv => {
-    const invested = Number(inv.investedAmountInPaise) || 0;
-    const current = Number(inv.currentValueInPaise) || 0;
-    const gainLoss = current - invested;
-    const retPct = invested > 0 ? Number(((gainLoss / invested) * 100).toFixed(2)) : 0;
-    return {
-      ...inv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    };
-  });
+    const enrichedInvestments = investments.map(inv => {
+      const invested = Number(inv.investedAmountInPaise) || 0;
+      const current = Number(inv.currentValueInPaise) || 0;
+      const gainLoss = current - invested;
+      const retPct = invested > 0 ? Number(((gainLoss / invested) * 100).toFixed(2)) : 0;
+      return {
+        ...inv,
+        gainLossInPaise: gainLoss,
+        returnPercentage: retPct
+      };
+    });
 
-  res.json({
-    investments: enrichedInvestments,
-    totalInvestedInPaise: totalInvested,
-    totalCurrentValueInPaise: totalCurrent,
-    totalGainLossInPaise: totalGainLoss,
-    returnPercentage
-  });
+    return res.json({
+      investments: enrichedInvestments,
+      totalInvestedInPaise: totalInvested,
+      totalCurrentValueInPaise: totalCurrent,
+      totalGainLossInPaise: totalGainLoss,
+      returnPercentage
+    });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to fetch investments');
+  }
 });
 
 router.post('/investments', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const db = getDb();
+  return withUserLock(req.user!.id, async () => {
+    try {
     const {
       name,
       type,
@@ -2091,7 +2497,7 @@ router.post('/investments', authenticate, async (req: AuthRequest, res: Response
     }
 
     const newInv: IInvestment = {
-      id: `inv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: generateSecureId('inv'),
       userId: req.user!.id,
       name: name.trim(),
       type,
@@ -2106,37 +2512,7 @@ router.post('/investments', authenticate, async (req: AuthRequest, res: Response
       notes: notes ? String(notes).trim() : undefined
     };
 
-    db.investments.push(newInv);
-
-    // If funded from a bank account, record the asset allocation transaction and deduct bank balance
-    if (sourceAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-      if (!bank) return res.status(404).json({ error: 'Source bank account not found or unauthorized' });
-      if (bank.isActive === false || bank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot fund investment using a closed bank account' });
-      }
-      const tx: ITransaction = {
-        id: `tx-inv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        userId: req.user!.id,
-        date: newInv.investmentDate,
-        type: 'investment_deposit',
-        mainCategory: 'Investment',
-        subCategory: type,
-        amountInPaise: newInv.investedAmountInPaise,
-        paymentMethod: 'Bank Account',
-        sourceAccountId,
-        description: `Investment asset purchase: ${newInv.name}`,
-        status: 'Completed',
-        createdAt: new Date().toISOString()
-      };
-      LedgerService.applyTransaction(tx);
-      db.transactions.unshift(tx);
-      await persistTransaction(tx);
-      await persistBankAccount(bank);
-    }
-
-    saveDatabase();
-    await persistInvestment(newInv);
+    await createInvestmentAtomic(req.user!.id, newInv, sourceAccountId);
 
     const gainLoss = newInv.currentValueInPaise - newInv.investedAmountInPaise;
     const retPct = newInv.investedAmountInPaise > 0
@@ -2149,17 +2525,14 @@ router.post('/investments', authenticate, async (req: AuthRequest, res: Response
       returnPercentage: retPct
     });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to create investment' });
+    return sendFinancialError(res, err, 'Failed to create investment', 400);
   }
+  });
 });
 
 // Full update of an existing investment holding
 router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Response) => {
   try {
-    const db = getDb();
-    const inv = db.investments.find(i => i.id === req.params.id && isOwner(i.userId, req.user!.id));
-    if (!inv) return res.status(404).json({ error: 'Investment not found or unauthorized' });
-
     const {
       name,
       type,
@@ -2174,58 +2547,61 @@ router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Respo
       notes
     } = req.body;
 
-    if (name !== undefined) {
-      if (typeof name !== 'string' || !name.trim()) {
-        return res.status(400).json({ error: 'Asset name cannot be empty' });
+    const inv = await updateInvestmentForUser(req.params.id, req.user!.id, (item) => {
+      if (name !== undefined) {
+        if (typeof name !== 'string' || !name.trim()) {
+          throw new FinancialValidationError('Asset name cannot be empty', 400);
+        }
+        item.name = name.trim();
       }
-      inv.name = name.trim();
-    }
-    if (type !== undefined) {
-      inv.type = type;
-    }
-
-    if (units !== undefined) {
-      inv.units = units !== null && !isNaN(Number(units)) && Number(units) >= 0 ? Number(units) : undefined;
-    }
-    if (buyPriceInPaise !== undefined) {
-      inv.buyPriceInPaise = buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) && Number(buyPriceInPaise) >= 0 ? Math.round(Number(buyPriceInPaise)) : undefined;
-    }
-    if (currentPriceInPaise !== undefined) {
-      inv.currentPriceInPaise = currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) && Number(currentPriceInPaise) >= 0 ? Math.round(Number(currentPriceInPaise)) : undefined;
-    }
-
-    if (investedAmountInPaise !== undefined) {
-      const numInv = Math.round(Number(investedAmountInPaise));
-      if (isNaN(numInv) || numInv < 0) {
-        return res.status(400).json({ error: 'Invested principal must be a non-negative number' });
+      if (type !== undefined) item.type = type;
+      if (units !== undefined) {
+        item.units = units !== null && !isNaN(Number(units)) && Number(units) >= 0 ? Number(units) : undefined;
       }
-      inv.investedAmountInPaise = numInv;
-    } else if ((units !== undefined || buyPriceInPaise !== undefined) && inv.units && inv.buyPriceInPaise) {
-      inv.investedAmountInPaise = Math.round(inv.units * inv.buyPriceInPaise);
-    }
-
-    if (currentValueInPaise !== undefined) {
-      const numCurr = Math.round(Number(currentValueInPaise));
-      if (isNaN(numCurr) || numCurr < 0) {
-        return res.status(400).json({ error: 'Current market value must be a non-negative number' });
+      if (buyPriceInPaise !== undefined) {
+        item.buyPriceInPaise = buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) && Number(buyPriceInPaise) >= 0 ? Math.round(Number(buyPriceInPaise)) : undefined;
       }
-      inv.currentValueInPaise = numCurr;
-      if (inv.units && inv.units > 0) {
-        inv.currentPriceInPaise = Math.round(numCurr / inv.units);
+      if (currentPriceInPaise !== undefined) {
+        item.currentPriceInPaise = currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) && Number(currentPriceInPaise) >= 0 ? Math.round(Number(currentPriceInPaise)) : undefined;
       }
-    } else if ((units !== undefined || currentPriceInPaise !== undefined) && inv.units && inv.currentPriceInPaise) {
-      inv.currentValueInPaise = Math.round(inv.units * inv.currentPriceInPaise);
-    }
 
-    if (investmentDate !== undefined) inv.investmentDate = investmentDate;
-    if (expectedReturnRate !== undefined) {
-      inv.expectedReturnRate = expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : undefined;
-    }
-    if (riskLevel !== undefined) inv.riskLevel = riskLevel;
-    if (notes !== undefined) inv.notes = notes ? String(notes).trim() : undefined;
+      if (investedAmountInPaise !== undefined) {
+        const invCheck = parseStrictIntegerInPaise(investedAmountInPaise, {
+          allowZero: true,
+          fieldName: 'investedAmountInPaise',
+        });
+        if (!invCheck.ok) {
+          throw new FinancialValidationError('Invested principal must be a finite non-negative integer', 400);
+        }
+        item.investedAmountInPaise = invCheck.value;
+      } else if ((units !== undefined || buyPriceInPaise !== undefined) && item.units && item.buyPriceInPaise) {
+        item.investedAmountInPaise = Math.round(item.units * item.buyPriceInPaise);
+      }
 
-    saveDatabase();
-    await persistInvestment(inv);
+      if (currentValueInPaise !== undefined) {
+        const currCheck = parseStrictIntegerInPaise(currentValueInPaise, {
+          allowZero: true,
+          fieldName: 'currentValueInPaise',
+        });
+        if (!currCheck.ok) {
+          throw new FinancialValidationError('Current market value must be a finite non-negative integer', 400);
+        }
+        item.currentValueInPaise = currCheck.value;
+        if (item.units && item.units > 0) {
+          item.currentPriceInPaise = Math.round(currCheck.value / item.units);
+        }
+      } else if ((units !== undefined || currentPriceInPaise !== undefined) && item.units && item.currentPriceInPaise) {
+        item.currentValueInPaise = Math.round(item.units * item.currentPriceInPaise);
+      }
+
+      if (investmentDate !== undefined) item.investmentDate = investmentDate;
+      if (expectedReturnRate !== undefined) {
+        const parsedRate = Number(expectedReturnRate);
+        item.expectedReturnRate = expectedReturnRate !== null && Number.isFinite(parsedRate) ? parsedRate : undefined;
+      }
+      if (riskLevel !== undefined) item.riskLevel = riskLevel;
+      if (notes !== undefined) item.notes = notes ? String(notes).trim() : undefined;
+    });
 
     const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
     const retPct = inv.investedAmountInPaise > 0
@@ -2238,34 +2614,29 @@ router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Respo
       returnPercentage: retPct
     });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to update investment' });
+    return sendFinancialError(res, err, 'Failed to update investment', 400);
   }
 });
 
 // Dedicated endpoint to update current market valuation
 router.put('/investments/:id/valuation', authenticate, async (req: AuthRequest, res: Response) => {
   try {
-    const db = getDb();
-    const inv = db.investments.find(i => i.id === req.params.id && isOwner(i.userId, req.user!.id));
-    if (!inv) return res.status(404).json({ error: 'Investment not found or unauthorized' });
-
-    const { currentValueInPaise } = req.body;
-    if (currentValueInPaise === undefined || currentValueInPaise === null) {
-      return res.status(400).json({ error: 'Current market value is required' });
+    const { currentValueInPaise } = req.body || {};
+    const valCheck = parseStrictIntegerInPaise(currentValueInPaise, {
+      allowZero: true,
+      fieldName: 'currentValueInPaise',
+    });
+    if (!valCheck.ok) {
+      return res.status(400).json({ error: 'Current valuation must be a finite non-negative integer' });
     }
+    const numVal = valCheck.value;
 
-    const numVal = Math.round(Number(currentValueInPaise));
-    if (isNaN(numVal) || numVal < 0) {
-      return res.status(400).json({ error: 'Current valuation must be a non-negative number' });
-    }
-
-    inv.currentValueInPaise = numVal;
-    if (inv.units && inv.units > 0) {
-      inv.currentPriceInPaise = Math.round(numVal / inv.units);
-    }
-
-    saveDatabase();
-    await persistInvestment(inv);
+    const inv = await updateInvestmentForUser(req.params.id, req.user!.id, (item) => {
+      item.currentValueInPaise = numVal;
+      if (item.units && item.units > 0) {
+        item.currentPriceInPaise = Math.round(numVal / item.units);
+      }
+    });
 
     const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
     const retPct = inv.investedAmountInPaise > 0
@@ -2278,36 +2649,33 @@ router.put('/investments/:id/valuation', authenticate, async (req: AuthRequest, 
       returnPercentage: retPct
     });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to update valuation' });
+    return sendFinancialError(res, err, 'Failed to update valuation', 400);
   }
 });
 
 router.delete('/investments/:id', authenticate, async (req: AuthRequest, res: Response) => {
   try {
-    const db = getDb();
-    const idx = db.investments.findIndex(i => i.id === req.params.id && isOwner(i.userId, req.user!.id));
-    if (idx === -1) return res.status(404).json({ error: 'Investment not found or unauthorized' });
-
-    const deletedInv = db.investments.splice(idx, 1)[0];
-    saveDatabase();
-    await deleteInvestment(req.params.id, req.user!.id);
+    const deletedInv = await deleteInvestmentForUser(req.params.id, req.user!.id);
     return res.json({ message: 'Investment asset record removed successfully', id: req.params.id, investment: deletedInv });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to delete investment' });
+    return sendFinancialError(res, err, 'Failed to delete investment');
   }
 });
 
 // Fixed Deposits
-router.get('/fixed-deposits', authenticate, (req: AuthRequest, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const db = getDb();
-  const fds = db.fixedDeposits.filter(f => isOwner(f.userId, req.user!.id));
-  res.json(fds);
+router.get('/fixed-deposits', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const fds = await queryFixedDeposits(req.user!.id);
+    return res.json(fds);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load fixed deposits');
+  }
 });
 
 router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const db = getDb();
+  return withUserLock(req.user!.id, async () => {
+    try {
     const {
       bankName,
       fdName,
@@ -2324,18 +2692,26 @@ router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Respo
       notes
     } = req.body;
 
-    if (!bankName || !fdName || principalInPaise === undefined || interestRate === undefined || !durationMonths) {
+    if (!bankName || typeof bankName !== 'string' || !bankName.trim() || !fdName || typeof fdName !== 'string' || !fdName.trim() || principalInPaise === undefined || interestRate === undefined || durationMonths === undefined) {
       return res.status(400).json({ error: 'Bank, FD name, principal, rate, and duration are required' });
     }
 
-    const principal = Math.round(Number(principalInPaise));
+    const principalCheck = parseStrictIntegerInPaise(principalInPaise, {
+      allowZero: false,
+      fieldName: 'principalInPaise',
+    });
+    if (!principalCheck.ok) {
+      return res.status(400).json({ error: 'Principal amount must be a positive integer greater than zero' });
+    }
+    const principal = principalCheck.value;
     const rate = Number(interestRate);
     const duration = Number(durationMonths);
+    const allowedFreqs = new Set(['Monthly', 'Quarterly', 'Half-Yearly', 'Annually']);
     const freq = (compoundingFrequency || 'Quarterly') as 'Monthly' | 'Quarterly' | 'Half-Yearly' | 'Annually';
-
-    if (!Number.isFinite(principal) || principal <= 0) {
-      return res.status(400).json({ error: 'Principal amount must be greater than zero' });
+    if (!allowedFreqs.has(freq)) {
+      return res.status(400).json({ error: 'Invalid compoundingFrequency.' });
     }
+
     if (!Number.isFinite(rate) || rate < 0) {
       return res.status(400).json({ error: 'Interest rate cannot be negative' });
     }
@@ -2348,24 +2724,18 @@ router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Respo
     let interestEarnedInPaise = formulaInterestPaise;
     let isProfitCustomized = false;
     if (customProfitInPaise !== undefined && customProfitInPaise !== null && customProfitInPaise !== '') {
-      const parsedProfit = Math.round(Number(customProfitInPaise));
-      if (!Number.isFinite(parsedProfit) || parsedProfit < 0) {
+      const profitCheck = parseStrictIntegerInPaise(customProfitInPaise, {
+        allowZero: true,
+        fieldName: 'customProfitInPaise',
+      });
+      if (!profitCheck.ok) {
         return res.status(400).json({ error: 'Expected profit / interest cannot be negative' });
       }
-      interestEarnedInPaise = parsedProfit;
-      isProfitCustomized = parsedProfit !== formulaInterestPaise;
+      interestEarnedInPaise = profitCheck.value;
+      isProfitCustomized = profitCheck.value !== formulaInterestPaise;
     }
 
     const maturityAmountInPaise = principal + interestEarnedInPaise;
-
-    let fundingBank: IBankAccount | undefined;
-    if (sourceAccountId) {
-      fundingBank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-      if (!fundingBank) return res.status(404).json({ error: 'Source bank account not found or unauthorized' });
-      if (fundingBank.isActive === false || fundingBank.status === 'Closed') {
-        return res.status(400).json({ error: 'Cannot create fixed deposit using a closed bank account' });
-      }
-    }
 
     const start = startDate ? new Date(startDate) : new Date();
     if (isNaN(start.getTime())) {
@@ -2376,7 +2746,7 @@ router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Respo
       : addMonthsIso(start, duration);
 
     const newFD: IFixedDeposit = {
-      id: `fd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      id: generateSecureId('fd'),
       userId: req.user!.id,
       bankName: String(bankName).trim(),
       fdName: String(fdName).trim(),
@@ -2398,44 +2768,16 @@ router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Respo
       remindersSent: []
     };
 
-    db.fixedDeposits.push(newFD);
-
-    // If funded from bank account, deduct bank balance
-    if (fundingBank && sourceAccountId) {
-      const tx: ITransaction = {
-        id: `tx-fd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        userId: req.user!.id,
-        date: start.toISOString(),
-        type: 'investment_deposit',
-        mainCategory: 'Investment',
-        subCategory: 'Fixed Deposit',
-        amountInPaise: principal,
-        paymentMethod: 'Bank Account',
-        sourceAccountId,
-        description: `Fixed Deposit creation: ${newFD.fdName}`,
-        status: 'Completed',
-        createdAt: new Date().toISOString()
-      };
-      LedgerService.applyTransaction(tx);
-      db.transactions.unshift(tx);
-      await persistTransaction(tx);
-      await persistBankAccount(fundingBank);
-    }
-
-    saveDatabase();
-    await persistFixedDeposit(newFD);
+    await createFixedDepositAtomic(req.user!.id, newFD, sourceAccountId);
     return res.status(201).json(newFD);
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to create fixed deposit' });
+    return sendFinancialError(res, err, 'Failed to create fixed deposit', 400);
   }
+  });
 });
 
 router.put('/fixed-deposits/:id', authenticate, async (req: AuthRequest, res: Response) => {
   try {
-    const db = getDb();
-    const fd = db.fixedDeposits.find(f => f.id === req.params.id && isOwner(f.userId, req.user!.id));
-    if (!fd) return res.status(404).json({ error: 'Fixed deposit not found or unauthorized' });
-
     const {
       bankName,
       fdName,
@@ -2454,117 +2796,102 @@ router.put('/fixed-deposits/:id', authenticate, async (req: AuthRequest, res: Re
       profitType
     } = req.body;
 
-    if (fd.status === 'Withdrawn' || fd.status === 'Closed') {
-      // Preserve withdrawn FD details; allow updating notes only
-      if (notes !== undefined) {
-        fd.notes = notes ? String(notes).trim() : undefined;
-        saveDatabase();
-        await persistFixedDeposit(fd);
-        return res.json(fd);
+    const fd = await updateFixedDepositForUser(req.params.id, req.user!.id, (item) => {
+      if (item.status === 'Withdrawn' || item.status === 'Closed') {
+        if (notes !== undefined) {
+          item.notes = notes ? String(notes).trim() : undefined;
+          return;
+        }
+        throw new FinancialValidationError('Cannot modify financial terms of a withdrawn Fixed Deposit.', 400);
       }
-      return res.status(400).json({ error: 'Cannot modify financial terms of a withdrawn Fixed Deposit.' });
-    }
 
-    if (bankName !== undefined) {
-      if (!String(bankName).trim()) return res.status(400).json({ error: 'Bank name cannot be empty' });
-      fd.bankName = String(bankName).trim();
-    }
-    if (fdName !== undefined) {
-      if (!String(fdName).trim()) return res.status(400).json({ error: 'FD name cannot be empty' });
-      fd.fdName = String(fdName).trim();
-    }
-
-    let termsChanged = false;
-    if (principalInPaise !== undefined) {
-      const p = Math.round(Number(principalInPaise));
-      if (!Number.isFinite(p) || p <= 0) return res.status(400).json({ error: 'Principal must be greater than zero' });
-      if (p !== fd.principalInPaise) termsChanged = true;
-      fd.principalInPaise = p;
-    }
-    if (interestRate !== undefined) {
-      const r = Number(interestRate);
-      if (!Number.isFinite(r) || r < 0) return res.status(400).json({ error: 'Interest rate cannot be negative' });
-      if (r !== fd.interestRate) termsChanged = true;
-      fd.interestRate = r;
-    }
-    if (compoundingFrequency !== undefined) {
-      if (compoundingFrequency !== fd.compoundingFrequency) termsChanged = true;
-      fd.compoundingFrequency = compoundingFrequency;
-    }
-    if (durationMonths !== undefined) {
-      const d = Number(durationMonths);
-      if (!Number.isFinite(d) || d <= 0) return res.status(400).json({ error: 'Tenure duration must be greater than zero' });
-      if (d !== fd.durationMonths) termsChanged = true;
-      fd.durationMonths = d;
-    }
-
-    if (startDate !== undefined) {
-      const sd = new Date(startDate);
-      if (isNaN(sd.getTime())) return res.status(400).json({ error: 'Invalid start date' });
-      fd.startDate = sd.toISOString();
-    }
-    if (maturityDate !== undefined) {
-      const md = new Date(maturityDate);
-      if (isNaN(md.getTime())) return res.status(400).json({ error: 'Invalid maturity date' });
-      fd.maturityDate = md.toISOString();
-    } else if (startDate !== undefined || durationMonths !== undefined) {
-      fd.maturityDate = addMonthsIso(new Date(fd.startDate), fd.durationMonths);
-    }
-
-    if (autoRenewal !== undefined) fd.autoRenewal = Boolean(autoRenewal);
-    if (notes !== undefined) fd.notes = notes ? String(notes).trim() : undefined;
-    if (status === 'Active' || status === 'Matured') fd.status = status;
-    if (profitType === 'estimated' || profitType === 'actual') fd.profitType = profitType;
-
-    const { interestEarnedPaise: formulaInterestPaise } = LedgerService.calculateFDMaturity(
-      fd.principalInPaise,
-      fd.interestRate,
-      fd.compoundingFrequency,
-      fd.durationMonths
-    );
-    fd.calculatedInterestInPaise = formulaInterestPaise;
-
-    const incomingCustomProfit = customProfitInPaise !== undefined ? customProfitInPaise : expectedProfitInPaise;
-
-    if (resetProfitToFormula === true) {
-      fd.interestEarnedInPaise = formulaInterestPaise;
-      fd.isProfitCustomized = false;
-    } else if (incomingCustomProfit !== undefined && incomingCustomProfit !== null && incomingCustomProfit !== '') {
-      const parsedProfit = Math.round(Number(incomingCustomProfit));
-      if (!Number.isFinite(parsedProfit) || parsedProfit < 0) {
-        return res.status(400).json({ error: 'Expected profit / interest cannot be negative' });
+      if (bankName !== undefined) {
+        if (!String(bankName).trim()) throw new FinancialValidationError('Bank name cannot be empty', 400);
+        item.bankName = String(bankName).trim();
       }
-      fd.interestEarnedInPaise = parsedProfit;
-      fd.isProfitCustomized = parsedProfit !== formulaInterestPaise;
-    } else if (termsChanged && !fd.isProfitCustomized) {
-      fd.interestEarnedInPaise = formulaInterestPaise;
-    }
+      if (fdName !== undefined) {
+        if (!String(fdName).trim()) throw new FinancialValidationError('FD name cannot be empty', 400);
+        item.fdName = String(fdName).trim();
+      }
 
-    fd.maturityAmountInPaise = fd.principalInPaise + fd.interestEarnedInPaise;
+      let termsChanged = false;
+      if (principalInPaise !== undefined) {
+        const p = Math.round(Number(principalInPaise));
+        if (!Number.isFinite(p) || p <= 0) throw new FinancialValidationError('Principal must be greater than zero', 400);
+        if (p !== item.principalInPaise) termsChanged = true;
+        item.principalInPaise = p;
+      }
+      if (interestRate !== undefined) {
+        const r = Number(interestRate);
+        if (!Number.isFinite(r) || r < 0) throw new FinancialValidationError('Interest rate cannot be negative', 400);
+        if (r !== item.interestRate) termsChanged = true;
+        item.interestRate = r;
+      }
+      if (compoundingFrequency !== undefined) {
+        if (compoundingFrequency !== item.compoundingFrequency) termsChanged = true;
+        item.compoundingFrequency = compoundingFrequency;
+      }
+      if (durationMonths !== undefined) {
+        const d = Number(durationMonths);
+        if (!Number.isFinite(d) || d <= 0) throw new FinancialValidationError('Tenure duration must be greater than zero', 400);
+        if (d !== item.durationMonths) termsChanged = true;
+        item.durationMonths = d;
+      }
 
-    saveDatabase();
-    await persistFixedDeposit(fd);
+      if (startDate !== undefined) {
+        const sd = new Date(startDate);
+        if (isNaN(sd.getTime())) throw new FinancialValidationError('Invalid start date', 400);
+        item.startDate = sd.toISOString();
+      }
+      if (maturityDate !== undefined) {
+        const md = new Date(maturityDate);
+        if (isNaN(md.getTime())) throw new FinancialValidationError('Invalid maturity date', 400);
+        item.maturityDate = md.toISOString();
+      } else if (startDate !== undefined || durationMonths !== undefined) {
+        item.maturityDate = addMonthsIso(new Date(item.startDate), item.durationMonths);
+      }
+
+      if (autoRenewal !== undefined) item.autoRenewal = Boolean(autoRenewal);
+      if (notes !== undefined) item.notes = notes ? String(notes).trim() : undefined;
+      if (status === 'Active' || status === 'Matured') item.status = status;
+      if (profitType === 'estimated' || profitType === 'actual') item.profitType = profitType;
+
+      const { interestEarnedPaise: formulaInterestPaise } = LedgerService.calculateFDMaturity(
+        item.principalInPaise,
+        item.interestRate,
+        item.compoundingFrequency,
+        item.durationMonths
+      );
+      item.calculatedInterestInPaise = formulaInterestPaise;
+
+      const incomingCustomProfit = customProfitInPaise !== undefined ? customProfitInPaise : expectedProfitInPaise;
+
+      if (resetProfitToFormula === true) {
+        item.interestEarnedInPaise = formulaInterestPaise;
+        item.isProfitCustomized = false;
+      } else if (incomingCustomProfit !== undefined && incomingCustomProfit !== null && incomingCustomProfit !== '') {
+        const parsedProfit = Math.round(Number(incomingCustomProfit));
+        if (!Number.isFinite(parsedProfit) || parsedProfit < 0) {
+          throw new FinancialValidationError('Expected profit / interest cannot be negative', 400);
+        }
+        item.interestEarnedInPaise = parsedProfit;
+        item.isProfitCustomized = parsedProfit !== formulaInterestPaise;
+      } else if (termsChanged && !item.isProfitCustomized) {
+        item.interestEarnedInPaise = formulaInterestPaise;
+      }
+
+      item.maturityAmountInPaise = item.principalInPaise + item.interestEarnedInPaise;
+    });
+
     return res.json(fd);
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to update fixed deposit' });
+    return sendFinancialError(res, err, 'Failed to update fixed deposit', 400);
   }
 });
 
 router.post('/fixed-deposits/:id/withdraw', authenticate, async (req: AuthRequest, res: Response) => {
   return withUserLock(req.user!.id, async () => {
-    const db = getDb();
     try {
-      const fd = db.fixedDeposits.find(f => f.id === req.params.id && isOwner(f.userId, req.user!.id));
-      if (!fd) {
-        return res.status(404).json({ error: 'Fixed deposit not found or unauthorized' });
-      }
-
-      if (fd.status === 'Withdrawn' || fd.status === 'Closed' || fd.withdrawnAt) {
-        return res.status(409).json({
-          error: 'This Fixed Deposit has already been withdrawn. Multiple withdrawals are not allowed.'
-        });
-      }
-
       const {
         withdrawalType,
         earnedInterestInPaise,
@@ -2599,488 +2926,766 @@ router.post('/fixed-deposits/:id/withdraw', authenticate, async (req: AuthReques
       if (!Number.isFinite(otherCharges) || otherCharges < 0) {
         return res.status(400).json({ error: 'Other charges cannot be negative.' });
       }
-
-      const netWithdrawalAmountInPaise = fd.principalInPaise + earnedInterest - penalty - otherCharges;
-      if (netWithdrawalAmountInPaise <= 0) {
-        return res.status(400).json({ error: 'Net withdrawal amount must be greater than zero after deductions.' });
+      if (destinationType === 'bank' && (!destinationAccountId || typeof destinationAccountId !== 'string')) {
+        return res.status(400).json({ error: 'Destination bank account is required.' });
       }
 
-      let destBank: IBankAccount | undefined;
-      if (destinationType === 'bank') {
-        if (!destinationAccountId || typeof destinationAccountId !== 'string') {
-          return res.status(400).json({ error: 'Destination bank account is required.' });
-        }
-        destBank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-        if (!destBank) {
-          return res.status(404).json({ error: 'Destination bank account not found or unauthorized.' });
-        }
-        if (destBank.isActive === false || destBank.status === 'Closed') {
-          return res.status(400).json({ error: 'Cannot credit FD proceeds into a closed bank account.' });
-        }
-      }
+      const result = await withdrawFixedDepositAtomic(req.params.id, req.user!.id, {
+        withdrawalType,
+        earnedInterest,
+        penalty,
+        otherCharges,
+        chargesType: chargesType === 'bank_confirmed' ? 'bank_confirmed' : 'estimated',
+        profitType: profitType === 'actual' ? 'actual' : (profitType === 'estimated' ? 'estimated' : (withdrawalType === 'maturity' ? 'actual' : 'estimated')),
+        destinationType,
+        destinationAccountId,
+        txDate: normalizeTransactionDate(withdrawalDate),
+        notes: notes ? String(notes) : undefined
+      });
 
-      const txDate = normalizeTransactionDate(withdrawalDate);
-      const breakdownNote = `Principal: ₹${(fd.principalInPaise / 100).toFixed(2)}, Interest: ₹${(earnedInterest / 100).toFixed(2)}, Penalty: ₹${(penalty / 100).toFixed(2)}, Charges: ₹${(otherCharges / 100).toFixed(2)}`;
-      const fullNote = notes && String(notes).trim() ? `${String(notes).trim()} | ${breakdownNote}` : breakdownNote;
-
-      const tx: ITransaction = {
-        id: `tx-fdw-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-        userId: req.user!.id,
-        date: txDate,
-        type: 'fd_withdrawal',
-        mainCategory: 'Investment',
-        subCategory: withdrawalType === 'premature' ? 'FD Premature Withdrawal' : 'FD Maturity Withdrawal',
-        amountInPaise: netWithdrawalAmountInPaise,
-        paymentMethod: destinationType === 'cash' ? 'Cash' : 'Bank Account',
-        destinationAccountId: destinationType === 'bank' ? destBank!.id : undefined,
-        description: `${fd.fdName} (${fd.bankName}) - ${withdrawalType === 'premature' ? 'Premature Withdrawal' : 'Maturity Withdrawal'}`,
-        notes: fullNote,
-        status: 'Completed',
-        metadata: {
-          fdId: fd.id,
-          withdrawalType,
-          principalInPaise: fd.principalInPaise,
-          earnedInterestInPaise: earnedInterest,
-          penaltyInPaise: penalty,
-          otherChargesInPaise: otherCharges,
-          netWithdrawalAmountInPaise,
-          chargesType: chargesType || 'estimated',
-          profitType: profitType || (withdrawalType === 'maturity' ? 'actual' : 'estimated')
-        },
-        createdAt: new Date().toISOString()
-      };
-
-      // Snapshot previous state for rollback safety
-      const prevFD = { ...fd };
-      const existingCash = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-      const prevCashBal = existingCash ? existingCash.balanceInPaise : null;
-      const prevBankBal = destBank ? destBank.balanceInPaise : null;
-
-      try {
-        LedgerService.applyTransaction(tx);
-        db.transactions.unshift(tx);
-
-        // Update FD status & withdrawal audit fields while preserving original FD principal, rate, dates, and expected profit
-        fd.status = 'Withdrawn';
-        fd.withdrawnAt = txDate;
-        fd.withdrawalType = withdrawalType;
-        fd.withdrawalDestinationType = destinationType;
-        fd.withdrawalDestinationAccountId = destinationType === 'bank' ? destBank!.id : undefined;
-        fd.withdrawalTransactionId = tx.id;
-        fd.earnedInterestAtWithdrawalInPaise = earnedInterest;
-        fd.penaltyInPaise = penalty;
-        fd.otherChargesInPaise = otherCharges;
-        fd.netWithdrawalAmountInPaise = netWithdrawalAmountInPaise;
-        fd.chargesType = chargesType === 'bank_confirmed' ? 'bank_confirmed' : 'estimated';
-        fd.withdrawalProfitType = profitType === 'actual' ? 'actual' : (profitType === 'estimated' ? 'estimated' : (withdrawalType === 'maturity' ? 'actual' : 'estimated'));
-        fd.withdrawalNotes = notes ? String(notes).trim() : undefined;
-
-        saveDatabase();
-
-        const updatedCash = db.cashWallets.find(w => isOwner(w.userId, req.user!.id));
-        const persistOps: Promise<any>[] = [persistFixedDeposit(fd), persistTransaction(tx)];
-        if (destinationType === 'bank' && destBank) {
-          persistOps.push(persistBankAccount(destBank));
-        } else if (destinationType === 'cash' && updatedCash) {
-          persistOps.push(persistCashWallet(updatedCash));
-        }
-        await Promise.all(persistOps);
-
-        return res.json({
-          message: `Fixed Deposit withdrawn (${withdrawalType === 'premature' ? 'Premature' : 'At Maturity'}) and proceeds credited.`,
-          fixedDeposit: fd,
-          transaction: tx,
-          bank: destBank || null,
-          cash: updatedCash || null
-        });
-      } catch (persistErr: any) {
-        Object.assign(fd, prevFD);
-        if (destBank && prevBankBal !== null) destBank.balanceInPaise = prevBankBal;
-        if (existingCash && prevCashBal !== null) existingCash.balanceInPaise = prevCashBal;
-        db.transactions = db.transactions.filter(t => t.id !== tx.id);
-        saveDatabase();
-        throw persistErr;
-      }
+      return res.json({
+        message: `Fixed Deposit withdrawn (${withdrawalType === 'premature' ? 'Premature' : 'At Maturity'}) and proceeds credited.`,
+        fixedDeposit: result.fixedDeposit,
+        transaction: result.transaction,
+        bank: result.bank,
+        cash: result.cash
+      });
     } catch (err: any) {
-      return res.status(400).json({ error: err.message || 'Fixed deposit withdrawal failed' });
+      return sendFinancialError(res, err, 'Fixed deposit withdrawal failed', 400);
     }
   });
 });
 
 router.delete('/fixed-deposits/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const idx = db.fixedDeposits.findIndex(f => f.id === req.params.id && isOwner(f.userId, req.user!.id));
-  if (idx === -1) return res.status(404).json({ error: 'Fixed deposit not found' });
-  db.fixedDeposits.splice(idx, 1);
-  saveDatabase();
-  await deleteFixedDeposit(req.params.id, req.user!.id);
-  res.json({ message: 'Fixed deposit removed' });
+  try {
+    await deleteFixedDepositForUser(req.params.id, req.user!.id);
+    return res.json({ message: 'Fixed deposit removed' });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to remove fixed deposit');
+  }
 });
 
 // ================= EMERGENCY FUND ================= //
 
-router.get('/emergency-fund', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  let ef = db.emergencyFunds.find(e => isOwner(e.userId, req.user!.id));
-  if (!ef) {
-    ef = {
-      id: `ef-${Date.now()}`,
-      userId: req.user!.id,
-      targetAmountInPaise: 10000000,
-      currentBalanceInPaise: 0,
-      updatedAt: new Date().toISOString()
-    };
-    db.emergencyFunds.push(ef);
-    saveDatabase();
-    persistEmergencyFund(ef).catch(() => {});
+router.get('/emergency-fund', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const ef = await getOrCreateEmergencyFundForUser(req.user!.id);
+    const remaining = Math.max(0, ef.targetAmountInPaise - ef.currentBalanceInPaise);
+    const progressPercent = ef.targetAmountInPaise > 0 ? Math.min(100, Math.round((ef.currentBalanceInPaise / ef.targetAmountInPaise) * 100)) : 0;
+
+    return res.json({
+      ...ef,
+      remainingAmountInPaise: remaining,
+      progressPercent
+    });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load emergency fund');
   }
-
-  const remaining = Math.max(0, ef.targetAmountInPaise - ef.currentBalanceInPaise);
-  const progressPercent = ef.targetAmountInPaise > 0 ? Math.min(100, Math.round((ef.currentBalanceInPaise / ef.targetAmountInPaise) * 100)) : 0;
-
-  res.json({
-    ...ef,
-    remainingAmountInPaise: remaining,
-    progressPercent
-  });
 });
 
 router.post('/emergency-fund/target', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const { targetAmountInPaise } = req.body;
-  let ef = db.emergencyFunds.find(e => isOwner(e.userId, req.user!.id));
-  if (!ef) {
-    ef = { id: `ef-${Date.now()}`, userId: req.user!.id, targetAmountInPaise: Number(targetAmountInPaise), currentBalanceInPaise: 0, updatedAt: new Date().toISOString() };
-    db.emergencyFunds.push(ef);
-  } else {
-    ef.targetAmountInPaise = Number(targetAmountInPaise);
-    ef.updatedAt = new Date().toISOString();
+  try {
+    const { targetAmountInPaise } = req.body || {};
+    const targetCheck = parseStrictIntegerInPaise(targetAmountInPaise, {
+      allowZero: false,
+      fieldName: 'targetAmountInPaise',
+    });
+    if (!targetCheck.ok) {
+      return res.status(400).json({ error: targetCheck.error });
+    }
+    const ef = await updateEmergencyFundTargetForUser(req.user!.id, targetCheck.value);
+    return res.json(ef);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update emergency fund target');
   }
-  saveDatabase();
-  await persistEmergencyFund(ef);
-  res.json(ef);
 });
 
 router.post('/emergency-fund/deposit', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const { amountInPaise, sourceAccountId, notes } = req.body;
-    if (!amountInPaise || !sourceAccountId) {
-      return res.status(400).json({ error: 'Amount and source bank account required' });
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { amountInPaise, sourceAccountId, notes } = req.body || {};
+      if (!sourceAccountId || typeof sourceAccountId !== 'string') {
+        return res.status(400).json({ error: 'Amount and source bank account required' });
+      }
+      const amtCheck = parseStrictIntegerInPaise(amountInPaise, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+      const result = await depositEmergencyFundAtomic(req.user!.id, {
+        amountInPaise: amtCheck.value,
+        sourceAccountId,
+        notes: typeof notes === 'string' ? notes : undefined
+      });
+      return res.json({ message: 'Emergency fund deposit successful', ef: result.ef, transaction: result.transaction });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Deposit failed', 400);
     }
-
-    const db = getDb();
-    const bank = db.bankAccounts.find(b => b.id === sourceAccountId && isOwner(b.userId, req.user!.id));
-    if (!bank) return res.status(404).json({ error: 'Source bank account not found or unauthorized' });
-    if (bank.isActive === false || bank.status === 'Closed') {
-      return res.status(400).json({ error: 'Cannot deposit into emergency fund using a closed bank account' });
-    }
-
-    const tx: ITransaction = {
-      id: `tx-ef-${Date.now()}`,
-      userId: req.user!.id,
-      date: new Date().toISOString(),
-      type: 'emergency_deposit',
-      mainCategory: 'Emergency Fund',
-      subCategory: 'Emergency Cushion Deposit',
-      amountInPaise: Number(amountInPaise),
-      paymentMethod: 'Bank Account',
-      sourceAccountId,
-      description: 'Transfer to Emergency Fund',
-      notes,
-      status: 'Completed',
-      createdAt: new Date().toISOString()
-    };
-
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    saveDatabase();
-
-    const ef = db.emergencyFunds.find(e => isOwner(e.userId, req.user!.id));
-    await persistTransaction(tx);
-    if (ef) await persistEmergencyFund(ef);
-    await persistBankAccount(bank);
-
-    res.json({ message: 'Emergency fund deposit successful', ef, transaction: tx });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Deposit failed' });
-  }
+  });
 });
 
 router.post('/emergency-fund/withdraw', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const { amountInPaise, destinationAccountId, notes } = req.body;
-    if (!amountInPaise || !destinationAccountId) {
-      return res.status(400).json({ error: 'Amount and receiving account required' });
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { amountInPaise, destinationAccountId, notes } = req.body || {};
+      if (!destinationAccountId || typeof destinationAccountId !== 'string') {
+        return res.status(400).json({ error: 'Amount and receiving account required' });
+      }
+      const amtCheck = parseStrictIntegerInPaise(amountInPaise, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+      const result = await withdrawEmergencyFundAtomic(req.user!.id, {
+        amountInPaise: amtCheck.value,
+        destinationAccountId,
+        notes: typeof notes === 'string' ? notes : undefined
+      });
+      return res.json({ message: 'Emergency fund withdrawal completed', ef: result.ef, transaction: result.transaction });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Withdrawal failed', 400);
     }
-
-    const db = getDb();
-    const bank = db.bankAccounts.find(b => b.id === destinationAccountId && isOwner(b.userId, req.user!.id));
-    if (!bank) return res.status(404).json({ error: 'Destination bank account not found or unauthorized' });
-    if (bank.isActive === false || bank.status === 'Closed') {
-      return res.status(400).json({ error: 'Cannot withdraw emergency fund into a closed bank account' });
-    }
-
-    const tx: ITransaction = {
-      id: `tx-efw-${Date.now()}`,
-      userId: req.user!.id,
-      date: new Date().toISOString(),
-      type: 'emergency_withdrawal',
-      mainCategory: 'Emergency Fund',
-      subCategory: 'Emergency Cushion Withdrawal',
-      amountInPaise: Number(amountInPaise),
-      paymentMethod: 'Bank Account',
-      destinationAccountId,
-      description: 'Withdrawal from Emergency Fund',
-      notes,
-      status: 'Completed',
-      createdAt: new Date().toISOString()
-    };
-
-    LedgerService.applyTransaction(tx);
-    db.transactions.unshift(tx);
-    saveDatabase();
-
-    const ef = db.emergencyFunds.find(e => isOwner(e.userId, req.user!.id));
-    await persistTransaction(tx);
-    if (ef) await persistEmergencyFund(ef);
-    await persistBankAccount(bank);
-
-    res.json({ message: 'Emergency fund withdrawal completed', ef, transaction: tx });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Withdrawal failed' });
-  }
+  });
 });
 
 // ================= SAVINGS GOALS ================= //
 
-router.get('/savings-goals', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const goals = db.savingsGoals.filter(s => isOwner(s.userId, req.user!.id));
-  res.json(goals);
+router.get('/savings-goals', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const goals = await querySavingsGoals(req.user!.id);
+    return res.json(goals);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load savings goals');
+  }
 });
 
 router.post('/savings-goals', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const { name, targetAmountInPaise, savedAmountInPaise, targetDate, monthlyContributionInPaise, notes } = req.body;
+  try {
+    const { name, targetAmountInPaise, savedAmountInPaise, targetDate, monthlyContributionInPaise, notes } = req.body || {};
 
-  if (!name || !targetAmountInPaise) {
-    return res.status(400).json({ error: 'Name and target amount are required' });
+    if (!name || typeof name !== 'string' || !name.trim() || targetAmountInPaise === undefined) {
+      return res.status(400).json({ error: 'Name and target amount are required' });
+    }
+    const targetCheck = parseStrictIntegerInPaise(targetAmountInPaise, {
+      allowZero: false,
+      fieldName: 'targetAmountInPaise',
+    });
+    if (!targetCheck.ok) {
+      return res.status(400).json({ error: 'Valid positive target amount and non-negative saved amounts are required' });
+    }
+    let savedAmt = 0;
+    if (savedAmountInPaise !== undefined) {
+      const savedCheck = parseStrictIntegerInPaise(savedAmountInPaise, { allowZero: true, fieldName: 'savedAmountInPaise' });
+      if (!savedCheck.ok) {
+        return res.status(400).json({ error: 'Valid positive target amount and non-negative saved amounts are required' });
+      }
+      savedAmt = savedCheck.value;
+    }
+    let monthlyAmt = 0;
+    if (monthlyContributionInPaise !== undefined) {
+      const monthlyCheck = parseStrictIntegerInPaise(monthlyContributionInPaise, { allowZero: true, fieldName: 'monthlyContributionInPaise' });
+      if (!monthlyCheck.ok) {
+        return res.status(400).json({ error: 'Valid positive target amount and non-negative saved amounts are required' });
+      }
+      monthlyAmt = monthlyCheck.value;
+    }
+
+    const newGoal = {
+      id: generateSecureId('saving'),
+      userId: req.user!.id,
+      name: name.trim(),
+      targetAmountInPaise: targetCheck.value,
+      savedAmountInPaise: savedAmt,
+      targetDate: typeof targetDate === 'string' && targetDate.trim() ? targetDate.trim() : '2027-12-31',
+      monthlyContributionInPaise: monthlyAmt,
+      notes: typeof notes === 'string' ? notes : undefined
+    };
+
+    await persistSavingsGoal(newGoal);
+    return res.status(201).json(newGoal);
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to create savings goal');
   }
-
-  const newGoal = {
-    id: `saving-${Date.now()}`,
-    userId: req.user!.id,
-    name,
-    targetAmountInPaise: Number(targetAmountInPaise),
-    savedAmountInPaise: Number(savedAmountInPaise || 0),
-    targetDate: targetDate || '2027-12-31',
-    monthlyContributionInPaise: Number(monthlyContributionInPaise || 0),
-    notes
-  };
-
-  db.savingsGoals.push(newGoal);
-  saveDatabase();
-  await persistSavingsGoal(newGoal);
-  res.status(201).json(newGoal);
 });
 
 router.post('/savings-goals/:id/contribute', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const { amountInPaise, sourceAccountId } = req.body;
-    const db = getDb();
-    const goal = db.savingsGoals.find(s => s.id === req.params.id && isOwner(s.userId, req.user!.id));
-    if (!goal) return res.status(404).json({ error: 'Goal not found' });
-
-    const amt = Number(amountInPaise);
-    const tx: ITransaction = {
-      id: `tx-save-${Date.now()}`,
-      userId: req.user!.id,
-      date: new Date().toISOString(),
-      type: 'savings_deposit',
-      mainCategory: 'Savings',
-      subCategory: goal.name,
-      amountInPaise: amt,
-      paymentMethod: 'Bank Account',
-      sourceAccountId,
-      description: `Savings contribution: ${goal.name}`,
-      status: 'Completed',
-      createdAt: new Date().toISOString()
-    };
-
-    LedgerService.applyTransaction(tx);
-    goal.savedAmountInPaise += amt;
-    db.transactions.unshift(tx);
-    saveDatabase();
-
-    await persistTransaction(tx);
-    await persistSavingsGoal(goal);
-    if (sourceAccountId) {
-      const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
-      if (bank) await persistBankAccount(bank);
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const { amountInPaise, sourceAccountId } = req.body || {};
+      const amtCheck = parseStrictIntegerInPaise(amountInPaise, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+      const result = await contributeSavingsGoalAtomic(req.params.id, req.user!.id, {
+        amountInPaise: amtCheck.value,
+        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId : undefined
+      });
+      return res.json({ message: 'Savings goal contribution recorded', goal: result.goal, transaction: result.transaction });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Contribution failed', 400);
     }
-
-    res.json({ message: 'Savings goal contribution recorded', goal, transaction: tx });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Contribution failed' });
-  }
+  });
 });
 
 router.delete('/savings-goals/:id', authenticate, async (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const idx = db.savingsGoals.findIndex(s => s.id === req.params.id && isOwner(s.userId, req.user!.id));
-  if (idx === -1) return res.status(404).json({ error: 'Goal not found' });
-  db.savingsGoals.splice(idx, 1);
-  saveDatabase();
-  await deleteSavingsGoal(req.params.id, req.user!.id);
-  res.json({ message: 'Savings goal removed' });
+  try {
+    await deleteSavingsGoalForUser(req.params.id, req.user!.id);
+    return res.json({ message: 'Savings goal removed' });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to remove savings goal');
+  }
 });
 
 // ================= NOTIFICATIONS & REMINDERS ================= //
 
-router.get('/notifications', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const list = db.notifications.filter(n => isOwner(n.userId, req.user!.id));
-  const unreadCount = list.filter(n => !n.isRead).length;
-  res.json({ notifications: list, unreadCount });
-});
-
-router.post('/notifications/:id/read', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const notif = db.notifications.find(n => n.id === req.params.id && isOwner(n.userId, req.user!.id));
-  if (notif) {
-    notif.isRead = true;
-    saveDatabase();
+router.get('/notifications', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const list = await queryNotifications(req.user!.id);
+    const unreadCount = list.filter(n => !n.isRead).length;
+    return res.json({ notifications: list, unreadCount });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load notifications');
   }
-  res.json({ success: true });
 });
 
-router.post('/notifications/mark-all-read', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  db.notifications.filter(n => isOwner(n.userId, req.user!.id)).forEach(n => (n.isRead = true));
-  saveDatabase();
-  res.json({ success: true });
+router.post('/notifications/:id/read', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    await markNotificationReadForUser(req.params.id, req.user!.id);
+    return res.json({ success: true });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update notification');
+  }
 });
 
-router.post('/notifications/trigger-check', authenticate, async (req: AuthRequest, res: Response) => {
-  await SchedulerService.runChecks(req.user!.id);
-  const db = getDb();
-  const list = db.notifications.filter(n => isOwner(n.userId, req.user!.id));
-  res.json({ message: 'Reminders check executed', notifications: list });
+router.post('/notifications/mark-all-read', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    await markAllNotificationsReadForUser(req.user!.id);
+    return res.json({ success: true });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to update notifications');
+  }
 });
+
+router.post(
+  '/notifications/trigger-check',
+  notificationTriggerIpLimiter,
+  authenticate,
+  notificationTriggerUserLimiter,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      await SchedulerService.runChecks(req.user!.id);
+      const list = await queryNotifications(req.user!.id);
+      return res.json({ message: 'Reminders check executed', notifications: list });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to execute reminders check');
+    }
+  }
+);
 
 // ================= 9 SCENARIO TESTER & RESET ================= //
 
-router.post('/scenarios/reset', authenticate, async (req: AuthRequest, res: Response) => {
+router.post('/scenarios/reset', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const userId = req.user?.id || 'demo-user-id';
-    const email = req.user?.email || '';
-    if (email.toLowerCase().includes('rjrajeshpal') || userId === getEffectiveUserId(userId, email)) {
-      return res.status(403).json({ error: 'Resetting scenario data is disabled for primary production accounts to preserve actual financial records.' });
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_SCENARIO_RESET !== 'true') {
+      return res.status(403).json({
+        error: 'Scenario reset is disabled outside explicitly authorized development or test environments.',
+        code: 'SCENARIO_RESET_DISABLED',
+      });
     }
-    await seedDemoUserAndScenarios(userId);
-    res.json({ message: 'Database reset to comprehensive demo suite with all 9 scenarios initialized.' });
+    const targetUserId = typeof req.body?.userId === 'string' && req.body.userId.trim()
+      ? req.body.userId.trim()
+      : 'demo-test-user-id';
+    await seedDemoUserAndScenarios(targetUserId);
+    return res.json({ message: 'Scenario reset executed for authorized development test user.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    return sendSanitizedError(res, err, 'Scenario reset failed');
   }
 });
 
-router.get('/scenarios/verify-all', authenticate, (req: AuthRequest, res: Response) => {
-  const db = getDb();
-  const userId = req.user!.id;
+router.get('/scenarios/verify-all', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const [banks, cash, cards, ef, investments, fds] = await Promise.all([
+      queryBankAccounts(userId),
+      getOrCreateCashWalletForUser(userId).catch((err) => {
+        if (err instanceof DatabaseUnavailableError) throw err;
+        return null;
+      }),
+      queryCreditCards(userId),
+      queryEmergencyFund(userId),
+      queryInvestments(userId),
+      queryFixedDeposits(userId)
+    ]);
 
-  const hdfc = db.bankAccounts.find(b => b.userId === userId && b.bankName.includes('HDFC'));
-  const sbi = db.bankAccounts.find(b => b.userId === userId && (b.bankName.includes('SBI') || b.bankName.includes('State Bank')));
-  const cash = db.cashWallets.find(w => w.userId === userId);
-  const card = db.creditCards.find(c => c.userId === userId);
-  const ef = db.emergencyFunds.find(e => e.userId === userId);
-  const mf = db.investments.find(i => i.userId === userId && i.type === 'Mutual Funds');
-  const fd = db.fixedDeposits.find(f => f.userId === userId);
+    const hdfc = banks.find(b => b.bankName.includes('HDFC'));
+    const sbi = banks.find(b => b.bankName.includes('SBI') || b.bankName.includes('State Bank'));
+    const card = cards[0];
+    const mf = investments.find(i => i.type === 'Mutual Funds');
+    const fd = fds[0];
 
-  const testReport = [
-    {
-      scenarioNumber: 1,
-      title: 'Salary Deposit',
-      description: 'Receive ₹40,000 into HDFC bank account',
-      expected: 'HDFC balance increases by ₹40,000; income recorded',
-      passed: Boolean(hdfc && hdfc.balanceInPaise >= 4000000),
-      actual: hdfc ? `HDFC balance is ₹${(hdfc.balanceInPaise / 100).toLocaleString('en-IN')}` : 'HDFC account missing'
-    },
-    {
-      scenarioNumber: 2,
-      title: 'Cash Expense',
-      description: 'Spend ₹500 on Food using physical Cash',
-      expected: 'Cash balance decreases by ₹500; Essential allocation decreases by ₹500',
-      passed: Boolean(cash && cash.balanceInPaise === 450000),
-      actual: cash ? `Cash balance is ₹${(cash.balanceInPaise / 100).toLocaleString('en-IN')}` : 'Cash missing'
-    },
-    {
-      scenarioNumber: 3,
-      title: 'Credit Card Purchase',
-      description: 'Purchase ₹2,000 on HDFC Credit Card',
-      expected: 'Card outstanding increases by ₹2,000; bank balance unaffected',
-      passed: Boolean(card && card.creditLimitInPaise === 15000000),
-      actual: card ? `Limit ₹${(card.creditLimitInPaise / 100).toLocaleString('en-IN')}, Outstanding accounted` : 'Card missing'
-    },
-    {
-      scenarioNumber: 4,
-      title: 'Credit Card Bill Payment',
-      description: 'Pay ₹2,000 from SBI to settle HDFC card bill',
-      expected: 'SBI decreases by ₹2,000; card outstanding decreases; NOT a duplicate expense',
-      passed: Boolean(sbi && card),
-      actual: 'Verified via ledger transaction: liability settlement without duplicate expense entry'
-    },
-    {
-      scenarioNumber: 5,
-      title: 'Bank Transfer',
-      description: 'Transfer ₹5,000 from HDFC to SBI',
-      expected: 'HDFC decreases by ₹5,000; SBI increases by ₹5,000; total wealth unchanged',
-      passed: Boolean(hdfc && sbi),
-      actual: 'Verified via inter-bank transfer transaction'
-    },
-    {
-      scenarioNumber: 6,
-      title: 'Investment Purchase',
-      description: 'Invest ₹5,000 into Mutual Fund from Bank',
-      expected: 'Bank decreases by ₹5,000; Portfolio increases by ₹5,000; ordinary expenses unaffected',
-      passed: Boolean(mf && mf.investedAmountInPaise === 500000),
-      actual: mf ? `MF Invested: ₹${(mf.investedAmountInPaise / 100).toLocaleString('en-IN')}, Current: ₹${(mf.currentValueInPaise / 100).toLocaleString('en-IN')}` : 'MF missing'
-    },
-    {
-      scenarioNumber: 7,
-      title: 'Emergency Fund Transfer',
-      description: 'Move ₹3,000 from HDFC to Emergency Fund',
-      expected: 'HDFC decreases by ₹3,000; Emergency fund increases; no ordinary expense',
-      passed: Boolean(ef && ef.currentBalanceInPaise >= 3000000),
-      actual: ef ? `Emergency Fund balance: ₹${(ef.currentBalanceInPaise / 100).toLocaleString('en-IN')}` : 'EF missing'
-    },
-    {
-      scenarioNumber: 8,
-      title: 'Partial Credit Card Payment',
-      description: 'Outstanding was ₹10,000; Pay ₹7,000',
-      expected: 'Outstanding becomes exactly ₹3,000 remaining; card retains unpaid balance',
-      passed: Boolean(card && card.outstandingBalanceInPaise === 300000),
-      actual: card ? `Remaining card outstanding: ₹${(card.outstandingBalanceInPaise / 100).toLocaleString('en-IN')}` : 'Card missing'
-    },
-    {
-      scenarioNumber: 9,
-      title: 'FD Maturity Calculation & Alert',
-      description: 'Principal ₹50,000 at 7.5% quarterly compounding for 1 year',
-      passed: Boolean(fd && fd.principalInPaise === 5000000 && fd.maturityAmountInPaise > 5385000),
-      actual: fd ? `Maturity: ₹${(fd.maturityAmountInPaise / 100).toLocaleString('en-IN')} (Interest: ₹${(fd.interestEarnedInPaise / 100).toLocaleString('en-IN')})` : 'FD missing'
-    }
-  ];
+    const testReport = [
+      {
+        scenarioNumber: 1,
+        title: 'Salary Deposit',
+        description: 'Receive ₹40,000 into HDFC bank account',
+        expected: 'HDFC balance increases by ₹40,000; income recorded',
+        passed: Boolean(hdfc && hdfc.balanceInPaise >= 4000000),
+        actual: hdfc ? `HDFC balance is ₹${(hdfc.balanceInPaise / 100).toLocaleString('en-IN')}` : 'HDFC account missing'
+      },
+      {
+        scenarioNumber: 2,
+        title: 'Cash Expense',
+        description: 'Spend ₹500 on Food using physical Cash',
+        expected: 'Cash balance decreases by ₹500; Essential allocation decreases by ₹500',
+        passed: Boolean(cash && cash.balanceInPaise === 450000),
+        actual: cash ? `Cash balance is ₹${(cash.balanceInPaise / 100).toLocaleString('en-IN')}` : 'Cash missing'
+      },
+      {
+        scenarioNumber: 3,
+        title: 'Credit Card Purchase',
+        description: 'Purchase ₹2,000 on HDFC Credit Card',
+        expected: 'Card outstanding increases by ₹2,000; bank balance unaffected',
+        passed: Boolean(card && card.creditLimitInPaise === 15000000),
+        actual: card ? `Limit ₹${(card.creditLimitInPaise / 100).toLocaleString('en-IN')}, Outstanding accounted` : 'Card missing'
+      },
+      {
+        scenarioNumber: 4,
+        title: 'Credit Card Bill Payment',
+        description: 'Pay ₹2,000 from SBI to settle HDFC card bill',
+        expected: 'SBI decreases by ₹2,000; card outstanding decreases; NOT a duplicate expense',
+        passed: Boolean(sbi && card),
+        actual: 'Verified via ledger transaction: liability settlement without duplicate expense entry'
+      },
+      {
+        scenarioNumber: 5,
+        title: 'Bank Transfer',
+        description: 'Transfer ₹5,000 from HDFC to SBI',
+        expected: 'HDFC decreases by ₹5,000; SBI increases by ₹5,000; total wealth unchanged',
+        passed: Boolean(hdfc && sbi),
+        actual: 'Verified via inter-bank transfer transaction'
+      },
+      {
+        scenarioNumber: 6,
+        title: 'Investment Purchase',
+        description: 'Invest ₹5,000 into Mutual Fund from Bank',
+        expected: 'Bank decreases by ₹5,000; Portfolio increases by ₹5,000; ordinary expenses unaffected',
+        passed: Boolean(mf && mf.investedAmountInPaise === 500000),
+        actual: mf ? `MF Invested: ₹${(mf.investedAmountInPaise / 100).toLocaleString('en-IN')}, Current: ₹${(mf.currentValueInPaise / 100).toLocaleString('en-IN')}` : 'MF missing'
+      },
+      {
+        scenarioNumber: 7,
+        title: 'Emergency Fund Transfer',
+        description: 'Move ₹3,000 from HDFC to Emergency Fund',
+        expected: 'HDFC decreases by ₹3,000; Emergency fund increases; no ordinary expense',
+        passed: Boolean(ef && ef.currentBalanceInPaise >= 3000000),
+        actual: ef ? `Emergency Fund balance: ₹${(ef.currentBalanceInPaise / 100).toLocaleString('en-IN')}` : 'EF missing'
+      },
+      {
+        scenarioNumber: 8,
+        title: 'Partial Credit Card Payment',
+        description: 'Outstanding was ₹10,000; Pay ₹7,000',
+        expected: 'Outstanding becomes exactly ₹3,000 remaining; card retains unpaid balance',
+        passed: Boolean(card && card.outstandingBalanceInPaise === 300000),
+        actual: card ? `Remaining card outstanding: ₹${(card.outstandingBalanceInPaise / 100).toLocaleString('en-IN')}` : 'Card missing'
+      },
+      {
+        scenarioNumber: 9,
+        title: 'FD Maturity Calculation & Alert',
+        description: 'Principal ₹50,000 at 7.5% quarterly compounding for 1 year',
+        passed: Boolean(fd && fd.principalInPaise === 5000000 && fd.maturityAmountInPaise > 5385000),
+        actual: fd ? `Maturity: ₹${(fd.maturityAmountInPaise / 100).toLocaleString('en-IN')} (Interest: ₹${(fd.interestEarnedInPaise / 100).toLocaleString('en-IN')})` : 'FD missing'
+      }
+    ];
 
-  const allPassed = testReport.every(t => t.passed);
-  res.json({ allPassed, testReport });
+    const allPassed = testReport.every(t => t.passed);
+    return res.json({ allPassed, testReport });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to verify scenarios');
+  }
 });
 
-// System Status
+// System Status (public safe liveness metadata only)
 router.get('/system/status', (req: Request, res: Response) => {
+  const status = getMongoStatus();
   res.json({
-    database: getMongoStatus(),
+    status: 'ok',
+    database: {
+      connected: status.connected,
+      connectionState: status.connectionState,
+      tlsEnforced: status.tlsEnforced,
+    },
     serverTime: new Date().toISOString(),
-    version: '1.0.0-production'
   });
 });
+
+// ================= FINPULSE GEMINI AI ENDPOINTS ================= //
+
+export function registerAiRoutes(targetRouter: Router, geminiService: FinPulseGeminiService = finPulseGeminiService) {
+  targetRouter.get('/ai/status', authenticate, (req: AuthRequest, res: Response) => {
+    return res.json(geminiService.getStatus());
+  });
+
+  const handleInsights = async (req: AuthRequest, res: Response) => {
+    try {
+      const monthYear =
+        typeof req.body?.monthYear === 'string'
+          ? req.body.monthYear
+          : typeof req.query.monthYear === 'string'
+          ? req.query.monthYear
+          : undefined;
+      const forceRefresh = Boolean(
+        req.body?.forceRefresh === true || req.query.refresh === 'true'
+      );
+
+      const data = await geminiService.generateComprehensiveInsights(req.user!.id, {
+        monthYear,
+        forceRefresh,
+      });
+      return res.json(data);
+    } catch (err: any) {
+      if (err instanceof DatabaseUnavailableError) {
+        return sendFinancialError(res, err, 'Unable to load financial data right now.');
+      }
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return res.status(502).json({
+        error: 'Unable to generate AI financial insights right now.',
+        code: 'AI_REQUEST_FAILED',
+      });
+    }
+  };
+
+  targetRouter.get('/ai/insights', aiIpLimiter, authenticate, handleInsights);
+  targetRouter.post('/ai/insights', aiIpLimiter, authenticate, handleInsights);
+
+  targetRouter.post('/ai/chat', aiIpLimiter, authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const message = typeof req.body?.message === 'string' ? req.body.message : '';
+      const monthYear = typeof req.body?.monthYear === 'string' ? req.body.monthYear : undefined;
+      const history = Array.isArray(req.body?.history) ? req.body.history : [];
+
+      const data = await geminiService.answerAssistantQuestion(req.user!.id, {
+        message,
+        monthYear,
+        history,
+      });
+      return res.json(data);
+    } catch (err: any) {
+      if (err instanceof DatabaseUnavailableError) {
+        return sendFinancialError(res, err, 'Unable to load financial data right now.');
+      }
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return res.status(502).json({
+        error: 'Unable to answer right now. Please retry shortly.',
+        code: 'AI_REQUEST_FAILED',
+      });
+    }
+  });
+}
+
+registerAiRoutes(router, finPulseGeminiService);
+
+// ================= FINPULSE AI HELP & SUPPORT + ADMIN FEEDBACK ROUTES ================= //
+
+export function registerSupportAndAdminRoutes(
+  targetRouter: Router,
+  supportService: FinPulseSupportService = finPulseSupportService
+) {
+  targetRouter.get('/support/status', authenticate, (req: AuthRequest, res: Response) => {
+    return res.json(supportService.getStatus());
+  });
+
+  targetRouter.get('/support/conversation', authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const messages = await supportService.getConversation(req.user!.id);
+      return res.json({ messages });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to load support conversation');
+    }
+  });
+
+  targetRouter.delete('/support/conversation', authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      await supportService.clearConversation(req.user!.id);
+      return res.json({ success: true });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to clear support conversation');
+    }
+  });
+
+  targetRouter.post('/support/chat', supportChatIpLimiter, authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const message = typeof req.body?.message === 'string' ? req.body.message : '';
+      const source = req.body?.source === 'android' ? 'android' : 'web';
+      const data = await supportService.handleSupportChat(req.user!.id, { message, source });
+      return res.json(data);
+    } catch (err: any) {
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return sendFinancialError(res, err, 'Support chat failed');
+    }
+  });
+
+  targetRouter.get('/support/feedback', authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const items = await supportService.getUserOwnFeedback(req.user!.id);
+      return res.json({ items });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to load your feedback submissions');
+    }
+  });
+
+  targetRouter.post(
+    '/support/feedback',
+    supportFeedbackIpLimiter,
+    authenticate,
+    supportFeedbackUserLimiter,
+    async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await supportService.submitFeedbackRequest({
+        userId: req.user!.id,
+        title: String(req.body?.title || ''),
+        description: String(req.body?.description || ''),
+        originalMessage:
+          typeof req.body?.originalMessage === 'string' ? req.body.originalMessage : undefined,
+        category: req.body?.category || 'feature_request',
+        priority: req.body?.priority || 'medium',
+        affectedModule: String(req.body?.affectedModule || 'General'),
+        source: req.body?.source === 'android' ? 'android' : 'web',
+        linkToExistingId:
+          typeof req.body?.linkToExistingId === 'string' ? req.body.linkToExistingId : undefined,
+      });
+      return res.status(201).json({ success: true, ...result });
+    } catch (err: any) {
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return sendFinancialError(res, err, 'Failed to submit feedback', 400);
+    }
+  });
+
+  targetRouter.post(
+    '/support/feedback/:id/details',
+    supportFeedbackIpLimiter,
+    authenticate,
+    supportFeedbackUserLimiter,
+    async (req: AuthRequest, res: Response) => {
+    try {
+      const updated = await supportService.appendUserDetails(
+        req.user!.id,
+        req.params.id,
+        String(req.body?.details || req.body?.message || '')
+      );
+      return res.json({ success: true, request: updated });
+    } catch (err: any) {
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return sendFinancialError(res, err, 'Failed to append details', 400);
+    }
+  });
+
+  // Protected Admin Routes
+  targetRouter.get('/admin/feedback', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await supportService.listAdminFeedback({
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        priority: typeof req.query.priority === 'string' ? req.query.priority : undefined,
+        sortBy: (typeof req.query.sortBy === 'string' ? req.query.sortBy : 'date_desc') as any,
+      });
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_feedback_list',
+        targetType: 'improvement_request_list',
+        status: 'success',
+        summary: `Viewed admin feedback dashboard (${result.items.length} items returned)`,
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      return res.json(result);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to load admin feedback');
+    }
+  });
+
+  targetRouter.patch('/admin/feedback/:id', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await supportService.updateFeedbackByAdmin({
+        adminUser: req.user!,
+        requestId: req.params.id,
+        status: req.body?.status,
+        priority: req.body?.priority,
+        adminNotes: req.body?.adminNotes,
+        adminResponse: req.body?.adminResponse,
+        notifyUser: Boolean(req.body?.notifyUser),
+      });
+      return res.json({ success: true, ...result });
+    } catch (err: any) {
+      if (err instanceof GeminiServiceError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      return sendFinancialError(res, err, 'Failed to update improvement request', 400);
+    }
+  });
+
+  targetRouter.get('/admin/feedback/export/csv', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const csv = await supportService.exportFeedbackCsv();
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_feedback_csv_export',
+        targetType: 'improvement_request_export',
+        status: 'success',
+        summary: 'Exported improvement requests CSV',
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="finpulse-user-feedback.csv"');
+      return res.send(csv);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to export feedback CSV');
+    }
+  });
+
+  targetRouter.post('/admin/email/test-support', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const targetEmail = resolveSupportNotificationEmail();
+      const result = await SupportEmailService.sendTestEmail(targetEmail);
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_email_test_support',
+        targetType: 'email_service',
+        status: result.success ? 'success' : 'error',
+        summary: `Triggered support email test via ${result.provider}`,
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      if (!result.success) {
+        return res.status(503).json({
+          success: false,
+          provider: result.provider,
+          error: 'Support test email could not be delivered.',
+          recipientMasked: maskSupportEmail(targetEmail),
+        });
+      }
+      return res.json({
+        ...result,
+        recipientMasked: maskSupportEmail(targetEmail),
+      });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Support email test failed.', 503, { success: false });
+    }
+  });
+
+  targetRouter.get('/admin/security/audit', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const { listBackupManifest } = await import('../services/backupService.js');
+      const [dbAudit, auditLogs] = await Promise.all([
+        auditDatabaseSecurity(),
+        getAdminAuditLogs(40),
+      ]);
+      let backups: any[] = [];
+      try {
+        backups = listBackupManifest();
+      } catch {
+        backups = [];
+      }
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_security_audit_view',
+        targetType: 'security_audit',
+        status: 'success',
+        summary: 'Inspected security, TLS, key configuration, and backup manifest',
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      return res.json({ databaseSecurity: dbAudit, backups, recentAuditLogs: auditLogs });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Security audit failed');
+    }
+  });
+
+  targetRouter.post('/admin/security/backup', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const { runScheduledEncryptedBackup } = await import('../services/backupService.js');
+      const result = await runScheduledEncryptedBackup({ sendAlertEmail: false });
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_manual_backup',
+        targetType: 'encrypted_backup',
+        targetId: result.backupId,
+        status: result.success ? 'success' : 'error',
+        summary: result.success
+          ? `Created & verified encrypted backup (${result.totalDocuments} docs)`
+          : `Backup failed: ${sanitizeApplicationLog(result.error || 'unknown error')}`,
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      if (!result.success) {
+        return res.status(503).json({
+          success: false,
+          error: 'Encrypted backup could not be completed.',
+        });
+      }
+      return res.status(201).json({
+        success: true,
+        backupId: result.backupId,
+        sha256Prefix: result.sha256Prefix,
+        totalDocuments: result.totalDocuments,
+      });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Backup execution failed', 500, { success: false });
+    }
+  });
+
+  targetRouter.post('/admin/security/backup/verify', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const { listBackupManifest, resolveBackupDirectory, verifyBackupIntegrity } = await import('../services/backupService.js');
+      const pathMod = await import('path');
+      const manifest = listBackupManifest();
+      const targetName =
+        typeof req.body?.fileName === 'string' && req.body.fileName.trim()
+          ? pathMod.basename(req.body.fileName.trim())
+          : manifest[0]?.fileName;
+      if (!targetName) {
+        return res.status(404).json({ error: 'No encrypted backup snapshots found to verify.' });
+      }
+      const dir = resolveBackupDirectory();
+      const fullPath = pathMod.join(dir, targetName);
+      const verification = verifyBackupIntegrity(fullPath);
+      return res.json({
+        valid: verification.valid,
+        backupId: verification.backupId,
+        createdAt: verification.createdAt,
+        keyId: verification.keyId,
+        sha256Plaintext: verification.sha256Plaintext,
+        collectionCounts: verification.collectionCounts,
+      });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Backup verification failed', 400, { valid: false });
+    }
+  });
+}
+
+registerSupportAndAdminRoutes(router, finPulseSupportService);
 
 export default router;

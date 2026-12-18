@@ -115,11 +115,11 @@ export const MobileConfirmDialog: React.FC<MobileConfirmDialogProps> = ({
       : 'bg-indigo-600 hover:bg-indigo-500 text-white';
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs fp-sheet-backdrop">
       <div
         role="alertdialog"
         aria-modal="true"
-        className="w-full max-w-sm rounded-3xl bg-[#0F172A] border border-slate-700/80 p-5 shadow-2xl space-y-4"
+        className="w-full max-w-sm rounded-3xl bg-[#0F172A] border border-slate-700/80 p-5 shadow-2xl space-y-4 fp-sheet-panel"
       >
         <div className="space-y-1.5">
           <h3 className="font-display font-bold text-sm text-white">{title}</h3>
@@ -193,12 +193,17 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
   return (
     <>
       <div
-        className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs"
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs fp-sheet-backdrop"
         onClick={(e) => {
           if (e.target === e.currentTarget) attemptClose();
         }}
       >
-        <div className="w-full max-w-md rounded-t-3xl bg-[#0F172A] border-t border-x border-slate-800 shadow-2xl overflow-hidden mobile-safe-bottom flex flex-col max-h-[90vh]">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#0F172A] border-t border-x sm:border border-slate-800 shadow-2xl overflow-hidden mobile-safe-bottom flex flex-col max-h-[90vh] fp-sheet-panel"
+        >
           <div className="flex justify-center pt-3 pb-1 shrink-0">
             <div className="w-10 h-1 rounded-full bg-slate-700" />
           </div>
@@ -217,7 +222,7 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
                 type="button"
                 onClick={attemptClose}
                 aria-label={`Close ${title}`}
-                className="w-8 h-8 rounded-xl bg-slate-800/80 text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
+                className="w-10 h-10 rounded-xl bg-slate-800/80 text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

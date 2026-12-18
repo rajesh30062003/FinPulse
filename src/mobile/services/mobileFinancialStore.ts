@@ -45,6 +45,8 @@ export interface MobileFinancialSnapshot {
   selectedYear: number;
   selectedMonth: number;
   analyticsPeriod: MobileAnalyticsPeriod;
+  customStartDate: string;
+  customEndDate: string;
   loadedMonthYear: string | null;
   loadedPeriod: MobileAnalyticsPeriod | null;
 
@@ -80,7 +82,9 @@ export interface MobileFinancialStoreDeps {
 
 function createInitialSnapshot(
   monthYear: string = getCurrentMonthYear(),
-  period: MobileAnalyticsPeriod = 'monthly'
+  period: MobileAnalyticsPeriod = 'monthly',
+  customStartDate: string = '',
+  customEndDate: string = ''
 ): MobileFinancialSnapshot {
   const parsed = parseMonthYear(monthYear);
   return {
@@ -89,6 +93,8 @@ function createInitialSnapshot(
     selectedYear: parsed.year,
     selectedMonth: parsed.month,
     analyticsPeriod: period,
+    customStartDate,
+    customEndDate,
     loadedMonthYear: null,
     loadedPeriod: null,
     profile: null,
@@ -164,16 +170,26 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
 
     const nextMonth = preservePeriodSelection ? state.selectedMonthYear : getCurrentMonthYear();
     const nextPeriod = preservePeriodSelection ? state.analyticsPeriod : 'monthly';
-    state = createInitialSnapshot(nextMonth, nextPeriod);
+    const nextStart = preservePeriodSelection ? state.customStartDate : '';
+    const nextEnd = preservePeriodSelection ? state.customEndDate : '';
+    state = createInitialSnapshot(nextMonth, nextPeriod, nextStart, nextEnd);
     emit();
   }
 
-  function setPeriodSelection(monthYear: string, period?: MobileAnalyticsPeriod) {
+  function setPeriodSelection(
+    monthYear: string,
+    period?: MobileAnalyticsPeriod,
+    customRange?: { startDate?: string; endDate?: string }
+  ) {
     const parsed = parseMonthYear(monthYear);
     const nextPeriod = period ?? state.analyticsPeriod;
+    const nextStart = customRange?.startDate ?? state.customStartDate;
+    const nextEnd = customRange?.endDate ?? state.customEndDate;
     if (
       parsed.monthYear === state.selectedMonthYear &&
-      nextPeriod === state.analyticsPeriod
+      nextPeriod === state.analyticsPeriod &&
+      nextStart === state.customStartDate &&
+      nextEnd === state.customEndDate
     ) {
       return;
     }
@@ -182,6 +198,8 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
       selectedYear: parsed.year,
       selectedMonth: parsed.month,
       analyticsPeriod: nextPeriod,
+      customStartDate: nextStart,
+      customEndDate: nextEnd,
     });
   }
 
@@ -190,6 +208,8 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
     isAuthenticated: boolean;
     monthYear?: string;
     period?: MobileAnalyticsPeriod;
+    startDate?: string;
+    endDate?: string;
     force?: boolean;
   }): Promise<void> {
     const { userId, isAuthenticated, force = false } = params;
@@ -203,6 +223,8 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
     const targetMonth = parsed.monthYear;
     const targetYear = parsed.year;
     const targetPeriod = params.period ?? state.analyticsPeriod;
+    const targetStart = params.startDate ?? state.customStartDate;
+    const targetEnd = params.endDate ?? state.customEndDate;
 
     // Immediately wipe previous user's data on account switch so it is never visible
     if (currentSessionUserId !== null && currentSessionUserId !== userId) {
@@ -210,11 +232,13 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
     }
 
     currentSessionUserId = userId;
-    const requestKey = `${userId}|${targetMonth}|${targetPeriod}`;
+    const requestKey = `${userId}|${targetMonth}|${targetPeriod}|${targetStart}|${targetEnd}`;
 
     if (
       targetMonth !== state.selectedMonthYear ||
       targetPeriod !== state.analyticsPeriod ||
+      targetStart !== state.customStartDate ||
+      targetEnd !== state.customEndDate ||
       state.activeUserId !== userId
     ) {
       updateState({
@@ -223,6 +247,8 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
         selectedYear: targetYear,
         selectedMonth: parsed.month,
         analyticsPeriod: targetPeriod,
+        customStartDate: targetStart,
+        customEndDate: targetEnd,
       });
     }
 
@@ -302,7 +328,13 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
         safeFetch('summary', () => service.getDashboardSummary(targetMonth, controller.signal)),
         safeFetch('analytics', () =>
           service.getAnalyticsOverview(
-            { month: targetMonth, year: targetYear, period: targetPeriod },
+            {
+              month: targetMonth,
+              year: targetYear,
+              period: targetPeriod,
+              startDate: targetPeriod === 'custom' && targetStart ? targetStart : undefined,
+              endDate: targetPeriod === 'custom' && targetEnd ? targetEnd : undefined,
+            },
             controller.signal
           )
         ),

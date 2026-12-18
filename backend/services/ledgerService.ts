@@ -1,4 +1,4 @@
-import { getDb, saveDatabase, isOwner } from '../db.js';
+import { assertAuthoritativeDatabaseReady, DatabaseUnavailableError, generateSecureId, getDb, isAuthoritativeMongoMode, saveDatabase, isOwner } from '../db.js';
 import { ITransaction, IBankAccount, ICreditCard, ICashWallet } from '../types.js';
 
 export class LedgerService {
@@ -6,6 +6,12 @@ export class LedgerService {
    * Reverses the financial impact of a transaction before deletion or update
    */
   static reverseTransaction(tx: ITransaction) {
+    assertAuthoritativeDatabaseReady('LedgerService.reverseTransaction');
+    if (isAuthoritativeMongoMode()) {
+      throw new DatabaseUnavailableError(
+        'Direct in-memory ledger mutation is forbidden in authoritative MongoDB mode.'
+      );
+    }
     const db = getDb();
     const { type, amountInPaise, sourceAccountId, destinationAccountId, creditCardId, paymentMethod } = tx;
 
@@ -137,6 +143,12 @@ export class LedgerService {
    * Applies the financial impact of a new transaction atomically
    */
   static applyTransaction(tx: ITransaction) {
+    assertAuthoritativeDatabaseReady('LedgerService.applyTransaction');
+    if (isAuthoritativeMongoMode()) {
+      throw new DatabaseUnavailableError(
+        'Direct in-memory ledger mutation is forbidden in authoritative MongoDB mode.'
+      );
+    }
     const db = getDb();
     const { type, amountInPaise, sourceAccountId, destinationAccountId, creditCardId, paymentMethod } = tx;
 
@@ -149,7 +161,7 @@ export class LedgerService {
         } else if (paymentMethod === 'Cash') {
           let cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
           if (!cash) {
-            cash = { id: `cash-${Date.now()}`, userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
+            cash = { id: generateSecureId('cash'), userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
             db.cashWallets.push(cash);
           }
           cash.balanceInPaise += amountInPaise;
@@ -218,7 +230,7 @@ export class LedgerService {
         if (!withdrawBank) throw new Error('Source bank account not found');
         let cashW = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
         if (!cashW) {
-          cashW = { id: `cash-${Date.now()}`, userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
+          cashW = { id: generateSecureId('cash'), userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
           db.cashWallets.push(cashW);
         }
         withdrawBank.balanceInPaise -= amountInPaise;
@@ -248,7 +260,7 @@ export class LedgerService {
         }
         let ef = db.emergencyFunds.find(e => isOwner(e.userId, tx.userId));
         if (!ef) {
-          ef = { id: `ef-${Date.now()}`, userId: tx.userId, targetAmountInPaise: 10000000, currentBalanceInPaise: 0, updatedAt: new Date().toISOString() };
+          ef = { id: generateSecureId('ef'), userId: tx.userId, targetAmountInPaise: 10000000, currentBalanceInPaise: 0, updatedAt: new Date().toISOString() };
           db.emergencyFunds.push(ef);
         }
         ef.currentBalanceInPaise += amountInPaise;
@@ -292,7 +304,7 @@ export class LedgerService {
         } else if (paymentMethod === 'Cash') {
           let cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
           if (!cash) {
-            cash = { id: `cash-${Date.now()}`, userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
+            cash = { id: generateSecureId('cash'), userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
             db.cashWallets.push(cash);
           }
           cash.balanceInPaise += amountInPaise;

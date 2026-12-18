@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wallet,
   Landmark,
@@ -12,7 +12,8 @@ import {
   ChevronRight,
   TrendingDown,
   BarChart3,
-  Inbox
+  Inbox,
+  Sparkles
 } from 'lucide-react';
 import {
   BarChart,
@@ -30,6 +31,8 @@ import {
 import { useFinancial } from '../context/FinancialContext';
 import { formatINR } from '../services/api';
 import { formatDisplayDate, formatMonthYearLabel } from '../utils/dateUtils';
+import { BrandMark } from '../components/BrandMark';
+import { loadReleaseCatalog } from '../releases/releaseService';
 
 const CATEGORY_COLORS = ['#2563eb', '#9333ea', '#64748b'];
 
@@ -49,6 +52,23 @@ export const DashboardView: React.FC = () => {
     setActiveTab,
     isLoading
   } = useFinancial();
+
+  const [latestAndroidMeta, setLatestAndroidMeta] = useState<{ version: string; buildNumber: number } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadReleaseCatalog()
+      .then((res) => {
+        const latest = res.appManifest?.releases.find((r) => r.isLatest) || res.appManifest?.releases[0];
+        if (active && latest) {
+          setLatestAndroidMeta({ version: latest.version, buildNumber: latest.buildNumber });
+        }
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const isSwitchingMonth = isMonthLoading && (!summary || loadedMonthYear !== selectedMonthYear);
 
@@ -637,6 +657,46 @@ export const DashboardView: React.FC = () => {
               Adjust Category Budgets
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Official FinPulse Android App & Release Archive Banner */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          <BrandMark size="md" />
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                FinPulse Android App &amp; Version Archive
+              </h3>
+              {latestAndroidMeta && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  Android v{latestAndroidMeta.version} · Build {latestAndroidMeta.buildNumber} Available
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Download signed production APK releases, verify SHA-256 checksums, or browse historical website snapshots.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('ai-assistant')}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-colors cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Ask FinPulse AI</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('releases')}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors cursor-pointer"
+          >
+            <span>Open App &amp; Release Center</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
     </div>

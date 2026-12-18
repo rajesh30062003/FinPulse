@@ -3,6 +3,9 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { FinancialProvider, useFinancial } from './context/FinancialContext';
 import { SessionLoader } from './components/SessionLoader';
 import { AuthView } from './components/AuthView';
+import { ReleaseCenterView } from './views/ReleaseCenterView';
+import { SupportView } from './views/SupportView';
+import { AdminFeedbackView } from './views/AdminFeedbackView';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { MonthYearNavigator } from './components/MonthYearNavigator';
@@ -27,6 +30,7 @@ import { AnalyticsView } from './views/AnalyticsView';
 import { TransactionsView } from './views/TransactionsView';
 import { NotificationsView } from './views/NotificationsView';
 import { SettingsView } from './views/SettingsView';
+import { AiInsightsView } from './views/AiInsightsView';
 
 const MainLayout: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -66,6 +70,14 @@ const MainLayout: React.FC = () => {
         return <NotificationsView />;
       case 'settings':
         return <SettingsView />;
+      case 'releases':
+        return <ReleaseCenterView />;
+      case 'ai-assistant':
+        return <AiInsightsView />;
+      case 'support':
+        return <SupportView />;
+      case 'admin-feedback':
+        return <AdminFeedbackView />;
       default:
         return <DashboardView />;
     }

@@ -1,15 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
+  Download,
   EyeOff,
+  LifeBuoy,
   Moon,
+  RefreshCw,
   Save,
   Sun,
   User,
 } from 'lucide-react';
+import { useMobileAppUpdate } from '../context/MobileAppUpdateContext';
 import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
 import { useMobilePreferences } from '../context/MobilePreferencesContext';
 import { mobileFinancialService } from '../services/mobileFinancialService';
+import {
+  mobileNotificationService,
+  type NotificationPermissionState,
+} from '../services/mobileNotificationService';
 import { formatMobileTransactionDate } from '../utils/formatters';
 import {
   MobileBottomSheet,
@@ -20,11 +29,13 @@ import {
 interface ProfileSettingsSheetProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenSupport?: () => void;
 }
 
 export const ProfileSettingsSheet: React.FC<ProfileSettingsSheetProps> = ({
   isOpen,
   onClose,
+  onOpenSupport,
 }) => {
   const { user, updateUserSessionProfile } = useMobileAuth();
   const { profile, setProfileSnapshot, refreshAll } = useMobileFinancial();
@@ -46,9 +57,25 @@ export const ProfileSettingsSheet: React.FC<ProfileSettingsSheetProps> = ({
   const [emailNotifications, setEmailNotifications] = useState(true);
   const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermissionState>('prompt');
+  const [notifBusy, setNotifBusy] = useState(false);
+  const {
+    installedApp,
+    latestRelease,
+    updateAvailable,
+    phase: updatePhase,
+    lastCheckedAt,
+    checkForUpdates,
+    setIsUpdateCenterOpen,
+  } = useMobileAppUpdate();
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; message: string } | null>(
     null
   );
+
+  const refreshNotifPerm = useCallback(async () => {
+    const s = await mobileNotificationService.getPermissionStatus();
+    setNotifPerm(s);
+  }, []);
 
   useEffect(() => {
     if (!isOpen || !activeUser) return;
@@ -59,7 +86,8 @@ export const ProfileSettingsSheet: React.FC<ProfileSettingsSheetProps> = ({
     setMonthlyBudgetRupees(((activeUser.monthlyBudgetInPaise || 4000000) / 100).toString());
     setReminderDay(String(activeUser.reminderDayOfMonth || 25));
     setEmailNotifications(activeUser.emailNotificationsEnabled ?? true);
-  }, [isOpen, activeUser]);
+    void refreshNotifPerm();
+  }, [isOpen, activeUser, refreshNotifPerm]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -291,6 +319,164 @@ export const ProfileSettingsSheet: React.FC<ProfileSettingsSheetProps> = ({
           />
         </label>
       </div>
+
+      {/* Android Device Notifications */}
+      <div className="space-y-2.5 pt-2 border-t border-slate-800">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Device Notifications (Local Alerts)
+          </h3>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+              notifPerm === 'granted'
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : notifPerm === 'denied'
+                ? 'bg-rose-500/15 text-rose-300'
+                : 'bg-amber-500/15 text-amber-300'
+            }`}
+          >
+            {notifPerm === 'granted'
+              ? 'Allowed'
+              : notifPerm === 'denied'
+              ? 'Blocked'
+              : notifPerm === 'unsupported'
+              ? 'Web Preview'
+              : 'Not Granted'}
+          </span>
+        </div>
+
+        <div className="rounded-2xl bg-slate-900/80 border border-slate-800 p-3.5 space-y-2.5 text-xs">
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            {notifPerm === 'granted'
+              ? 'Receive instant Android alerts for transactions, 80%/100% budget thresholds, upcoming card bills, and FD maturities.'
+              : notifPerm === 'denied'
+              ? 'Permission is currently blocked. Open Android Settings > Apps > FinPulse > Notifications to allow alerts.'
+              : 'Grant notification permission to receive transaction alerts, budget warnings, bill reminders, and FD alerts.'}
+          </p>
+          <div className="flex items-center gap-2">
+            {notifPerm === 'granted' ? (
+              <button
+                type="button"
+                disabled={notifBusy}
+                onClick={async () => {
+                  setNotifBusy(true);
+                  const res = await mobileNotificationService.sendTestNotification();
+                  setNotifPerm(res.status);
+                  setNotifBusy(false);
+                  setFeedback(
+                    res.sent
+                      ? { type: 'success', message: 'Test notification sent to device.' }
+                      : { type: 'error', message: 'Unable to dispatch notification.' }
+                  );
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span>{notifBusy ? 'Sending...' : 'Send Test Alert'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={notifBusy}
+                onClick={async () => {
+                  setNotifBusy(true);
+                  const next =
+                    notifPerm === 'denied'
+                      ? await mobileNotificationService.getPermissionStatus()
+                      : await mobileNotificationService.requestPermissionExplicit();
+                  setNotifPerm(next);
+                  setNotifBusy(false);
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span>{notifPerm === 'denied' ? 'Recheck Permission' : 'Enable Notifications'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* App Updates & Version */}
+      <div className="space-y-2.5 pt-2 border-t border-slate-800">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            App Updates &amp; Version
+          </h3>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+              updateAvailable
+                ? 'bg-indigo-500/20 text-indigo-300'
+                : 'bg-emerald-500/15 text-emerald-300'
+            }`}
+          >
+            {updateAvailable && latestRelease
+              ? `v${latestRelease.version} Available`
+              : `v${installedApp.versionName} Latest`}
+          </span>
+        </div>
+
+        <div className="rounded-2xl bg-slate-900/80 border border-slate-800 p-3.5 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-slate-400">Installed Build</span>
+            <span className="font-mono text-slate-200">
+              v{installedApp.versionName} (Build {installedApp.versionCode})
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-slate-400">Last Checked</span>
+            <span className="text-slate-300">
+              {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString('en-IN') : 'Not yet'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              disabled={updatePhase === 'checking'}
+              onClick={() => void checkForUpdates(true)}
+              className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${updatePhase === 'checking' ? 'animate-spin' : ''}`}
+              />
+              <span>{updatePhase === 'checking' ? 'Checking...' : 'Check Again'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                setIsUpdateCenterOpen(true);
+              }}
+              className="py-2.5 rounded-xl bg-indigo-600/25 border border-indigo-500/40 hover:bg-indigo-600/35 text-indigo-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Update Center</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {onOpenSupport && (
+        <div className="space-y-2.5 pt-2 border-t border-slate-800">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Help &amp; Feedback
+          </h3>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenSupport();
+            }}
+            className="w-full py-3 px-4 rounded-2xl bg-indigo-600/15 border border-indigo-500/35 hover:bg-indigo-600/25 text-indigo-200 text-xs font-semibold flex items-center justify-between cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <LifeBuoy className="w-4 h-4 text-indigo-300" />
+              <span>FinPulse AI Support &amp; Suggestions</span>
+            </span>
+            <span className="text-[11px] text-indigo-300">Open</span>
+          </button>
+        </div>
+      )}
     </MobileBottomSheet>
   );
 };

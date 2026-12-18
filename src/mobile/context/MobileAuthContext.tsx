@@ -4,6 +4,8 @@ import {
   isRecoverableNetworkOrServerError,
   mobileApi,
   MobileApiError,
+  type OtpDispatchResponse,
+  type RegisterResponse,
 } from '../services/mobileApi';
 
 export type MobileSessionState = 'checking' | 'authenticated' | 'unauthenticated';
@@ -21,9 +23,11 @@ interface MobileAuthContextType {
     email: string,
     password: string,
     confirmPassword?: string
-  ) => Promise<{ success: boolean; message?: string }>;
+  ) => Promise<RegisterResponse>;
+  verifyEmail: (email: string, otp: string) => Promise<void>;
+  resendOtp: (email: string) => Promise<OtpDispatchResponse>;
   logout: () => Promise<void>;
-  forgotPassword: (email: string) => Promise<{ success: boolean; message: string }>;
+  forgotPassword: (email: string) => Promise<OtpDispatchResponse>;
   resetPassword: (email: string, otp: string, newPassword: string) => Promise<void>;
   checkSession: () => Promise<void>;
   handleSessionExpired: (message?: string) => void;
@@ -93,7 +97,7 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     email: string,
     password: string,
     confirmPassword?: string
-  ) => {
+  ): Promise<RegisterResponse> => {
     setSessionError(null);
     const res = await mobileApi.register({
       name: name.trim(),
@@ -101,10 +105,27 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       password,
       confirmPassword: confirmPassword ?? password,
     });
+    if (res.accessToken && res.user && !res.requiresVerification) {
+      setUser(res.user);
+      setHasRecoverableSession(false);
+      setSessionState('authenticated');
+    }
+    return res;
+  };
+
+  const verifyEmail = async (email: string, otp: string) => {
+    setSessionError(null);
+    const res = await mobileApi.verifyEmail({
+      email: email.trim(),
+      otp: otp.trim(),
+    });
     setUser(res.user);
     setHasRecoverableSession(false);
     setSessionState('authenticated');
-    return { success: res.success, message: res.message };
+  };
+
+  const resendOtp = async (email: string) => {
+    return mobileApi.resendOtp(email.trim());
   };
 
   const logout = async () => {
@@ -150,6 +171,8 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         sessionError,
         login,
         register,
+        verifyEmail,
+        resendOtp,
         logout,
         forgotPassword,
         resetPassword,

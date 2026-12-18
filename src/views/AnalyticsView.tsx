@@ -14,7 +14,8 @@ import {
   ChevronLeft,
   ChevronRight,
   RotateCcw,
-  Calendar
+  Calendar,
+  Sparkles
 } from 'lucide-react';
 import {
   PieChart,
@@ -72,7 +73,8 @@ export const AnalyticsView: React.FC = () => {
     isMonthLoading,
     fetchError,
     refreshAll,
-    transactions
+    transactions,
+    setActiveTab
   } = useFinancial();
 
   const [categoryViewMode, setCategoryViewMode] = useState<'sub' | 'main'>('sub');
@@ -366,6 +368,15 @@ export const AnalyticsView: React.FC = () => {
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('ai-assistant')}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Ask FinPulse AI</span>
+          </button>
 
           <button
             type="button"

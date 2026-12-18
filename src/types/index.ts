@@ -28,6 +28,8 @@ export interface IUser {
   id: string;
   name: string;
   email: string;
+  role?: 'admin' | 'user';
+  isAdmin?: boolean;
   isVerified: boolean;
   currency: string;
   monthlyBudgetInPaise: number;
@@ -279,7 +281,7 @@ export interface IAnalyticsOverview {
   selectedMonthYear: string;
   year: number;
   month: number;
-  period: 'monthly' | 'weekly' | 'yearly';
+  period: 'monthly' | 'weekly' | 'yearly' | 'custom';
   dateRange: {
     startDate: string;
     endDate: string;
@@ -328,6 +330,8 @@ export interface IAnalyticsOverview {
     date: string;
     expensePaise: number;
     incomePaise: number;
+    investmentPaise?: number;
+    netPaise?: number;
   }>;
   yearlyMonthlySeries: Array<{
     month: number;
@@ -337,9 +341,23 @@ export interface IAnalyticsOverview {
     expensePaise: number;
     investmentPaise: number;
     netPaise: number;
+    savingsRatePercent?: number;
+    cumulativeCashflowPaise?: number;
+    estimatedNetWorthPaise?: number;
     txCount: number;
     isSelectedMonth: boolean;
   }>;
+  netWorthSummary?: {
+    netWorthPaise: number;
+    totalLiquidPaise: number;
+    totalInvestmentsCurrentPaise: number;
+    totalInvestmentsInvestedPaise: number;
+    activeFdPrincipalPaise: number;
+    activeFdMaturityPaise: number;
+    emergencyFundPaise: number;
+    savingsGoalsPaise: number;
+    totalCreditCardDebtPaise: number;
+  };
   budgetAnalytics: {
     selectedMonthYear: string;
     totalBudgetPaise: number;
@@ -383,6 +401,7 @@ export interface IAnalyticsOverview {
       investedInPaise: number;
       currentValueInPaise: number;
       gainLossInPaise: number;
+      allocationPercent?: number;
       returnPercentage: number;
       count: number;
     }>;
@@ -396,6 +415,17 @@ export interface IAnalyticsOverview {
       count: number;
       totalPrincipalPaise: number;
       totalMaturityPaise: number;
+      totalInterestPaise?: number;
+      items?: Array<{
+        id: string;
+        fdName: string;
+        bankName: string;
+        principalInPaise: number;
+        interestEarnedInPaise: number;
+        maturityAmountInPaise: number;
+        interestRate: number;
+        status: string;
+      }>;
     };
   };
   accountBalanceAnalytics: {

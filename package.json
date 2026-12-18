@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "finpulse",
   "private": true,
-  "version": "0.0.0",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -13,11 +13,17 @@
     "lint": "tsc --noEmit",
     "build:mobile": "vite build --config vite.mobile.config.ts --mode mobile",
     "cap:sync": "npx cap sync android",
-    "cap:open:android": "npx cap open android"
+    "cap:open:android": "npx cap open android",
+    "branding:generate": "powershell -ExecutionPolicy Bypass -File scripts/generate-branding.ps1",
+    "release:validate": "node scripts/validate-releases.mjs",
+    "release:sync-apk": "node scripts/sync-apk-release.mjs",
+    "release:archive-web": "node scripts/archive-web-version.mjs",
+    "ai:verify-live": "tsx scripts/verify-gemini-live.ts"
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",
     "@capacitor/core": "^9.2.0",
+    "@capacitor/local-notifications": "^9.0.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/bcryptjs": "^2.4.6",
