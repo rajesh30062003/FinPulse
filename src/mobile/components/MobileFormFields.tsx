@@ -158,6 +158,7 @@ interface MobileBottomSheetProps {
   onClose: () => void;
   children: React.ReactNode;
   headerAction?: React.ReactNode;
+  zIndexClass?: string;
 }
 
 export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
@@ -169,6 +170,7 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
   onClose,
   children,
   headerAction,
+  zIndexClass = 'z-50',
 }) => {
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
@@ -193,7 +195,7 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
   return (
     <>
       <div
-        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs fp-sheet-backdrop"
+        className={`fixed inset-0 ${zIndexClass} flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs fp-sheet-backdrop`}
         onClick={(e) => {
           if (e.target === e.currentTarget) attemptClose();
         }}

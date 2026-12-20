@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Download, ShieldAlert, X } from 'lucide-re
 import { BrandMark } from '../../components/BrandMark';
 import { formatApkSize, getReleaseFileSizeBytes } from '../../releases/releaseTypes';
 import { useMobileAppUpdate } from '../context/MobileAppUpdateContext';
+import { useBackCloseHandler } from './MobileFormFields';
 
 export const StartupUpdatePrompt: React.FC = () => {
   const {
@@ -16,11 +17,17 @@ export const StartupUpdatePrompt: React.FC = () => {
     setIsUpdateCenterOpen,
   } = useMobileAppUpdate();
 
-  if (!showStartupPrompt || !updateAvailable || !latestRelease) {
+  const isVisible = Boolean(showStartupPrompt && updateAvailable && latestRelease);
+  const isCritical = updateType === 'critical';
+
+  useBackCloseHandler(isVisible, () => {
+    if (!isCritical) dismissStartupPrompt();
+  });
+
+  if (!isVisible || !latestRelease) {
     return null;
   }
 
-  const isCritical = updateType === 'critical';
   const isImportant = updateType === 'important';
   const sizeText = formatApkSize(getReleaseFileSizeBytes(latestRelease));
 
@@ -29,7 +36,7 @@ export const StartupUpdatePrompt: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-labelledby="finpulse-startup-update-title"
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
+      className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
     >
       <div className="w-full max-w-md rounded-3xl bg-[#111827] border border-slate-800 shadow-2xl p-5 space-y-4 text-slate-100">
         <div className="flex items-start justify-between gap-3">

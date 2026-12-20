@@ -21,7 +21,8 @@ export type FinPulseNotificationChannelId =
   | 'finpulse_bills'
   | 'finpulse_fd'
   | 'finpulse_investments'
-  | 'finpulse_account';
+  | 'finpulse_account'
+  | 'finpulse_updates';
 
 export interface NotificationTapRoute {
   route:
@@ -32,23 +33,28 @@ export interface NotificationTapRoute {
     | 'budget'
     | 'fixed-deposits'
     | 'investments'
-    | 'notifications';
+    | 'notifications'
+    | 'app-update';
   notificationId?: string;
   cardId?: string;
   fdId?: string;
   investmentId?: string;
   periodKey?: string;
   actionId?: string;
+  version?: string;
+  buildNumber?: number;
 }
 
 const PROMPT_ASKED_STORAGE_KEY = 'finpulse_notif_prompt_asked_v1';
 const NOTIFIED_IDS_STORAGE_KEY = 'finpulse_notified_ids_v1';
+const NOTIFIED_UPDATE_BUILD_KEY = 'finpulse_notified_update_build_v1';
 const BUDGET_ALERT_KEY = 'finpulse_budget_alert_state_v1';
 const SCHEDULED_SIP_IDS_KEY = 'finpulse_scheduled_sip_ids_v1';
 const SIP_LOCAL_NOTIF_ENABLED_KEY = 'finpulse_mobile_sip_notif_enabled_v1';
 const SIP_ACTION_TYPE_ID = 'FINPULSE_SIP_REMINDER';
 
 let channelsInitialized = false;
+let channelsInitPromise: Promise<void> | null = null;
 
 function isNativeAndroidOrIos(): boolean {
   try {
@@ -152,6 +158,7 @@ export const mobileNotificationService = {
 
   async ensureChannels(): Promise<void> {
     if (!isNativeAndroidOrIos() || channelsInitialized) return;
+    if (channelsInitPromise) return channelsInitPromise;
     if (Capacitor.getPlatform() !== 'android') {
       channelsInitialized = true;
       return;
@@ -206,32 +213,46 @@ export const mobileNotificationService = {
         visibility: 1 as const,
         vibration: true,
       },
+      {
+        id: 'finpulse_updates',
+        name: 'App Updates',
+        description: 'Alerts when a new verified FinPulse Android release is available to install',
+        importance: 4 as const,
+        visibility: 1 as const,
+        vibration: true,
+      },
     ];
 
-    for (const ch of channels) {
+    channelsInitPromise = (async () => {
+      await Promise.all(
+        channels.map((ch) =>
+          LocalNotifications.createChannel(ch).catch(() => {
+            // Ignore channel errors on older Android APIs
+          })
+        )
+      );
       try {
-        await LocalNotifications.createChannel(ch);
+        await LocalNotifications.registerActionTypes({
+          types: [
+            {
+              id: SIP_ACTION_TYPE_ID,
+              actions: [
+                { id: 'pay_now', title: 'Pay Now' },
+                { id: 'remind_later', title: 'Remind Later' },
+                { id: 'dismiss', title: 'Dismiss', destructive: false },
+              ],
+            },
+          ],
+        });
       } catch {
-        // Ignore channel errors on older Android APIs
+        // Ignore action type errors on unsupported environments
       }
-    }
-    try {
-      await LocalNotifications.registerActionTypes({
-        types: [
-          {
-            id: SIP_ACTION_TYPE_ID,
-            actions: [
-              { id: 'pay_now', title: 'Pay Now' },
-              { id: 'remind_later', title: 'Remind Later' },
-              { id: 'dismiss', title: 'Dismiss', destructive: false },
-            ],
-          },
-        ],
-      });
-    } catch {
-      // Ignore action type errors on unsupported environments
-    }
-    channelsInitialized = true;
+      channelsInitialized = true;
+    })().finally(() => {
+      channelsInitPromise = null;
+    });
+
+    return channelsInitPromise;
   },
 
   isSipDeviceNotificationsEnabled(): boolean {
@@ -342,6 +363,8 @@ export const mobileNotificationService = {
           smallIcon: 'ic_stat_finpulse',
           iconColor: '#4F46E5',
           autoCancel: true,
+          foreground: true,
+          isExactNotification: false,
           extra: params.extra,
         };
         await LocalNotifications.schedule({ notifications: [notification] });
@@ -437,6 +460,7 @@ export const mobileNotificationService = {
         smallIcon: 'ic_stat_finpulse',
         iconColor: '#4F46E5',
         autoCancel: true,
+        isExactNotification: false,
         schedule: { at: target },
         extra: { route: 'accounts', cardId: card.id } satisfies NotificationTapRoute,
       });
@@ -458,6 +482,7 @@ export const mobileNotificationService = {
           smallIcon: 'ic_stat_finpulse',
           iconColor: '#4F46E5',
           autoCancel: true,
+          isExactNotification: false,
           schedule: { at: remindAt },
           extra: { route: 'fixed-deposits', fdId: fd.id } satisfies NotificationTapRoute,
         });
@@ -531,6 +556,7 @@ export const mobileNotificationService = {
           smallIcon: 'ic_stat_finpulse',
           iconColor: '#4F46E5',
           autoCancel: true,
+          isExactNotification: false,
           schedule: { at: triggerAt },
           extra: {
             route: 'investments',
@@ -630,6 +656,77 @@ export const mobileNotificationService = {
       channelId: 'finpulse_account',
       extra: { route: params.route || 'accounts' },
     });
+  },
+
+  /**
+   * Sends a local Android/web notification once per buildNumber when a new app release is detected.
+   * Respects notification permissions and never sends duplicate notifications for the same build.
+   */
+  async notifyAppUpdateAvailable(params: {
+    version: string;
+    buildNumber: number;
+    updateType?: 'normal' | 'important' | 'critical';
+    releaseNotes?: string[];
+  }): Promise<{
+    sent: boolean;
+    skippedDuplicate: boolean;
+    permissionStatus: NotificationPermissionState;
+  }> {
+    const buildKey = String(params.buildNumber);
+    const seen = readStringSet(NOTIFIED_UPDATE_BUILD_KEY);
+    if (seen.has(buildKey)) {
+      return {
+        sent: false,
+        skippedDuplicate: true,
+        permissionStatus: await this.getPermissionStatus(),
+      };
+    }
+
+    let status = await this.getPermissionStatus();
+    if (status === 'prompt' || status === 'prompt-with-rationale') {
+      status = await this.requestPermissionOnceOnLogin();
+    }
+
+    if (status !== 'granted') {
+      return {
+        sent: false,
+        skippedDuplicate: false,
+        permissionStatus: status,
+      };
+    }
+
+    const label =
+      params.updateType === 'critical'
+        ? `Critical Update: FinPulse v${params.version}`
+        : params.updateType === 'important'
+        ? `Important Update: FinPulse v${params.version}`
+        : `FinPulse v${params.version} Available`;
+    const firstNote = params.releaseNotes?.[0]
+      ? ` ${params.releaseNotes[0]}`
+      : ' Tap to review release notes and install securely.';
+
+    const sent = await this.dispatchImmediate({
+      idKey: `app-update-${params.buildNumber}`,
+      title: label,
+      body: `Build ${params.buildNumber} is ready.${firstNote}`,
+      channelId: 'finpulse_updates',
+      extra: {
+        route: 'app-update',
+        version: params.version,
+        buildNumber: params.buildNumber,
+      },
+    });
+
+    if (sent) {
+      seen.add(buildKey);
+      writeStringSet(NOTIFIED_UPDATE_BUILD_KEY, seen);
+    }
+
+    return {
+      sent,
+      skippedDuplicate: false,
+      permissionStatus: status,
+    };
   },
 
   async registerListeners(

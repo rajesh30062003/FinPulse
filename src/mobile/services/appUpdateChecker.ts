@@ -53,6 +53,7 @@ export interface FinPulseUpdaterPlugin {
     expectedBuildNumber: number;
   }): Promise<ApkVerificationOutput>;
   cancelDownload(): Promise<{ cancelled: boolean }>;
+  fetchReleaseManifest(options: { url: string }): Promise<{ json: string; httpStatus: number }>;
   installVerifiedApk(options: {
     fileName: string;
     expectedSha256: string;
@@ -68,7 +69,8 @@ export interface FinPulseUpdaterPlugin {
 export const FinPulseUpdater = registerPlugin<FinPulseUpdaterPlugin>('FinPulseUpdater');
 
 export const UPDATE_CACHE_KEY = 'finpulse_app_update_cache_v1';
-export const DEFAULT_CHECK_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const DEFAULT_CHECK_TTL_MS = 5 * 60 * 1000; // 5 minutes for passive resume checks
+export const DISMISSED_BUILD_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours temporary "Later" snooze
 export const EXPECTED_ANDROID_PACKAGE_ID = 'com.finpulse.app';
 export const FALLBACK_INSTALLED_APP: InstalledAppInfo = {
   packageId: EXPECTED_ANDROID_PACKAGE_ID,
@@ -101,6 +103,22 @@ export interface StoredUpdateCache {
   lastSuccessfulCheckAt: string | null;
   manifest: AppReleasesManifest | null;
   dismissedBuild?: number | null;
+  dismissedAt?: string | null;
+}
+
+export function isUpdateDismissedRecently(
+  cache: StoredUpdateCache,
+  candidateBuildNumber: number,
+  nowMs: number = Date.now()
+): boolean {
+  if (cache.dismissedBuild !== candidateBuildNumber) return false;
+  if (!cache.dismissedAt) {
+    // Legacy entries without timestamp do not permanently suppress forever
+    return false;
+  }
+  const dismissedMs = Date.parse(cache.dismissedAt);
+  if (!Number.isFinite(dismissedMs)) return false;
+  return nowMs - dismissedMs >= 0 && nowMs - dismissedMs < DISMISSED_BUILD_COOLDOWN_MS;
 }
 
 export function isNativeAndroidPlatform(): boolean {
@@ -144,6 +162,7 @@ export function readUpdateCache(): StoredUpdateCache {
         typeof parsed.lastSuccessfulCheckAt === 'string' ? parsed.lastSuccessfulCheckAt : null,
       manifest: parsed.manifest || null,
       dismissedBuild: typeof parsed.dismissedBuild === 'number' ? parsed.dismissedBuild : null,
+      dismissedAt: typeof parsed.dismissedAt === 'string' ? parsed.dismissedAt : null,
     };
   } catch {
     return { lastCheckedAt: '', lastSuccessfulCheckAt: null, manifest: null };
@@ -338,23 +357,57 @@ export function getManifestFetchUrl(): string {
 }
 
 export async function fetchAppReleasesManifest(
-  fetcher: typeof fetch = fetch
+  fetcher?: typeof fetch
 ): Promise<AppReleasesManifest> {
   const baseUrl = getManifestFetchUrl();
   const url = `${baseUrl}?t=${Date.now()}`;
+
+  // Prefer native Android HTTPS fetch to bypass WebView HTTP disk caching & CORS issues
+  if (!fetcher && isNativeAndroidPlatform()) {
+    try {
+      const nativeRes = await FinPulseUpdater.fetchReleaseManifest({ url });
+      try {
+        return JSON.parse(nativeRes.json) as AppReleasesManifest;
+      } catch {
+        throw new Error('Release manifest returned invalid JSON.');
+      }
+    } catch (nativeErr) {
+      const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+      // Fall back to fetch only if native plugin method is unavailable on an older native shell
+      if (!/unimplemented|not implemented/i.test(msg)) {
+        throw nativeErr instanceof Error ? nativeErr : new Error(msg || 'Unable to fetch release manifest.');
+      }
+    }
+  }
+
+  const activeFetch = fetcher ?? fetch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 12000) : null;
 
   try {
-    const res = await fetcher(url, {
+    const res = await activeFetch(url, {
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache, no-store',
+        Pragma: 'no-cache',
+      },
       signal: controller?.signal,
     });
     if (!res.ok) {
       throw new Error(`Update server returned HTTP ${res.status}.`);
     }
-    return (await res.json()) as AppReleasesManifest;
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as AppReleasesManifest;
+    } catch {
+      throw new Error('Release manifest returned invalid JSON.');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Update check timed out.');
+    }
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }
