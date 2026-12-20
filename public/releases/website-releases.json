@@ -2,21 +2,21 @@
   "schemaVersion": 1,
   "siteName": "FinPulse Web",
   "productionUrl": "https://fin-pulse-bay.vercel.app",
-  "currentVersion": "3.0.0",
-  "updatedAt": "2026-12-18T08:49:45.416Z",
+  "currentVersion": "3.1.0",
+  "updatedAt": "2026-12-20T13:33:08.986Z",
   "releases": [
     {
-      "version": "3.0.0",
+      "version": "3.1.0",
       "status": "current",
-      "releaseDate": "2026-12-18",
-      "gitCommit": "283e375941c7865d6860332559284689db159ed0",
+      "releaseDate": "2026-12-20",
+      "gitCommit": "3ec41872e23cc844686273f2b8581b63a023eb2c",
       "url": "/",
       "archivePath": null,
       "readonly": false,
       "changelog": [
-        "Added permanent Android App Release Center & automatic latest APK distribution",
-        "Added immutable Website Version History archive (/archive/vX.Y.Z/) with historical safeguard banners",
-        "Applied official FinPulse logo consistently across web headers, auth screens, dashboard, mobile views, favicons, OG previews, and Android adaptive icons/splash"
+        "Added recurring Investment SIP schedule, Pay Now (Bank/Card/Cash), lifecycle maturity tracking, and SIP reminder alerts",
+        "Fixed Android in-app update detection, foreground/resume checks, notification channel routing, and temporary deferral",
+        "Hardened native APK download verification, SHA-256 checksum validation, and signing certificate checks"
       ]
     },
     {
@@ -44,6 +44,20 @@
       "changelog": [
         "Production recovery milestone with multi-tenant MongoDB Atlas persistence",
         "Brevo SMTP email OTP verification and Render standalone backend CORS support"
+      ]
+    },
+    {
+      "version": "3.0.0",
+      "status": "archived",
+      "releaseDate": "2026-12-17",
+      "gitCommit": "283e375941c7865d6860332559284689db159ed0",
+      "url": "/archive/v3.0.0/",
+      "archivePath": "/archive/v3.0.0/",
+      "readonly": true,
+      "changelog": [
+        "Added permanent Android App Release Center & automatic latest APK distribution",
+        "Added immutable Website Version History archive (/archive/vX.Y.Z/) with historical safeguard banners",
+        "Applied official FinPulse logo consistently across web headers, auth screens, dashboard, mobile views, favicons, OG previews, and Android adaptive icons/splash"
       ]
     }
   ]

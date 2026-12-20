@@ -74,8 +74,8 @@ export const DISMISSED_BUILD_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours temp
 export const EXPECTED_ANDROID_PACKAGE_ID = 'com.finpulse.app';
 export const FALLBACK_INSTALLED_APP: InstalledAppInfo = {
   packageId: EXPECTED_ANDROID_PACKAGE_ID,
-  versionName: '3.0.0',
-  versionCode: 3,
+  versionName: '3.1.0',
+  versionCode: 4,
   isNativeAndroid: false,
 };
 
