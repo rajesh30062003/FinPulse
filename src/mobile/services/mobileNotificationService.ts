@@ -4,8 +4,9 @@ import {
   type ActionPerformed,
   type LocalNotificationSchema,
 } from '@capacitor/local-notifications';
-import type { ICreditCard, IFixedDeposit, INotification } from '../types';
+import type { ICreditCard, IFixedDeposit, IInvestment, INotification } from '../types';
 import { formatCurrencyFromPaise } from '../utils/formatters';
+import { buildClientInvestmentSchedule } from '../../utils/investmentSip';
 
 export type NotificationPermissionState =
   | 'granted'
@@ -19,18 +20,33 @@ export type FinPulseNotificationChannelId =
   | 'finpulse_budgets'
   | 'finpulse_bills'
   | 'finpulse_fd'
+  | 'finpulse_investments'
   | 'finpulse_account';
 
 export interface NotificationTapRoute {
-  route: 'home' | 'transactions' | 'accounts' | 'insights' | 'budget' | 'fixed-deposits' | 'notifications';
+  route:
+    | 'home'
+    | 'transactions'
+    | 'accounts'
+    | 'insights'
+    | 'budget'
+    | 'fixed-deposits'
+    | 'investments'
+    | 'notifications';
   notificationId?: string;
   cardId?: string;
   fdId?: string;
+  investmentId?: string;
+  periodKey?: string;
+  actionId?: string;
 }
 
 const PROMPT_ASKED_STORAGE_KEY = 'finpulse_notif_prompt_asked_v1';
 const NOTIFIED_IDS_STORAGE_KEY = 'finpulse_notified_ids_v1';
 const BUDGET_ALERT_KEY = 'finpulse_budget_alert_state_v1';
+const SCHEDULED_SIP_IDS_KEY = 'finpulse_scheduled_sip_ids_v1';
+const SIP_LOCAL_NOTIF_ENABLED_KEY = 'finpulse_mobile_sip_notif_enabled_v1';
+const SIP_ACTION_TYPE_ID = 'FINPULSE_SIP_REMINDER';
 
 let channelsInitialized = false;
 
@@ -78,6 +94,8 @@ function channelForBackendType(type: INotification['type']): FinPulseNotificatio
       return 'finpulse_bills';
     case 'fd_maturity':
       return 'finpulse_fd';
+    case 'investment_sip':
+      return 'finpulse_investments';
     case 'budget_exceeded':
       return 'finpulse_budgets';
     case 'low_balance':
@@ -101,6 +119,13 @@ function routeForBackendType(notif: INotification): NotificationTapRoute {
         route: 'fixed-deposits',
         notificationId: notif.id,
         fdId: notif.metadata?.fdId,
+      };
+    case 'investment_sip':
+      return {
+        route: 'investments',
+        notificationId: notif.id,
+        investmentId: notif.metadata?.investmentId,
+        periodKey: notif.metadata?.periodKey,
       };
     case 'budget_exceeded':
       return {
@@ -166,6 +191,14 @@ export const mobileNotificationService = {
         vibration: true,
       },
       {
+        id: 'finpulse_investments',
+        name: 'Investment SIP Reminders',
+        description: 'Recurring SIP contribution due dates and maturity alerts',
+        importance: 4 as const,
+        visibility: 1 as const,
+        vibration: true,
+      },
+      {
         id: 'finpulse_account',
         name: 'Account & Balance Alerts',
         description: 'Low bank balance warnings and important account activity',
@@ -182,7 +215,41 @@ export const mobileNotificationService = {
         // Ignore channel errors on older Android APIs
       }
     }
+    try {
+      await LocalNotifications.registerActionTypes({
+        types: [
+          {
+            id: SIP_ACTION_TYPE_ID,
+            actions: [
+              { id: 'pay_now', title: 'Pay Now' },
+              { id: 'remind_later', title: 'Remind Later' },
+              { id: 'dismiss', title: 'Dismiss', destructive: false },
+            ],
+          },
+        ],
+      });
+    } catch {
+      // Ignore action type errors on unsupported environments
+    }
     channelsInitialized = true;
+  },
+
+  isSipDeviceNotificationsEnabled(): boolean {
+    try {
+      if (typeof localStorage === 'undefined') return true;
+      return localStorage.getItem(SIP_LOCAL_NOTIF_ENABLED_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  },
+
+  setSipDeviceNotificationsEnabled(enabled: boolean): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(SIP_LOCAL_NOTIF_ENABLED_KEY, enabled ? 'true' : 'false');
+    } catch {
+      // Ignore storage errors
+    }
   },
 
   async getPermissionStatus(): Promise<NotificationPermissionState> {
@@ -406,6 +473,97 @@ export const mobileNotificationService = {
     }
   },
 
+  /**
+   * Cancels stale/disabled/paid SIP local notifications and schedules updated monthly reminders
+   * for active recurring investments without duplicates. Never marks any contribution paid.
+   */
+  async scheduleInvestmentReminders(
+    investments: IInvestment[],
+    currency: string = 'INR'
+  ): Promise<{ cancelledIds: number[]; scheduledCount: number }> {
+    const previouslyTracked = Array.from(readStringSet(SCHEDULED_SIP_IDS_KEY))
+      .map((v) => Number(v))
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    const status = await this.getPermissionStatus();
+    const deviceSipEnabled = this.isSipDeviceNotificationsEnabled();
+    const now = new Date();
+    const toSchedule: LocalNotificationSchema[] = [];
+    const activeIds = new Set<string>();
+
+    if (deviceSipEnabled && status === 'granted') {
+      for (const inv of investments) {
+        if (!inv.isRecurring || inv.notificationsEnabled === false) continue;
+        const { summary } = buildClientInvestmentSchedule(inv);
+        if (summary.lifecycleStatus !== 'Active' || !summary.nextDueDate || !summary.nextPeriodKey) {
+          continue;
+        }
+        const dismissed = Array.isArray(inv.dismissedPeriods) ? inv.dismissedPeriods : [];
+        if (dismissed.includes(summary.nextPeriodKey)) continue;
+
+        let triggerAt: Date | null = null;
+        if (inv.snoozedUntil && !Number.isNaN(Date.parse(inv.snoozedUntil))) {
+          const snoozed = new Date(inv.snoozedUntil);
+          if (snoozed.getTime() > now.getTime()) {
+            triggerAt = snoozed;
+          }
+        }
+        if (!triggerAt) {
+          const [y, m, d] = summary.nextDueDate.split('-').map(Number);
+          if (!y || !m || !d) continue;
+          const leadDays = summary.reminderDaysBefore || 0;
+          triggerAt = new Date(y, m - 1, d - leadDays, 9, 0, 0, 0);
+          if (triggerAt.getTime() <= now.getTime()) {
+            // If due date is today or overdue, schedule shortly (1 min ahead) unless already notified
+            triggerAt = new Date(now.getTime() + 60_000);
+          }
+        }
+
+        const notifId = stablePositiveIntId(`sip-${inv.id}`);
+        activeIds.add(String(notifId));
+        const amtPaise = inv.contributionAmountInPaise || inv.investedAmountInPaise || 0;
+        toSchedule.push({
+          id: notifId,
+          title: `SIP Reminder: ${inv.name}`,
+          body: `${summary.frequency} contribution of ${formatCurrencyFromPaise(amtPaise, currency)} (${summary.nextPeriodKey}) is due on ${summary.nextDueDate}.`,
+          channelId: 'finpulse_investments',
+          actionTypeId: SIP_ACTION_TYPE_ID,
+          smallIcon: 'ic_stat_finpulse',
+          iconColor: '#4F46E5',
+          autoCancel: true,
+          schedule: { at: triggerAt },
+          extra: {
+            route: 'investments',
+            investmentId: inv.id,
+            periodKey: summary.nextPeriodKey,
+          } satisfies NotificationTapRoute,
+        });
+      }
+    }
+
+    const cancelledIds = previouslyTracked.filter((id) => !activeIds.has(String(id)));
+    if (isNativeAndroidOrIos()) {
+      try {
+        // Cancel both obsolete tracked IDs and any active IDs before rescheduling updated dates
+        const idsToCancel = Array.from(new Set([...previouslyTracked, ...Array.from(activeIds).map(Number)]));
+        if (idsToCancel.length > 0) {
+          await LocalNotifications.cancel({
+            notifications: idsToCancel.map((id) => ({ id })),
+          });
+        }
+        if (toSchedule.length > 0 && status === 'granted' && deviceSipEnabled) {
+          await this.ensureChannels();
+          await LocalNotifications.schedule({ notifications: toSchedule });
+        }
+      } catch {
+        // Non-fatal on unsupported runtimes
+      }
+    }
+
+    writeStringSet(SCHEDULED_SIP_IDS_KEY, activeIds);
+    return { cancelledIds, scheduledCount: toSchedule.length };
+  },
+
   async notifyTransactionRecorded(params: {
     mode: 'expense' | 'income' | 'transfer';
     amountInPaise: number;
@@ -490,8 +648,13 @@ export const mobileNotificationService = {
       const h2 = await LocalNotifications.addListener(
         'localNotificationActionPerformed',
         (event: ActionPerformed) => {
-          const extra = event.notification?.extra as NotificationTapRoute | undefined;
-          onActionPerformed(extra || { route: 'notifications' });
+          const extra = (event.notification?.extra as NotificationTapRoute | undefined) || {
+            route: 'notifications',
+          };
+          onActionPerformed({
+            ...extra,
+            actionId: event.actionId,
+          });
         }
       );
       handles.push(h2);

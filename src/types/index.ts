@@ -117,6 +117,95 @@ export interface IBudgetAllocation {
   carryForwardEnabled: boolean;
 }
 
+export type InvestmentSipFrequency = 'Monthly' | 'Quarterly' | 'Half-Yearly' | 'Yearly';
+
+export type InvestmentContributionStatus = 'Paid' | 'Skipped' | 'Deferred';
+
+export type InvestmentScheduleStatus =
+  | 'Upcoming'
+  | 'Due'
+  | 'Paid'
+  | 'Overdue'
+  | 'Skipped'
+  | 'Deferred';
+
+export type InvestmentLifecycleStatus =
+  | 'Upcoming'
+  | 'Active'
+  | 'Contribution Completed'
+  | 'Holding'
+  | 'Matured';
+
+export interface IInvestmentContribution {
+  id: string;
+  periodKey: string;
+  dueDate: string;
+  scheduledAmountInPaise: number;
+  paidAmountInPaise?: number;
+  status: InvestmentContributionStatus;
+  paymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  sourceAccountId?: string;
+  creditCardId?: string;
+  transactionId?: string;
+  paidDate?: string;
+  reference?: string;
+  notes?: string;
+  deferredToDate?: string;
+  isExtraContribution?: boolean;
+  idempotencyKey?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface InvestmentScheduleItem {
+  periodKey: string;
+  dueDate: string;
+  scheduledAmountInPaise: number;
+  paidAmountInPaise?: number;
+  status: InvestmentScheduleStatus;
+  paymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  sourceAccountId?: string;
+  creditCardId?: string;
+  transactionId?: string;
+  paidDate?: string;
+  reference?: string;
+  notes?: string;
+  deferredToDate?: string;
+  contributionId?: string;
+  isHistoricalExtra?: boolean;
+}
+
+export interface InvestmentSipSummary {
+  isRecurring: boolean;
+  frequency: InvestmentSipFrequency;
+  paymentDayOfMonth: number;
+  startDate: string;
+  contributionDurationMonths: number;
+  holdingDurationMonths: number;
+  totalLifecycleMonths: number;
+  contributionEndDate: string | null;
+  maturityDate: string | null;
+  lifecycleStatus: InvestmentLifecycleStatus;
+  isContributionCompleted: boolean;
+  nextPeriodKey: string | null;
+  nextDueDate: string | null;
+  nextPaymentStatus: InvestmentScheduleStatus | null;
+  overdueCount: number;
+  dueCount: number;
+  paidCount: number;
+  skippedCount: number;
+  deferredCount: number;
+  upcomingCount: number;
+  totalScheduledInstallments: number;
+  progressPercent: number;
+  lifecycleProgressPercent: number;
+  notificationsEnabled: boolean;
+  reminderDaysBefore: number;
+  snoozedUntil: string | null;
+  isReminderDueNow: boolean;
+  reminderPeriodKey: string | null;
+}
+
 export interface IInvestment {
   id: string;
   userId: string;
@@ -140,6 +229,26 @@ export interface IInvestment {
   expectedReturnRate?: number;
   riskLevel: 'Very Low Risk' | 'Low Risk' | 'Moderate Risk' | 'High Risk' | 'Very High Risk';
   notes?: string;
+  isRecurring?: boolean;
+  frequency?: InvestmentSipFrequency;
+  contributionAmountInPaise?: number;
+  contributionDurationMonths?: number;
+  holdingDurationMonths?: number;
+  paymentDayOfMonth?: number;
+  startDate?: string;
+  contributionEndDate?: string;
+  defaultPaymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  defaultSourceAccountId?: string;
+  defaultCreditCardId?: string;
+  notificationsEnabled?: boolean;
+  reminderDaysBefore?: number;
+  lastReminderSentForPeriod?: string;
+  snoozedUntil?: string;
+  dismissedPeriods?: string[];
+  contributions?: IInvestmentContribution[];
+  gainLossInPaise?: number;
+  returnPercentage?: number;
+  sipSummary?: InvestmentSipSummary;
 }
 
 export interface IFixedDeposit {
@@ -203,7 +312,7 @@ export interface INotification {
   userId: string;
   title: string;
   message: string;
-  type: 'bill_reminder' | 'fd_maturity' | 'budget_exceeded' | 'low_balance' | 'general' | 'system';
+  type: 'bill_reminder' | 'fd_maturity' | 'budget_exceeded' | 'low_balance' | 'investment_sip' | 'general' | 'system';
   isRead: boolean;
   metadata?: Record<string, any>;
   createdAt: string;

@@ -39,10 +39,13 @@ import type {
   IUser,
   MobileAnalyticsPeriod,
   PayCreditCardBillPayload,
+  PayInvestmentPayload,
+  SkipOrDeferInvestmentPayload,
   UpdateAccountPayload,
   UpdateBudgetPayload,
   UpdateCreditCardPayload,
   UpdateFixedDepositPayload,
+  UpdateInvestmentNotificationsPayload,
   UpdateInvestmentPayload,
   UpdateProfilePayload,
   UpdateTotalBudgetPayload,
@@ -561,6 +564,38 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     });
   }
 
+  async function getInvestmentSchedule(id: string, asOf?: string): Promise<any> {
+    const q = asOf ? `?asOf=${encodeURIComponent(asOf)}` : '';
+    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/schedule${q}`);
+  }
+
+  async function payInvestment(id: string, payload: PayInvestmentPayload): Promise<any> {
+    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/pay`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        idempotencyKey: payload.idempotencyKey || createIdempotencyKey('sip'),
+      }),
+    });
+  }
+
+  async function skipOrDeferInvestment(id: string, payload: SkipOrDeferInvestmentPayload): Promise<any> {
+    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/skip`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async function updateInvestmentNotifications(
+    id: string,
+    payload: UpdateInvestmentNotificationsPayload
+  ): Promise<any> {
+    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/notifications`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
   async function deleteInvestment(id: string): Promise<{ message: string }> {
     return requestWithColdStartProtection<{ message: string }>(
       `/investments/${encodeURIComponent(id)}`,
@@ -704,6 +739,23 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     );
   }
 
+  async function dismissNotification(id: string): Promise<{ success: boolean }> {
+    return requestWithColdStartProtection<{ success: boolean }>(
+      `/notifications/${encodeURIComponent(id)}/dismiss`,
+      { method: 'POST' }
+    );
+  }
+
+  async function remindLaterNotification(id: string, snoozeHours = 24): Promise<{ success: boolean }> {
+    return requestWithColdStartProtection<{ success: boolean }>(
+      `/notifications/${encodeURIComponent(id)}/remind-later`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ snoozeHours }),
+      }
+    );
+  }
+
   async function markAllNotificationsRead(): Promise<{ success: boolean }> {
     return requestWithColdStartProtection<{ success: boolean }>('/notifications/mark-all-read', {
       method: 'POST',
@@ -843,6 +895,10 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     createInvestment,
     updateInvestment,
     updateInvestmentValuation,
+    getInvestmentSchedule,
+    payInvestment,
+    skipOrDeferInvestment,
+    updateInvestmentNotifications,
     deleteInvestment,
     getFixedDeposits,
     createFixedDeposit,
@@ -859,6 +915,8 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     deleteSavingsGoal,
     getNotifications,
     markNotificationRead,
+    dismissNotification,
+    remindLaterNotification,
     markAllNotificationsRead,
     triggerReminderCheck,
     getAiStatus,

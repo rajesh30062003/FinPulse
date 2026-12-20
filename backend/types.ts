@@ -134,6 +134,46 @@ export interface IBudgetAllocation {
   carryForwardEnabled: boolean;
 }
 
+export type InvestmentSipFrequency = 'Monthly' | 'Quarterly' | 'Half-Yearly' | 'Yearly';
+
+export type InvestmentContributionStatus = 'Paid' | 'Skipped' | 'Deferred';
+
+export type InvestmentScheduleStatus =
+  | 'Upcoming'
+  | 'Due'
+  | 'Paid'
+  | 'Overdue'
+  | 'Skipped'
+  | 'Deferred';
+
+export type InvestmentLifecycleStatus =
+  | 'Upcoming'
+  | 'Active'
+  | 'Contribution Completed'
+  | 'Holding'
+  | 'Matured';
+
+export interface IInvestmentContribution {
+  id: string;
+  periodKey: string; // YYYY-MM
+  dueDate: string; // YYYY-MM-DD
+  scheduledAmountInPaise: number;
+  paidAmountInPaise?: number;
+  status: InvestmentContributionStatus;
+  paymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  sourceAccountId?: string;
+  creditCardId?: string;
+  transactionId?: string;
+  paidDate?: string;
+  reference?: string;
+  notes?: string;
+  deferredToDate?: string;
+  isExtraContribution?: boolean;
+  idempotencyKey?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface IInvestment {
   id: string;
   userId: string;
@@ -157,6 +197,24 @@ export interface IInvestment {
   expectedReturnRate?: number;
   riskLevel: 'Very Low Risk' | 'Low Risk' | 'Moderate Risk' | 'High Risk' | 'Very High Risk';
   notes?: string;
+  // Recurring SIP & Lifecycle Configuration
+  isRecurring?: boolean;
+  frequency?: InvestmentSipFrequency;
+  contributionAmountInPaise?: number;
+  contributionDurationMonths?: number;
+  holdingDurationMonths?: number;
+  paymentDayOfMonth?: number;
+  startDate?: string;
+  contributionEndDate?: string;
+  defaultPaymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  defaultSourceAccountId?: string;
+  defaultCreditCardId?: string;
+  notificationsEnabled?: boolean;
+  reminderDaysBefore?: number;
+  lastReminderSentForPeriod?: string;
+  snoozedUntil?: string;
+  dismissedPeriods?: string[];
+  contributions?: IInvestmentContribution[];
 }
 
 export interface IFixedDeposit {
@@ -218,7 +276,7 @@ export interface INotification {
   userId: string;
   title: string;
   message: string;
-  type: 'bill_reminder' | 'fd_maturity' | 'budget_exceeded' | 'low_balance' | 'general' | 'system';
+  type: 'bill_reminder' | 'fd_maturity' | 'budget_exceeded' | 'low_balance' | 'investment_sip' | 'general' | 'system';
   isRead: boolean;
   metadata?: Record<string, any>;
   createdAt: string;

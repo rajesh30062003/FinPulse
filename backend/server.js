@@ -13,6 +13,409 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
+// backend/utils/dateUtils.ts
+function getMonthShortLabel(month) {
+  return MONTH_SHORT_NAMES[(month - 1 + 12) % 12] || "Jan";
+}
+function getCurrentMonthYear(now = /* @__PURE__ */ new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+function getDaysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+function parseMonthYear(monthParam, yearParam, monthNumParam) {
+  if (typeof monthParam === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam.trim())) {
+    const [yStr, mStr] = monthParam.trim().split("-");
+    const year2 = parseInt(yStr, 10);
+    const month2 = parseInt(mStr, 10);
+    if (year2 >= 1900 && year2 <= 2100) {
+      return { year: year2, month: month2, monthYear: `${year2}-${String(month2).padStart(2, "0")}` };
+    }
+  }
+  const parsedYear = yearParam !== void 0 ? parseInt(String(yearParam), 10) : NaN;
+  const rawMonthCandidate = monthNumParam !== void 0 ? monthNumParam : monthParam;
+  const parsedMonth = rawMonthCandidate !== void 0 ? parseInt(String(rawMonthCandidate), 10) : NaN;
+  if (!isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 && !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
+    return {
+      year: parsedYear,
+      month: parsedMonth,
+      monthYear: `${parsedYear}-${String(parsedMonth).padStart(2, "0")}`
+    };
+  }
+  const now = /* @__PURE__ */ new Date();
+  const year = !isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : now.getFullYear();
+  const month = !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12 ? parsedMonth : now.getMonth() + 1;
+  return {
+    year,
+    month,
+    monthYear: `${year}-${String(month).padStart(2, "0")}`
+  };
+}
+function getMonthBounds(year, month) {
+  const daysInMonth = getDaysInMonth(year, month);
+  const mm = String(month).padStart(2, "0");
+  const dd = String(daysInMonth).padStart(2, "0");
+  const monthYear = `${year}-${mm}`;
+  const startDate = `${monthYear}-01`;
+  const endDate = `${monthYear}-${dd}`;
+  return {
+    year,
+    month,
+    monthYear,
+    daysInMonth,
+    startDate,
+    endDate,
+    startIso: `${startDate}T00:00:00.000Z`,
+    endIso: `${endDate}T23:59:59.999Z`
+  };
+}
+function getYearBounds(year) {
+  return {
+    year,
+    startDate: `${year}-01-01`,
+    endDate: `${year}-12-31`,
+    startIso: `${year}-01-01T00:00:00.000Z`,
+    endIso: `${year}-12-31T23:59:59.999Z`
+  };
+}
+function shiftMonthYear(monthYear, deltaMonths) {
+  const { year, month } = parseMonthYear(monthYear);
+  const zeroBased = year * 12 + (month - 1) + deltaMonths;
+  const newYear = Math.floor(zeroBased / 12);
+  const newMonth = (zeroBased % 12 + 12) % 12 + 1;
+  return `${newYear}-${String(newMonth).padStart(2, "0")}`;
+}
+function extractCalendarDate(dateInput) {
+  if (!dateInput) return "";
+  if (typeof dateInput === "string") {
+    const trimmed = dateInput.trim();
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    if (match) return match[1];
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(0, 10);
+    }
+    return "";
+  }
+  if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
+    return dateInput.toISOString().slice(0, 10);
+  }
+  return "";
+}
+function isDateInRange(dateInput, startDate, endDate) {
+  const calDate = extractCalendarDate(dateInput);
+  if (!calDate) return false;
+  return calDate >= startDate && calDate <= endDate;
+}
+function normalizeTransactionDate(dateInput) {
+  if (!dateInput || typeof dateInput !== "string" || !dateInput.trim()) {
+    return (/* @__PURE__ */ new Date()).toISOString();
+  }
+  const trimmed = dateInput.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T12:00:00.000Z`;
+  }
+  const parsed = new Date(trimmed);
+  if (isNaN(parsed.getTime())) {
+    return (/* @__PURE__ */ new Date()).toISOString();
+  }
+  return parsed.toISOString();
+}
+var MONTH_SHORT_NAMES;
+var init_dateUtils = __esm({
+  "backend/utils/dateUtils.ts"() {
+    MONTH_SHORT_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  }
+});
+
+// backend/utils/investmentSipUtils.ts
+function getFrequencyStepMonths(frequency) {
+  switch (frequency) {
+    case "Quarterly":
+      return 3;
+    case "Half-Yearly":
+      return 6;
+    case "Yearly":
+      return 12;
+    case "Monthly":
+    default:
+      return 1;
+  }
+}
+function parseCalendarParts(dateInput) {
+  const cal = extractCalendarDate(dateInput);
+  if (!cal || !/^\d{4}-\d{2}-\d{2}$/.test(cal)) return null;
+  const [y, m, d] = cal.split("-").map(Number);
+  return { year: y, month: m, day: d };
+}
+function formatCalendarParts(year, month, day) {
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+function addMonthsClamped(baseDateInput, monthsToAdd, targetDayOverride) {
+  const parts = parseCalendarParts(baseDateInput);
+  if (!parts) {
+    const fallback = /* @__PURE__ */ new Date();
+    return formatCalendarParts(fallback.getUTCFullYear(), fallback.getUTCMonth() + 1, fallback.getUTCDate());
+  }
+  const zeroBased = parts.year * 12 + (parts.month - 1) + monthsToAdd;
+  const newYear = Math.floor(zeroBased / 12);
+  const newMonth = (zeroBased % 12 + 12) % 12 + 1;
+  const desiredDay = targetDayOverride !== void 0 ? targetDayOverride : parts.day;
+  const maxDay = getDaysInMonth(newYear, newMonth);
+  const clampedDay = Math.min(Math.max(1, Math.trunc(desiredDay)), maxDay);
+  return formatCalendarParts(newYear, newMonth, clampedDay);
+}
+function calendarDaysBetween(fromCal, toCal) {
+  const a = parseCalendarParts(fromCal);
+  const b = parseCalendarParts(toCal);
+  if (!a || !b) return 0;
+  const msA = Date.UTC(a.year, a.month - 1, a.day);
+  const msB = Date.UTC(b.year, b.month - 1, b.day);
+  return Math.round((msB - msA) / 864e5);
+}
+function computeInvestmentDates(params) {
+  const startDate = extractCalendarDate(params.startDate) || extractCalendarDate(params.investmentDate) || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const contributionDurationMonths = Math.max(
+    0,
+    Math.trunc(Number(params.contributionDurationMonths ?? params.durationMonths) || 0)
+  );
+  const holdingDurationMonths = Math.max(
+    0,
+    Math.trunc(Number(params.holdingDurationMonths) || 0)
+  );
+  const totalLifecycleMonths = contributionDurationMonths + holdingDurationMonths;
+  const contributionEndDate = contributionDurationMonths > 0 ? addMonthsClamped(startDate, contributionDurationMonths) : null;
+  const explicitMaturity = extractCalendarDate(params.maturityDate);
+  const maturityDate = totalLifecycleMonths > 0 ? addMonthsClamped(startDate, totalLifecycleMonths) : explicitMaturity || null;
+  return {
+    startDate,
+    contributionDurationMonths,
+    holdingDurationMonths,
+    totalLifecycleMonths,
+    contributionEndDate,
+    maturityDate
+  };
+}
+function buildInvestmentSchedule(inv, todayOverride) {
+  const todayCal = extractCalendarDate(todayOverride) || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const isRecurring = Boolean(inv.isRecurring);
+  const frequency = inv.frequency || "Monthly";
+  const stepMonths = getFrequencyStepMonths(frequency);
+  const dates = computeInvestmentDates({
+    startDate: inv.startDate,
+    investmentDate: inv.investmentDate,
+    contributionDurationMonths: inv.contributionDurationMonths,
+    holdingDurationMonths: inv.holdingDurationMonths,
+    durationMonths: inv.durationMonths,
+    maturityDate: inv.maturityDate
+  });
+  const startParts = parseCalendarParts(dates.startDate) || { year: 2026, month: 1, day: 1 };
+  const paymentDayOfMonth = Math.min(
+    31,
+    Math.max(1, Math.trunc(Number(inv.paymentDayOfMonth) || startParts.day))
+  );
+  const scheduledAmt = Math.max(
+    0,
+    Math.round(Number(inv.contributionAmountInPaise ?? inv.investedAmountInPaise) || 0)
+  );
+  const storedContribs = Array.isArray(inv.contributions) ? inv.contributions : [];
+  const primaryByPeriod = /* @__PURE__ */ new Map();
+  const extraContribs = [];
+  for (const c of storedContribs) {
+    if (c.isExtraContribution) {
+      extraContribs.push(c);
+    } else if (!primaryByPeriod.has(c.periodKey)) {
+      primaryByPeriod.set(c.periodKey, c);
+    } else {
+      const existing = primaryByPeriod.get(c.periodKey);
+      if (c.status === "Paid" && existing.status !== "Paid") {
+        primaryByPeriod.set(c.periodKey, c);
+      } else {
+        extraContribs.push(c);
+      }
+    }
+  }
+  const schedule = [];
+  const usedPeriods = /* @__PURE__ */ new Set();
+  if (isRecurring) {
+    const firstMonthCandidate = addMonthsClamped(dates.startDate, 0, paymentDayOfMonth);
+    const firstPeriodKey = firstMonthCandidate.slice(0, 7);
+    const hasInitialMonthStored = primaryByPeriod.has(firstPeriodKey);
+    const firstOffset = firstMonthCandidate < dates.startDate && !hasInitialMonthStored ? 1 : 0;
+    const totalInstallments = dates.contributionDurationMonths > 0 ? Math.max(1, Math.ceil(dates.contributionDurationMonths / stepMonths)) : Math.max(12, storedContribs.length + 12);
+    for (let idx = 0; idx < totalInstallments; idx++) {
+      const monthOffset = firstOffset + idx * stepMonths;
+      const computedDue = addMonthsClamped(dates.startDate, monthOffset, paymentDayOfMonth);
+      const periodKey = computedDue.slice(0, 7);
+      usedPeriods.add(periodKey);
+      const stored = primaryByPeriod.get(periodKey);
+      if (stored) {
+        let effectiveStatus = stored.status;
+        if (stored.status === "Deferred") {
+          const targetDate = extractCalendarDate(stored.deferredToDate) || stored.dueDate || computedDue;
+          if (todayCal > targetDate) {
+            effectiveStatus = "Overdue";
+          } else if (todayCal === targetDate) {
+            effectiveStatus = "Due";
+          } else {
+            effectiveStatus = "Deferred";
+          }
+        }
+        schedule.push({
+          periodKey,
+          dueDate: stored.dueDate || computedDue,
+          scheduledAmountInPaise: stored.scheduledAmountInPaise || scheduledAmt,
+          paidAmountInPaise: stored.paidAmountInPaise,
+          status: effectiveStatus,
+          paymentMethod: stored.paymentMethod,
+          sourceAccountId: stored.sourceAccountId,
+          creditCardId: stored.creditCardId,
+          transactionId: stored.transactionId,
+          paidDate: stored.paidDate,
+          reference: stored.reference,
+          notes: stored.notes,
+          deferredToDate: stored.deferredToDate,
+          contributionId: stored.id
+        });
+      } else {
+        const effectiveDue = idx === 0 && firstMonthCandidate < dates.startDate && hasInitialMonthStored ? dates.startDate : computedDue;
+        const status = effectiveDue < todayCal ? "Overdue" : effectiveDue === todayCal ? "Due" : "Upcoming";
+        schedule.push({
+          periodKey,
+          dueDate: effectiveDue,
+          scheduledAmountInPaise: scheduledAmt,
+          status
+        });
+      }
+    }
+  }
+  for (const c of storedContribs) {
+    if (c.isExtraContribution || !usedPeriods.has(c.periodKey)) {
+      schedule.push({
+        periodKey: c.periodKey,
+        dueDate: c.dueDate,
+        scheduledAmountInPaise: c.scheduledAmountInPaise,
+        paidAmountInPaise: c.paidAmountInPaise,
+        status: c.status,
+        paymentMethod: c.paymentMethod,
+        sourceAccountId: c.sourceAccountId,
+        creditCardId: c.creditCardId,
+        transactionId: c.transactionId,
+        paidDate: c.paidDate,
+        reference: c.reference,
+        notes: c.notes,
+        deferredToDate: c.deferredToDate,
+        contributionId: c.id,
+        isHistoricalExtra: true
+      });
+    }
+  }
+  schedule.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.periodKey.localeCompare(b.periodKey));
+  const primarySlots = schedule.filter((s) => !s.isHistoricalExtra);
+  const overdueCount = primarySlots.filter((s) => s.status === "Overdue").length;
+  const dueCount = primarySlots.filter((s) => s.status === "Due").length;
+  const paidCount = primarySlots.filter((s) => s.status === "Paid").length;
+  const skippedCount = primarySlots.filter((s) => s.status === "Skipped").length;
+  const deferredCount = primarySlots.filter((s) => s.status === "Deferred").length;
+  const upcomingCount = primarySlots.filter((s) => s.status === "Upcoming").length;
+  const totalScheduledInstallments = isRecurring ? primarySlots.length : 0;
+  const settledCount = paidCount + skippedCount;
+  const allScheduledSettled = isRecurring && primarySlots.length > 0 && primarySlots.every((s) => s.status === "Paid" || s.status === "Skipped");
+  const pastContributionEnd = Boolean(dates.contributionEndDate && todayCal >= dates.contributionEndDate);
+  const pastMaturity = Boolean(dates.maturityDate && todayCal >= dates.maturityDate);
+  let lifecycleStatus = "Active";
+  let isContributionCompleted = false;
+  if (pastMaturity) {
+    lifecycleStatus = "Matured";
+    isContributionCompleted = isRecurring ? allScheduledSettled || pastContributionEnd : true;
+  } else if (!isRecurring) {
+    if (dates.startDate > todayCal) {
+      lifecycleStatus = "Upcoming";
+    } else if (dates.maturityDate && todayCal < dates.maturityDate) {
+      lifecycleStatus = "Holding";
+      isContributionCompleted = true;
+    } else {
+      lifecycleStatus = "Active";
+    }
+  } else {
+    if (dates.startDate > todayCal && paidCount === 0 && skippedCount === 0) {
+      lifecycleStatus = "Upcoming";
+    } else if (allScheduledSettled || pastContributionEnd && overdueCount === 0 && dueCount === 0) {
+      isContributionCompleted = true;
+      if (dates.holdingDurationMonths > 0 && pastContributionEnd) {
+        lifecycleStatus = "Holding";
+      } else {
+        lifecycleStatus = "Contribution Completed";
+      }
+    } else {
+      lifecycleStatus = "Active";
+    }
+  }
+  const nextActionable = primarySlots.find((s) => s.status === "Overdue") || primarySlots.find((s) => s.status === "Due") || primarySlots.find((s) => s.status === "Deferred") || primarySlots.find((s) => s.status === "Upcoming") || null;
+  const progressPercent = totalScheduledInstallments > 0 ? Math.min(100, Math.round(settledCount / totalScheduledInstallments * 100)) : isContributionCompleted ? 100 : 0;
+  let lifecycleProgressPercent = progressPercent;
+  if (dates.maturityDate && dates.startDate) {
+    const totalDays = Math.max(1, calendarDaysBetween(dates.startDate, dates.maturityDate));
+    const elapsedDays = Math.max(0, calendarDaysBetween(dates.startDate, todayCal));
+    lifecycleProgressPercent = Math.min(100, Math.round(elapsedDays / totalDays * 100));
+  }
+  const notificationsEnabled = inv.notificationsEnabled !== false;
+  const reminderDaysBefore = Math.max(0, Math.min(15, Math.trunc(Number(inv.reminderDaysBefore) || 0)));
+  const dismissedPeriods = Array.isArray(inv.dismissedPeriods) ? inv.dismissedPeriods : [];
+  const snoozedUntil = inv.snoozedUntil || null;
+  const isSnoozed = Boolean(snoozedUntil && !Number.isNaN(Date.parse(snoozedUntil)) && Date.parse(snoozedUntil) > Date.now());
+  let isReminderDueNow = false;
+  let reminderPeriodKey = null;
+  if (isRecurring && notificationsEnabled && lifecycleStatus === "Active" && !isSnoozed && nextActionable) {
+    const effectiveTargetDate = nextActionable.status === "Deferred" && nextActionable.deferredToDate ? extractCalendarDate(nextActionable.deferredToDate) : nextActionable.dueDate;
+    const daysRemaining = calendarDaysBetween(todayCal, effectiveTargetDate);
+    if ((nextActionable.status === "Overdue" || nextActionable.status === "Due" || daysRemaining <= reminderDaysBefore) && !dismissedPeriods.includes(nextActionable.periodKey)) {
+      isReminderDueNow = true;
+      reminderPeriodKey = nextActionable.periodKey;
+    }
+  }
+  return {
+    schedule,
+    summary: {
+      isRecurring,
+      frequency,
+      paymentDayOfMonth,
+      startDate: dates.startDate,
+      contributionDurationMonths: dates.contributionDurationMonths,
+      holdingDurationMonths: dates.holdingDurationMonths,
+      totalLifecycleMonths: dates.totalLifecycleMonths,
+      contributionEndDate: dates.contributionEndDate,
+      maturityDate: dates.maturityDate,
+      lifecycleStatus,
+      isContributionCompleted,
+      nextPeriodKey: nextActionable ? nextActionable.periodKey : null,
+      nextDueDate: nextActionable ? nextActionable.deferredToDate || nextActionable.dueDate : null,
+      nextPaymentStatus: nextActionable ? nextActionable.status : null,
+      overdueCount,
+      dueCount,
+      paidCount,
+      skippedCount,
+      deferredCount,
+      upcomingCount,
+      totalScheduledInstallments,
+      progressPercent,
+      lifecycleProgressPercent,
+      notificationsEnabled,
+      reminderDaysBefore,
+      snoozedUntil,
+      isReminderDueNow,
+      reminderPeriodKey
+    }
+  };
+}
+var init_investmentSipUtils = __esm({
+  "backend/utils/investmentSipUtils.ts"() {
+    init_dateUtils();
+  }
+});
+
 // backend/services/cryptoService.ts
 import crypto from "crypto";
 function parseAes256Key(rawKey) {
@@ -1144,6 +1547,21 @@ async function persistSavingsGoal(goal) {
     }
   });
 }
+async function persistInvestment(inv) {
+  await persistEntityRecord({
+    opName: "persistInvestment",
+    harnessKey: "investments",
+    harnessMatch: (i) => i.id === inv.id,
+    model: InvestmentModel,
+    mongoFilter: { id: inv.id },
+    record: inv,
+    memUpdater: () => {
+      const idx = memoryDb.investments.findIndex((i) => i.id === inv.id);
+      if (idx >= 0) memoryDb.investments[idx] = inv;
+      else memoryDb.investments.push(inv);
+    }
+  });
+}
 async function persistFixedDeposit(fd) {
   await persistEntityRecord({
     opName: "persistFixedDeposit",
@@ -2160,6 +2578,10 @@ async function markAllNotificationsReadForUser(userId) {
   });
   saveDatabase();
 }
+async function findNotificationByIdForUser(id, userId) {
+  const list = await queryNotifications(userId);
+  return list.find((n) => n.id === id) || null;
+}
 async function queryAllUsersForScheduler(specificUserId) {
   if (isAuthoritativeMongoMode()) {
     return executeAuthoritativeMongo("queryAllUsersForScheduler", async (harness) => {
@@ -2604,8 +3026,23 @@ async function applyLedgerEffectsInTx(ctx, tx, userId) {
       break;
     }
     case "investment_deposit":
-      if (sourceAccountId) await adjustBank(sourceAccountId, -amountInPaise, "Source bank account");
-      else if (paymentMethod === "Cash") await creditCash(-amountInPaise, false);
+      if (paymentMethod === "Credit Card") {
+        if (!creditCardId) {
+          throw new FinancialValidationError("Credit card must be specified for credit card investment contribution", 400);
+        }
+        const card = await ctx.getCreditCard(creditCardId, userId);
+        if (!card) throw new FinancialValidationError("Selected credit card not found or unauthorized", 404);
+        if (!isActiveRecordFilter(card)) {
+          throw new FinancialValidationError("Cannot charge investment contribution to a closed or deactivated credit card", 400);
+        }
+        card.outstandingBalanceInPaise += amountInPaise;
+        card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+        await ctx.upsertCreditCard(card);
+      } else if (sourceAccountId) {
+        await adjustBank(sourceAccountId, -amountInPaise, "Source bank account");
+      } else if (paymentMethod === "Cash") {
+        await creditCash(-amountInPaise, false);
+      }
       break;
     case "savings_deposit":
       if (sourceAccountId) await adjustBank(sourceAccountId, -amountInPaise, "Source bank account");
@@ -2698,8 +3135,18 @@ async function reverseLedgerEffectsInTx(ctx, tx, userId) {
       }
       break;
     case "investment_deposit":
-      if (sourceAccountId) await adjustBankIfPresent(sourceAccountId, amountInPaise);
-      else if (paymentMethod === "Cash") await adjustCashIfPresent(amountInPaise);
+      if (paymentMethod === "Credit Card" && creditCardId) {
+        const card = await ctx.getCreditCard(creditCardId, userId);
+        if (card) {
+          card.outstandingBalanceInPaise = Math.max(0, card.outstandingBalanceInPaise - amountInPaise);
+          card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+          await ctx.upsertCreditCard(card);
+        }
+      } else if (sourceAccountId) {
+        await adjustBankIfPresent(sourceAccountId, amountInPaise);
+      } else if (paymentMethod === "Cash") {
+        await adjustCashIfPresent(amountInPaise);
+      }
       break;
     case "savings_deposit":
       if (sourceAccountId) await adjustBankIfPresent(sourceAccountId, amountInPaise);
@@ -3101,6 +3548,12 @@ async function updateTransactionAtomic(id, userId, patch, incomingDateIso) {
     const nextSourceAccountId = patch.sourceAccountId !== void 0 ? patch.sourceAccountId || void 0 : existingTx.sourceAccountId;
     const nextDestAccountId = patch.destinationAccountId !== void 0 ? patch.destinationAccountId || void 0 : existingTx.destinationAccountId;
     const nextCreditCardId = patch.creditCardId !== void 0 ? patch.creditCardId || void 0 : existingTx.creditCardId;
+    if (nextPaymentMethod === "Credit Card" && !nextCreditCardId) {
+      throw new FinancialValidationError("Please select a valid credit card", 400);
+    }
+    if (nextPaymentMethod === "Bank Account" && nextType === "investment_deposit" && !nextSourceAccountId) {
+      throw new FinancialValidationError("Please select a valid source bank account", 400);
+    }
     if (nextSourceAccountId) {
       const bank = await ctx.getBank(nextSourceAccountId, userId);
       if (!bank) throw new FinancialValidationError("Selected source bank account not found or unauthorized", 404);
@@ -3125,9 +3578,9 @@ async function updateTransactionAtomic(id, userId, patch, incomingDateIso) {
       customSubCategory: patch.customSubCategory !== void 0 ? patch.customSubCategory : existingTx.customSubCategory,
       paymentMethod: nextPaymentMethod,
       amountInPaise: nextAmount,
-      sourceAccountId: nextSourceAccountId,
+      sourceAccountId: nextPaymentMethod === "Bank Account" || nextType === "transfer" ? nextSourceAccountId : void 0,
       destinationAccountId: nextDestAccountId,
-      creditCardId: nextCreditCardId,
+      creditCardId: nextPaymentMethod === "Credit Card" ? nextCreditCardId : void 0,
       description: patch.description !== void 0 ? String(patch.description) : existingTx.description,
       notes: patch.notes !== void 0 ? patch.notes : existingTx.notes,
       id: existingTx.id,
@@ -3143,6 +3596,21 @@ async function deleteTransactionAtomic(id, userId) {
     const existingTx = await ctx.getTransaction(id, userId);
     if (!existingTx) throw new FinancialValidationError("Transaction not found", 404);
     await reverseLedgerEffectsInTx(ctx, existingTx, userId);
+    if (existingTx.type === "investment_deposit" && existingTx.metadata?.investmentId) {
+      const inv = await ctx.getInvestment(String(existingTx.metadata.investmentId), userId);
+      if (inv && Array.isArray(inv.contributions)) {
+        const contribId = existingTx.metadata.contributionId;
+        const nextContribs = inv.contributions.filter(
+          (c) => contribId ? c.id !== contribId : c.transactionId !== existingTx.id
+        );
+        if (nextContribs.length !== inv.contributions.length) {
+          inv.contributions = nextContribs;
+          inv.investedAmountInPaise = Math.max(0, inv.investedAmountInPaise - existingTx.amountInPaise);
+          inv.currentValueInPaise = Math.max(0, inv.currentValueInPaise - existingTx.amountInPaise);
+          await ctx.upsertInvestment(inv);
+        }
+      }
+    }
     await ctx.removeTransaction(existingTx.id, userId);
   });
 }
@@ -3171,13 +3639,43 @@ async function upsertBudgetForUser(userId, targetMonthYear, userDefaultBudget, d
     return allocation;
   });
 }
-async function createInvestmentAtomic(userId, newInv, sourceAccountId) {
+async function createInvestmentAtomic(userId, newInv, fundingOrSourceAccountId) {
   return runAuthoritativeFinancialTransaction("createInvestment", async (ctx) => {
-    if (sourceAccountId) {
-      const bank = await ctx.getBank(sourceAccountId, userId);
-      if (!bank) throw new FinancialValidationError("Source bank account not found or unauthorized", 404);
-      if (!isActiveRecordFilter(bank)) throw new FinancialValidationError("Cannot fund investment using a closed bank account", 400);
-      const tx = {
+    const funding = typeof fundingOrSourceAccountId === "string" ? { paymentMethod: "Bank Account", sourceAccountId: fundingOrSourceAccountId, recordInitialPayment: true } : fundingOrSourceAccountId || {};
+    if (funding.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, funding.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError("Duplicate investment creation prevented.", 409, void 0, { transaction: dup });
+      }
+    }
+    const effectiveMethod = funding.paymentMethod || (funding.creditCardId ? "Credit Card" : funding.sourceAccountId ? "Bank Account" : void 0);
+    const shouldRecordPayment = funding.recordInitialPayment !== false && Boolean(effectiveMethod);
+    let createdTx;
+    if (shouldRecordPayment && effectiveMethod) {
+      if (effectiveMethod === "Bank Account") {
+        if (!funding.sourceAccountId) {
+          throw new FinancialValidationError("Source bank account is required when funding via Bank Account", 400);
+        }
+        const bank = await ctx.getBank(funding.sourceAccountId, userId);
+        if (!bank) throw new FinancialValidationError("Source bank account not found or unauthorized", 404);
+        if (!isActiveRecordFilter(bank)) {
+          throw new FinancialValidationError("Cannot fund investment using a closed bank account", 400);
+        }
+      } else if (effectiveMethod === "Credit Card") {
+        if (!funding.creditCardId) {
+          throw new FinancialValidationError("Credit card must be selected when funding via Credit Card", 400);
+        }
+        const card = await ctx.getCreditCard(funding.creditCardId, userId);
+        if (!card) throw new FinancialValidationError("Selected credit card not found or unauthorized", 404);
+        if (!isActiveRecordFilter(card)) {
+          throw new FinancialValidationError("Cannot fund investment using a closed credit card", 400);
+        }
+      }
+      const calDate = extractCalendarDate(newInv.startDate || newInv.investmentDate) || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      const periodKey = calDate.slice(0, 7);
+      const contributionId = generateSecureId("contrib");
+      const refText = funding.reference?.trim() || void 0;
+      createdTx = {
         id: generateSecureId("tx-inv"),
         userId,
         date: newInv.investmentDate,
@@ -3185,17 +3683,250 @@ async function createInvestmentAtomic(userId, newInv, sourceAccountId) {
         mainCategory: "Investment",
         subCategory: newInv.type,
         amountInPaise: newInv.investedAmountInPaise,
-        paymentMethod: "Bank Account",
-        sourceAccountId,
-        description: `Investment asset purchase: ${newInv.name}`,
+        paymentMethod: effectiveMethod,
+        sourceAccountId: effectiveMethod === "Bank Account" ? funding.sourceAccountId : void 0,
+        creditCardId: effectiveMethod === "Credit Card" ? funding.creditCardId : void 0,
+        description: `Investment contribution: ${newInv.name}`,
+        notes: refText ? `Ref: ${refText}` : newInv.notes,
         status: "Completed",
+        idempotencyKey: funding.idempotencyKey,
+        metadata: {
+          investmentId: newInv.id,
+          contributionId,
+          periodKey,
+          reference: refText,
+          isSipContribution: Boolean(newInv.isRecurring)
+        },
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      await applyLedgerEffectsInTx(ctx, tx, userId);
-      await ctx.upsertTransaction(tx);
+      await applyLedgerEffectsInTx(ctx, createdTx, userId);
+      await ctx.upsertTransaction(createdTx);
+      const initialContrib = {
+        id: contributionId,
+        periodKey,
+        dueDate: calDate,
+        scheduledAmountInPaise: newInv.contributionAmountInPaise || newInv.investedAmountInPaise,
+        paidAmountInPaise: newInv.investedAmountInPaise,
+        status: "Paid",
+        paymentMethod: effectiveMethod,
+        sourceAccountId: createdTx.sourceAccountId,
+        creditCardId: createdTx.creditCardId,
+        transactionId: createdTx.id,
+        paidDate: newInv.investmentDate,
+        reference: refText,
+        notes: newInv.notes,
+        idempotencyKey: funding.idempotencyKey,
+        createdAt: createdTx.createdAt
+      };
+      newInv.contributions = [...newInv.contributions || [], initialContrib];
     }
     await ctx.upsertInvestment(newInv);
-    return newInv;
+    return { investment: newInv, transaction: createdTx };
+  });
+}
+async function payInvestmentContributionAtomic(userId, investmentId, input) {
+  return runAuthoritativeFinancialTransaction("payInvestmentContribution", async (ctx) => {
+    if (input.idempotencyKey) {
+      const dupTx = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dupTx) {
+        throw new FinancialValidationError("Duplicate investment contribution prevented.", 409, "DUPLICATE_IDEMPOTENCY_KEY", {
+          transaction: dupTx
+        });
+      }
+    }
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError("Investment not found or unauthorized", 404);
+    }
+    const existingContribs = Array.isArray(inv.contributions) ? [...inv.contributions] : [];
+    if (input.idempotencyKey && existingContribs.some((c) => c.idempotencyKey === input.idempotencyKey)) {
+      throw new FinancialValidationError("Duplicate investment contribution prevented.", 409, "DUPLICATE_IDEMPOTENCY_KEY");
+    }
+    const existingPaidForPeriod = existingContribs.find(
+      (c) => c.periodKey === input.periodKey && c.status === "Paid" && !c.isExtraContribution
+    );
+    if (existingPaidForPeriod && !input.allowDuplicatePeriod) {
+      throw new FinancialValidationError(
+        `Contribution for ${input.periodKey} is already marked Paid. Use separate extra contribution mode to record an additional payment.`,
+        409,
+        "DUPLICATE_PERIOD_CONTRIBUTION"
+      );
+    }
+    if (input.paymentMethod === "Bank Account") {
+      if (!input.sourceAccountId) {
+        throw new FinancialValidationError("Please select an active bank account", 400);
+      }
+      const bank = await ctx.getBank(input.sourceAccountId, userId);
+      if (!bank) throw new FinancialValidationError("Selected bank account not found or unauthorized", 404);
+      if (!isActiveRecordFilter(bank)) {
+        throw new FinancialValidationError("Cannot pay investment contribution using a closed bank account", 400);
+      }
+    } else if (input.paymentMethod === "Credit Card") {
+      if (!input.creditCardId) {
+        throw new FinancialValidationError("Please select an active credit card", 400);
+      }
+      const card = await ctx.getCreditCard(input.creditCardId, userId);
+      if (!card) throw new FinancialValidationError("Selected credit card not found or unauthorized", 404);
+      if (!isActiveRecordFilter(card)) {
+        throw new FinancialValidationError("Cannot pay investment contribution using a closed credit card", 400);
+      }
+    }
+    const amt = Math.round(Number(input.amountInPaise));
+    if (!Number.isFinite(amt) || amt <= 0) {
+      throw new FinancialValidationError("Contribution amount must be a positive integer in paise", 400);
+    }
+    const contributionId = generateSecureId("contrib");
+    const paidCalDate = extractCalendarDate(input.paymentDateIso) || input.periodKey + "-01";
+    const dueDateCal = extractCalendarDate(input.dueDate) || addMonthsClamped(`${input.periodKey}-01`, 0, inv.paymentDayOfMonth || Number(paidCalDate.slice(8, 10)) || 1);
+    const refText = input.reference?.trim() || void 0;
+    const noteParts = [refText ? `Ref: ${refText}` : "", input.notes?.trim() || ""].filter(Boolean);
+    const tx = {
+      id: generateSecureId("tx-sip"),
+      userId,
+      date: input.paymentDateIso,
+      type: "investment_deposit",
+      mainCategory: "Investment",
+      subCategory: inv.type,
+      amountInPaise: amt,
+      paymentMethod: input.paymentMethod,
+      sourceAccountId: input.paymentMethod === "Bank Account" ? input.sourceAccountId : void 0,
+      creditCardId: input.paymentMethod === "Credit Card" ? input.creditCardId : void 0,
+      description: `${inv.isRecurring ? "SIP Contribution" : "Investment Contribution"}: ${inv.name} (${input.periodKey})`,
+      notes: noteParts.length > 0 ? noteParts.join(" | ") : void 0,
+      status: "Completed",
+      idempotencyKey: input.idempotencyKey,
+      metadata: {
+        investmentId: inv.id,
+        contributionId,
+        periodKey: input.periodKey,
+        reference: refText,
+        isSipContribution: true,
+        isExtraContribution: Boolean(existingPaidForPeriod && input.allowDuplicatePeriod)
+      },
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    await applyLedgerEffectsInTx(ctx, tx, userId);
+    await ctx.upsertTransaction(tx);
+    const isExtra = Boolean(existingPaidForPeriod && input.allowDuplicatePeriod);
+    const newContribution = {
+      id: contributionId,
+      periodKey: input.periodKey,
+      dueDate: dueDateCal,
+      scheduledAmountInPaise: inv.contributionAmountInPaise || amt,
+      paidAmountInPaise: amt,
+      status: "Paid",
+      paymentMethod: input.paymentMethod,
+      sourceAccountId: tx.sourceAccountId,
+      creditCardId: tx.creditCardId,
+      transactionId: tx.id,
+      paidDate: input.paymentDateIso,
+      reference: refText,
+      notes: input.notes?.trim() || void 0,
+      isExtraContribution: isExtra,
+      idempotencyKey: input.idempotencyKey,
+      createdAt: tx.createdAt
+    };
+    const nextContribs = isExtra ? [...existingContribs, newContribution] : [
+      ...existingContribs.filter(
+        (c) => !(c.periodKey === input.periodKey && c.status !== "Paid" && !c.isExtraContribution)
+      ),
+      newContribution
+    ];
+    inv.contributions = nextContribs;
+    inv.investedAmountInPaise = (Number(inv.investedAmountInPaise) || 0) + amt;
+    inv.currentValueInPaise = (Number(inv.currentValueInPaise) || 0) + amt;
+    inv.snoozedUntil = void 0;
+    if (input.updateDefaultPaymentMethod) {
+      inv.defaultPaymentMethod = input.paymentMethod;
+      inv.defaultSourceAccountId = input.paymentMethod === "Bank Account" ? input.sourceAccountId : void 0;
+      inv.defaultCreditCardId = input.paymentMethod === "Credit Card" ? input.creditCardId : void 0;
+    }
+    await ctx.upsertInvestment(inv);
+    return {
+      investment: inv,
+      contribution: newContribution,
+      transaction: tx,
+      bank: tx.sourceAccountId ? await ctx.getBank(tx.sourceAccountId, userId) : null,
+      card: tx.creditCardId ? await ctx.getCreditCard(tx.creditCardId, userId) : null,
+      cash: input.paymentMethod === "Cash" ? await ctx.getCashWallet(userId) : null
+    };
+  });
+}
+async function skipOrDeferInvestmentContributionAtomic(userId, investmentId, input) {
+  return runAuthoritativeFinancialTransaction("skipOrDeferInvestmentContribution", async (ctx) => {
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError("Investment not found or unauthorized", 404);
+    }
+    const existingContribs = Array.isArray(inv.contributions) ? [...inv.contributions] : [];
+    const existingPaid = existingContribs.find(
+      (c) => c.periodKey === input.periodKey && c.status === "Paid" && !c.isExtraContribution
+    );
+    if (existingPaid) {
+      throw new FinancialValidationError(
+        `Contribution for ${input.periodKey} is already Paid and cannot be skipped or deferred.`,
+        409
+      );
+    }
+    const dueDateCal = extractCalendarDate(input.dueDate) || addMonthsClamped(`${input.periodKey}-01`, 0, inv.paymentDayOfMonth || 1);
+    if (input.action === "defer" && !extractCalendarDate(input.deferredToDate)) {
+      throw new FinancialValidationError("A valid target date (YYYY-MM-DD) is required when deferring a contribution", 400);
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const record = {
+      id: generateSecureId("contrib"),
+      periodKey: input.periodKey,
+      dueDate: dueDateCal,
+      scheduledAmountInPaise: inv.contributionAmountInPaise || inv.investedAmountInPaise || 0,
+      status: input.action === "skip" ? "Skipped" : "Deferred",
+      deferredToDate: input.action === "defer" ? extractCalendarDate(input.deferredToDate) : void 0,
+      notes: input.notes?.trim() || void 0,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    const nextContribs = [
+      ...existingContribs.filter((c) => !(c.periodKey === input.periodKey && !c.isExtraContribution)),
+      record
+    ];
+    inv.contributions = nextContribs;
+    if (input.action === "skip") {
+      inv.snoozedUntil = void 0;
+    }
+    await ctx.upsertInvestment(inv);
+    return { investment: inv, contribution: record };
+  });
+}
+async function updateInvestmentNotificationsAtomic(userId, investmentId, input) {
+  return runAuthoritativeFinancialTransaction("updateInvestmentNotifications", async (ctx) => {
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError("Investment not found or unauthorized", 404);
+    }
+    if (input.notificationsEnabled !== void 0) {
+      inv.notificationsEnabled = Boolean(input.notificationsEnabled);
+    }
+    if (input.reminderDaysBefore !== void 0) {
+      const days = Math.max(0, Math.min(15, Math.trunc(Number(input.reminderDaysBefore) || 0)));
+      inv.reminderDaysBefore = days;
+    }
+    if (input.action === "dismiss" && input.periodKey) {
+      const existingDismissed = Array.isArray(inv.dismissedPeriods) ? inv.dismissedPeriods : [];
+      if (!existingDismissed.includes(input.periodKey)) {
+        inv.dismissedPeriods = [...existingDismissed, input.periodKey];
+      }
+      inv.snoozedUntil = void 0;
+    } else if (input.action === "remind_later") {
+      if (input.snoozeUntil && !Number.isNaN(Date.parse(input.snoozeUntil))) {
+        inv.snoozedUntil = new Date(input.snoozeUntil).toISOString();
+      } else {
+        const hours = Math.max(1, Math.min(24 * 30, Number(input.snoozeHours) || 24));
+        inv.snoozedUntil = new Date(Date.now() + hours * 36e5).toISOString();
+      }
+    } else if (input.action === "clear_snooze") {
+      inv.snoozedUntil = void 0;
+    }
+    await ctx.upsertInvestment(inv);
+    return inv;
   });
 }
 async function updateInvestmentForUser(id, userId, updater) {
@@ -4191,6 +4922,8 @@ async function seedDemoUserAndScenarios(targetUserId) {
 var DEFAULT_DATA_DIR, DEFAULT_DATA_FILE, testDataDirOverride, diskPersistenceEnabled, diskPersistenceHook, blockedRealDbWriteCount, CriticalMigrationError, TestIsolationError, DatabaseUnavailableError, FinancialValidationError, ISO_LOCK_TIMESTAMP_REGEX, mongoTestHarness, authoritativeMongoOverrideForTest, memoryDb, mongoConnected, mongoError, UserSchema, BankAccountSchema, CashWalletSchema, CreditCardSchema, TransactionSchema, BudgetAllocationSchema, EmergencyFundSchema, SavingsGoalSchema, InvestmentSchema, FixedDepositSchema, NotificationSchema, EmailLogSchema, RefreshTokenSchema, EmailVerificationSchema, UserModel, RefreshTokenModel, EmailVerificationModel, BankAccountModel, CashWalletModel, CreditCardModel, TransactionModel, BudgetAllocationModel, EmergencyFundModel, SavingsGoalModel, InvestmentModel, FixedDepositModel, NotificationModel, EmailLogModel, MigrationSchema, MigrationModel, AuditBudgetSnapshotSchema, AuditBudgetSnapshotModel, ImprovementRequestSchema, SupportConversationSchema, EmailOutboxSchema, ImprovementRequestModel, SupportConversationModel, EmailOutboxModel, AdminAuditLogSchema, AdminAuditLogModel, TokenRotationRejectedError;
 var init_db = __esm({
   "backend/db.ts"() {
+    init_dateUtils();
+    init_investmentSipUtils();
     init_cryptoService();
     DEFAULT_DATA_DIR = path.resolve(process.cwd(), ".data");
     DEFAULT_DATA_FILE = path.join(DEFAULT_DATA_DIR, "db.json");
@@ -4385,7 +5118,24 @@ var init_db = __esm({
       maturityDate: { type: String },
       expectedReturnRate: { type: Number },
       riskLevel: { type: String, default: "Moderate Risk" },
-      notes: { type: String }
+      notes: { type: String },
+      isRecurring: { type: Boolean, default: false },
+      frequency: { type: String },
+      contributionAmountInPaise: { type: Number },
+      contributionDurationMonths: { type: Number },
+      holdingDurationMonths: { type: Number },
+      paymentDayOfMonth: { type: Number },
+      startDate: { type: String },
+      contributionEndDate: { type: String },
+      defaultPaymentMethod: { type: String },
+      defaultSourceAccountId: { type: String },
+      defaultCreditCardId: { type: String },
+      notificationsEnabled: { type: Boolean },
+      reminderDaysBefore: { type: Number },
+      lastReminderSentForPeriod: { type: String },
+      snoozedUntil: { type: String },
+      dismissedPeriods: [{ type: String }],
+      contributions: [{ type: mongoose.Schema.Types.Mixed }]
     });
     FixedDepositSchema = new mongoose.Schema({
       id: { type: String, required: true, unique: true },
@@ -5896,7 +6646,13 @@ var LedgerService = class {
         if (efWithdraw) efWithdraw.currentBalanceInPaise += amountInPaise;
         break;
       case "investment_deposit":
-        if (sourceAccountId) {
+        if (paymentMethod === "Credit Card" && creditCardId) {
+          const card = db.creditCards.find((c) => c.id === creditCardId);
+          if (card) {
+            card.outstandingBalanceInPaise = Math.max(0, card.outstandingBalanceInPaise - amountInPaise);
+            card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+          }
+        } else if (sourceAccountId) {
           const bank = db.bankAccounts.find((b) => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise += amountInPaise;
         } else if (paymentMethod === "Cash") {
@@ -6045,7 +6801,13 @@ var LedgerService = class {
         }
         break;
       case "investment_deposit":
-        if (sourceAccountId) {
+        if (paymentMethod === "Credit Card") {
+          if (!creditCardId) throw new Error("Credit card must be specified for credit card investment contribution");
+          const invCard = db.creditCards.find((c) => c.id === creditCardId);
+          if (!invCard) throw new Error("Credit card not found");
+          invCard.outstandingBalanceInPaise += amountInPaise;
+          invCard.availableCreditInPaise = invCard.creditLimitInPaise - invCard.outstandingBalanceInPaise;
+        } else if (sourceAccountId) {
           const bank = db.bankAccounts.find((b) => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise -= amountInPaise;
         } else if (paymentMethod === "Cash") {
@@ -6098,120 +6860,7 @@ var LedgerService = class {
 
 // backend/services/analyticsService.ts
 init_db();
-
-// backend/utils/dateUtils.ts
-var MONTH_SHORT_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-function getMonthShortLabel(month) {
-  return MONTH_SHORT_NAMES[(month - 1 + 12) % 12] || "Jan";
-}
-function getCurrentMonthYear(now = /* @__PURE__ */ new Date()) {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  return `${y}-${m}`;
-}
-function getDaysInMonth(year, month) {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
-function parseMonthYear(monthParam, yearParam, monthNumParam) {
-  if (typeof monthParam === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam.trim())) {
-    const [yStr, mStr] = monthParam.trim().split("-");
-    const year2 = parseInt(yStr, 10);
-    const month2 = parseInt(mStr, 10);
-    if (year2 >= 1900 && year2 <= 2100) {
-      return { year: year2, month: month2, monthYear: `${year2}-${String(month2).padStart(2, "0")}` };
-    }
-  }
-  const parsedYear = yearParam !== void 0 ? parseInt(String(yearParam), 10) : NaN;
-  const rawMonthCandidate = monthNumParam !== void 0 ? monthNumParam : monthParam;
-  const parsedMonth = rawMonthCandidate !== void 0 ? parseInt(String(rawMonthCandidate), 10) : NaN;
-  if (!isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 && !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
-    return {
-      year: parsedYear,
-      month: parsedMonth,
-      monthYear: `${parsedYear}-${String(parsedMonth).padStart(2, "0")}`
-    };
-  }
-  const now = /* @__PURE__ */ new Date();
-  const year = !isNaN(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : now.getFullYear();
-  const month = !isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12 ? parsedMonth : now.getMonth() + 1;
-  return {
-    year,
-    month,
-    monthYear: `${year}-${String(month).padStart(2, "0")}`
-  };
-}
-function getMonthBounds(year, month) {
-  const daysInMonth = getDaysInMonth(year, month);
-  const mm = String(month).padStart(2, "0");
-  const dd = String(daysInMonth).padStart(2, "0");
-  const monthYear = `${year}-${mm}`;
-  const startDate = `${monthYear}-01`;
-  const endDate = `${monthYear}-${dd}`;
-  return {
-    year,
-    month,
-    monthYear,
-    daysInMonth,
-    startDate,
-    endDate,
-    startIso: `${startDate}T00:00:00.000Z`,
-    endIso: `${endDate}T23:59:59.999Z`
-  };
-}
-function getYearBounds(year) {
-  return {
-    year,
-    startDate: `${year}-01-01`,
-    endDate: `${year}-12-31`,
-    startIso: `${year}-01-01T00:00:00.000Z`,
-    endIso: `${year}-12-31T23:59:59.999Z`
-  };
-}
-function shiftMonthYear(monthYear, deltaMonths) {
-  const { year, month } = parseMonthYear(monthYear);
-  const zeroBased = year * 12 + (month - 1) + deltaMonths;
-  const newYear = Math.floor(zeroBased / 12);
-  const newMonth = (zeroBased % 12 + 12) % 12 + 1;
-  return `${newYear}-${String(newMonth).padStart(2, "0")}`;
-}
-function extractCalendarDate(dateInput) {
-  if (!dateInput) return "";
-  if (typeof dateInput === "string") {
-    const trimmed = dateInput.trim();
-    const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
-    if (match) return match[1];
-    const parsed = new Date(trimmed);
-    if (!isNaN(parsed.getTime())) {
-      return parsed.toISOString().slice(0, 10);
-    }
-    return "";
-  }
-  if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
-    return dateInput.toISOString().slice(0, 10);
-  }
-  return "";
-}
-function isDateInRange(dateInput, startDate, endDate) {
-  const calDate = extractCalendarDate(dateInput);
-  if (!calDate) return false;
-  return calDate >= startDate && calDate <= endDate;
-}
-function normalizeTransactionDate(dateInput) {
-  if (!dateInput || typeof dateInput !== "string" || !dateInput.trim()) {
-    return (/* @__PURE__ */ new Date()).toISOString();
-  }
-  const trimmed = dateInput.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return `${trimmed}T12:00:00.000Z`;
-  }
-  const parsed = new Date(trimmed);
-  if (isNaN(parsed.getTime())) {
-    return (/* @__PURE__ */ new Date()).toISOString();
-  }
-  return parsed.toISOString();
-}
-
-// backend/services/analyticsService.ts
+init_dateUtils();
 var NON_ORDINARY_EXPENSE_CATEGORIES = /* @__PURE__ */ new Set([
   "investment",
   "transfer",
@@ -7284,12 +7933,16 @@ async function getAnalyticsOverview(userId, monthParam, yearParam, monthNumParam
 }
 
 // backend/routes/api.ts
+init_dateUtils();
+init_investmentSipUtils();
 init_emailService();
 
 // backend/services/scheduler.ts
 init_db();
 init_emailService();
 import cron from "node-cron";
+init_dateUtils();
+init_investmentSipUtils();
 init_backupService();
 init_cryptoService();
 var SchedulerService = class {
@@ -7366,10 +8019,11 @@ var SchedulerService = class {
     const todayIso = now.toISOString();
     const currentMonthYear = getCurrentMonthYear(now);
     for (const user of users) {
-      const [userCards, userFDs, accounts, existingNotifs] = await Promise.all([
+      const [userCards, userFDs, accounts, userInvestments, existingNotifs] = await Promise.all([
         queryCreditCards(user.id, { activeOnly: true }),
         queryFixedDeposits(user.id, { activeOnly: true }),
         queryBankAccounts(user.id, { activeOnly: true }),
+        queryInvestments(user.id),
         queryNotifications(user.id)
       ]);
       for (const card of userCards) {
@@ -7502,6 +8156,43 @@ var SchedulerService = class {
         if (err?.name === "DatabaseUnavailableError") throw err;
         console.warn("[Scheduler] Budget check skipped:", sanitizeApplicationLog(err?.message));
       }
+      const todayCal = todayIso.slice(0, 10);
+      for (const inv of userInvestments) {
+        if (!inv.isRecurring || inv.notificationsEnabled === false) continue;
+        const { summary } = buildInvestmentSchedule(inv, todayCal);
+        if (!summary.isReminderDueNow || !summary.reminderPeriodKey) continue;
+        const periodKey = summary.reminderPeriodKey;
+        if (inv.lastReminderSentForPeriod === periodKey) continue;
+        const alreadyNotified = existingNotifs.some(
+          (n) => n.type === "investment_sip" && n.metadata?.investmentId === inv.id && n.metadata?.periodKey === periodKey
+        );
+        if (alreadyNotified) continue;
+        const amtPaise = inv.contributionAmountInPaise || inv.investedAmountInPaise || 0;
+        const formattedAmt = (amtPaise / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+        const statusWord = summary.nextPaymentStatus === "Overdue" ? "Overdue" : "Due";
+        const notif = {
+          id: generateSecureId("notif-sip"),
+          userId: user.id,
+          title: `SIP Reminder (${statusWord}): ${inv.name}`,
+          message: `Recurring ${summary.frequency} contribution of ${formattedAmt} for ${periodKey} is ${statusWord.toLowerCase()} (due ${summary.nextDueDate || "this month"}).`,
+          type: "investment_sip",
+          isRead: false,
+          metadata: {
+            investmentId: inv.id,
+            periodKey,
+            dueDate: summary.nextDueDate,
+            amountInPaise: amtPaise,
+            status: summary.nextPaymentStatus
+          },
+          createdAt: todayIso
+        };
+        await persistNotification(notif);
+        existingNotifs.unshift(notif);
+        await persistInvestment({
+          ...inv,
+          lastReminderSentForPeriod: periodKey
+        });
+      }
     }
   }
 };
@@ -7511,6 +8202,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
 // backend/services/aiContextService.ts
 init_db();
+init_dateUtils();
 import crypto5 from "crypto";
 function paiseToInr(paise) {
   const num = Number(paise);
@@ -11413,6 +12105,21 @@ router.post("/budget/total", authenticate, async (req, res) => {
     return sendFinancialError(res, err, "Failed to update total monthly budget");
   }
 });
+function enrichInvestmentWithSip(inv) {
+  const invested = Number(inv.investedAmountInPaise) || 0;
+  const current = Number(inv.currentValueInPaise) || 0;
+  const gainLoss = current - invested;
+  const retPct = invested > 0 ? Number((gainLoss / invested * 100).toFixed(2)) : 0;
+  const { summary } = buildInvestmentSchedule(inv);
+  return {
+    ...inv,
+    gainLossInPaise: gainLoss,
+    returnPercentage: retPct,
+    sipSummary: summary
+  };
+}
+var VALID_SIP_FREQUENCIES = /* @__PURE__ */ new Set(["Monthly", "Quarterly", "Half-Yearly", "Yearly"]);
+var VALID_INV_PAYMENT_METHODS = /* @__PURE__ */ new Set(["Bank Account", "Cash", "Credit Card"]);
 router.get("/investments", authenticate, async (req, res) => {
   try {
     const investments = await queryInvestments(req.user.id);
@@ -11420,17 +12127,7 @@ router.get("/investments", authenticate, async (req, res) => {
     const totalCurrent = investments.reduce((sum, i) => sum + (Number(i.currentValueInPaise) || 0), 0);
     const totalGainLoss = totalCurrent - totalInvested;
     const returnPercentage = totalInvested > 0 ? Number((totalGainLoss / totalInvested * 100).toFixed(2)) : 0;
-    const enrichedInvestments = investments.map((inv) => {
-      const invested = Number(inv.investedAmountInPaise) || 0;
-      const current = Number(inv.currentValueInPaise) || 0;
-      const gainLoss = current - invested;
-      const retPct = invested > 0 ? Number((gainLoss / invested * 100).toFixed(2)) : 0;
-      return {
-        ...inv,
-        gainLossInPaise: gainLoss,
-        returnPercentage: retPct
-      };
-    });
+    const enrichedInvestments = investments.map(enrichInvestmentWithSip);
     return res.json({
       investments: enrichedInvestments,
       totalInvestedInPaise: totalInvested,
@@ -11445,6 +12142,7 @@ router.get("/investments", authenticate, async (req, res) => {
 router.post("/investments", authenticate, async (req, res) => {
   return withUserLock(req.user.id, async () => {
     try {
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
       const {
         name,
         type,
@@ -11457,8 +12155,26 @@ router.post("/investments", authenticate, async (req, res) => {
         expectedReturnRate,
         riskLevel,
         notes,
-        sourceAccountId
-      } = req.body;
+        paymentMethod,
+        sourceAccountId,
+        creditCardId,
+        reference,
+        recordInitialPayment,
+        idempotencyKey,
+        isRecurring,
+        frequency,
+        contributionAmountInPaise,
+        contributionDurationMonths,
+        holdingDurationMonths,
+        paymentDayOfMonth,
+        startDate,
+        maturityDate,
+        defaultPaymentMethod,
+        defaultSourceAccountId,
+        defaultCreditCardId,
+        notificationsEnabled,
+        reminderDaysBefore
+      } = body;
       if (!name || typeof name !== "string" || !name.trim()) {
         return res.status(400).json({ error: "Asset name is required" });
       }
@@ -11471,6 +12187,9 @@ router.post("/investments", authenticate, async (req, res) => {
       let invAmount = Number(investedAmountInPaise);
       if ((isNaN(invAmount) || invAmount <= 0) && parsedUnits && parsedBuyPrice) {
         invAmount = Math.round(parsedUnits * parsedBuyPrice);
+      }
+      if ((isNaN(invAmount) || invAmount <= 0) && isRecurring && Number(contributionAmountInPaise) > 0) {
+        invAmount = Math.round(Number(contributionAmountInPaise));
       }
       if (isNaN(invAmount) || invAmount <= 0) {
         return res.status(400).json({ error: "Invested principal must be a positive number greater than zero" });
@@ -11485,6 +12204,23 @@ router.post("/investments", authenticate, async (req, res) => {
       if (isNaN(currVal) || currVal < 0) {
         return res.status(400).json({ error: "Current market value must be a non-negative number" });
       }
+      const effectiveMethod = paymentMethod && VALID_INV_PAYMENT_METHODS.has(String(paymentMethod)) ? String(paymentMethod) : creditCardId ? "Credit Card" : sourceAccountId ? "Bank Account" : void 0;
+      if (paymentMethod !== void 0 && !effectiveMethod) {
+        return res.status(400).json({ error: "Payment method must be Bank Account, Cash, or Credit Card" });
+      }
+      const parsedFrequency = frequency && VALID_SIP_FREQUENCIES.has(String(frequency)) ? String(frequency) : "Monthly";
+      const dates = computeInvestmentDates({
+        startDate: typeof startDate === "string" ? startDate : void 0,
+        investmentDate: typeof investmentDate === "string" ? investmentDate : void 0,
+        contributionDurationMonths: contributionDurationMonths !== void 0 ? Number(contributionDurationMonths) : void 0,
+        holdingDurationMonths: holdingDurationMonths !== void 0 ? Number(holdingDurationMonths) : void 0,
+        maturityDate: typeof maturityDate === "string" ? maturityDate : void 0
+      });
+      const resolvedStartIso = normalizeTransactionDate(
+        typeof startDate === "string" && startDate.trim() ? startDate : typeof investmentDate === "string" && investmentDate.trim() ? investmentDate : dates.startDate
+      );
+      const parsedPayDay = paymentDayOfMonth !== void 0 && paymentDayOfMonth !== null ? Math.min(31, Math.max(1, Math.trunc(Number(paymentDayOfMonth) || 1))) : Number(dates.startDate.slice(8, 10)) || 1;
+      const resolvedDefaultMethod = defaultPaymentMethod && VALID_INV_PAYMENT_METHODS.has(String(defaultPaymentMethod)) ? String(defaultPaymentMethod) : effectiveMethod;
       const newInv = {
         id: generateSecureId("inv"),
         userId: req.user.id,
@@ -11495,18 +12231,40 @@ router.post("/investments", authenticate, async (req, res) => {
         units: parsedUnits,
         buyPriceInPaise: parsedBuyPrice,
         currentPriceInPaise: parsedCurrPrice,
-        investmentDate: investmentDate || (/* @__PURE__ */ new Date()).toISOString(),
+        investmentDate: resolvedStartIso,
+        durationMonths: dates.totalLifecycleMonths > 0 ? dates.totalLifecycleMonths : void 0,
+        maturityDate: dates.maturityDate || void 0,
         expectedReturnRate: expectedReturnRate !== void 0 && expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : void 0,
         riskLevel: riskLevel || "Moderate Risk",
-        notes: notes ? String(notes).trim() : void 0
+        notes: notes ? String(notes).trim() : void 0,
+        isRecurring: Boolean(isRecurring),
+        ...isRecurring ? {
+          frequency: parsedFrequency,
+          contributionAmountInPaise: contributionAmountInPaise !== void 0 && Number(contributionAmountInPaise) > 0 ? Math.round(Number(contributionAmountInPaise)) : Math.round(invAmount),
+          contributionDurationMonths: dates.contributionDurationMonths || 12,
+          holdingDurationMonths: dates.holdingDurationMonths,
+          paymentDayOfMonth: parsedPayDay,
+          startDate: dates.startDate,
+          contributionEndDate: dates.contributionEndDate || void 0,
+          defaultPaymentMethod: resolvedDefaultMethod,
+          defaultSourceAccountId: resolvedDefaultMethod === "Bank Account" ? typeof defaultSourceAccountId === "string" && defaultSourceAccountId.trim() ? defaultSourceAccountId.trim() : typeof sourceAccountId === "string" ? sourceAccountId.trim() || void 0 : void 0 : void 0,
+          defaultCreditCardId: resolvedDefaultMethod === "Credit Card" ? typeof defaultCreditCardId === "string" && defaultCreditCardId.trim() ? defaultCreditCardId.trim() : typeof creditCardId === "string" ? creditCardId.trim() || void 0 : void 0 : void 0,
+          notificationsEnabled: notificationsEnabled !== false,
+          reminderDaysBefore: reminderDaysBefore !== void 0 ? Math.max(0, Math.min(15, Math.trunc(Number(reminderDaysBefore) || 0))) : 0,
+          contributions: []
+        } : {}
       };
-      await createInvestmentAtomic(req.user.id, newInv, sourceAccountId);
-      const gainLoss = newInv.currentValueInPaise - newInv.investedAmountInPaise;
-      const retPct = newInv.investedAmountInPaise > 0 ? Number((gainLoss / newInv.investedAmountInPaise * 100).toFixed(2)) : 0;
+      const { investment: savedInv, transaction } = await createInvestmentAtomic(req.user.id, newInv, {
+        paymentMethod: effectiveMethod,
+        sourceAccountId: typeof sourceAccountId === "string" ? sourceAccountId.trim() || void 0 : void 0,
+        creditCardId: typeof creditCardId === "string" ? creditCardId.trim() || void 0 : void 0,
+        reference: typeof reference === "string" ? reference : void 0,
+        recordInitialPayment: recordInitialPayment !== false && Boolean(effectiveMethod),
+        idempotencyKey: typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim() : void 0
+      });
       return res.status(201).json({
-        ...newInv,
-        gainLossInPaise: gainLoss,
-        returnPercentage: retPct
+        ...enrichInvestmentWithSip(savedInv),
+        ...transaction ? { transaction } : {}
       });
     } catch (err) {
       return sendFinancialError(res, err, "Failed to create investment", 400);
@@ -11526,8 +12284,21 @@ router.put("/investments/:id", authenticate, async (req, res) => {
       investmentDate,
       expectedReturnRate,
       riskLevel,
-      notes
-    } = req.body;
+      notes,
+      isRecurring,
+      frequency,
+      contributionAmountInPaise,
+      contributionDurationMonths,
+      holdingDurationMonths,
+      paymentDayOfMonth,
+      startDate,
+      maturityDate,
+      defaultPaymentMethod,
+      defaultSourceAccountId,
+      defaultCreditCardId,
+      notificationsEnabled,
+      reminderDaysBefore
+    } = req.body || {};
     const inv = await updateInvestmentForUser(req.params.id, req.user.id, (item) => {
       if (name !== void 0) {
         if (typeof name !== "string" || !name.trim()) {
@@ -11579,17 +12350,220 @@ router.put("/investments/:id", authenticate, async (req, res) => {
       }
       if (riskLevel !== void 0) item.riskLevel = riskLevel;
       if (notes !== void 0) item.notes = notes ? String(notes).trim() : void 0;
+      if (isRecurring !== void 0) item.isRecurring = Boolean(isRecurring);
+      if (frequency !== void 0) {
+        if (!VALID_SIP_FREQUENCIES.has(String(frequency))) {
+          throw new FinancialValidationError("Frequency must be Monthly, Quarterly, Half-Yearly, or Yearly", 400);
+        }
+        item.frequency = frequency;
+      }
+      if (contributionAmountInPaise !== void 0) {
+        const contribCheck = parseStrictIntegerInPaise(contributionAmountInPaise, {
+          allowZero: false,
+          fieldName: "contributionAmountInPaise"
+        });
+        if (!contribCheck.ok) {
+          throw new FinancialValidationError("Contribution amount must be a positive integer in paise", 400);
+        }
+        item.contributionAmountInPaise = contribCheck.value;
+      }
+      if (contributionDurationMonths !== void 0) {
+        const cm = Math.trunc(Number(contributionDurationMonths));
+        if (!Number.isFinite(cm) || cm < 0) {
+          throw new FinancialValidationError("Contribution duration must be a non-negative integer in months", 400);
+        }
+        item.contributionDurationMonths = cm;
+      }
+      if (holdingDurationMonths !== void 0) {
+        const hm = Math.trunc(Number(holdingDurationMonths));
+        if (!Number.isFinite(hm) || hm < 0) {
+          throw new FinancialValidationError("Holding duration must be a non-negative integer in months", 400);
+        }
+        item.holdingDurationMonths = hm;
+      }
+      if (paymentDayOfMonth !== void 0) {
+        const day = Math.trunc(Number(paymentDayOfMonth));
+        if (!Number.isFinite(day) || day < 1 || day > 31) {
+          throw new FinancialValidationError("Payment day of month must be between 1 and 31", 400);
+        }
+        item.paymentDayOfMonth = day;
+        item.lastReminderSentForPeriod = void 0;
+      }
+      if (startDate !== void 0) {
+        item.startDate = typeof startDate === "string" && startDate.trim() ? startDate.trim().slice(0, 10) : item.startDate;
+      }
+      if (defaultPaymentMethod !== void 0) {
+        if (defaultPaymentMethod !== null && !VALID_INV_PAYMENT_METHODS.has(String(defaultPaymentMethod))) {
+          throw new FinancialValidationError("Default payment method must be Bank Account, Cash, or Credit Card", 400);
+        }
+        item.defaultPaymentMethod = defaultPaymentMethod || void 0;
+      }
+      if (defaultSourceAccountId !== void 0) {
+        item.defaultSourceAccountId = defaultSourceAccountId ? String(defaultSourceAccountId).trim() : void 0;
+      }
+      if (defaultCreditCardId !== void 0) {
+        item.defaultCreditCardId = defaultCreditCardId ? String(defaultCreditCardId).trim() : void 0;
+      }
+      if (notificationsEnabled !== void 0) {
+        item.notificationsEnabled = Boolean(notificationsEnabled);
+      }
+      if (reminderDaysBefore !== void 0) {
+        item.reminderDaysBefore = Math.max(0, Math.min(15, Math.trunc(Number(reminderDaysBefore) || 0)));
+      }
+      if (startDate !== void 0 || contributionDurationMonths !== void 0 || holdingDurationMonths !== void 0 || maturityDate !== void 0) {
+        const dates = computeInvestmentDates({
+          startDate: item.startDate,
+          investmentDate: item.investmentDate,
+          contributionDurationMonths: item.contributionDurationMonths,
+          holdingDurationMonths: item.holdingDurationMonths,
+          maturityDate: typeof maturityDate === "string" ? maturityDate : item.maturityDate
+        });
+        item.contributionEndDate = dates.contributionEndDate || void 0;
+        item.maturityDate = dates.maturityDate || void 0;
+        if (dates.totalLifecycleMonths > 0) {
+          item.durationMonths = dates.totalLifecycleMonths;
+        }
+      }
     });
-    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
-    const retPct = inv.investedAmountInPaise > 0 ? Number((gainLoss / inv.investedAmountInPaise * 100).toFixed(2)) : 0;
-    return res.json({
-      ...inv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    });
+    return res.json(enrichInvestmentWithSip(inv));
   } catch (err) {
     return sendFinancialError(res, err, "Failed to update investment", 400);
   }
+});
+router.get("/investments/:id/schedule", authenticate, async (req, res) => {
+  try {
+    const investments = await queryInvestments(req.user.id);
+    const inv = investments.find((i) => i.id === req.params.id);
+    if (!inv) {
+      return res.status(404).json({ error: "Investment not found or unauthorized" });
+    }
+    const todayParam = typeof req.query.asOf === "string" ? req.query.asOf : void 0;
+    const { schedule, summary } = buildInvestmentSchedule(inv, todayParam);
+    return res.json({
+      investment: enrichInvestmentWithSip(inv),
+      summary,
+      schedule,
+      contributions: inv.contributions || []
+    });
+  } catch (err) {
+    return sendFinancialError(res, err, "Failed to load investment schedule");
+  }
+});
+router.post("/investments/:id/pay", authenticate, async (req, res) => {
+  return withUserLock(req.user.id, async () => {
+    try {
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const {
+        periodKey,
+        dueDate,
+        amountInPaise,
+        paymentMethod,
+        sourceAccountId,
+        creditCardId,
+        paymentDate,
+        reference,
+        notes,
+        allowDuplicatePeriod,
+        updateDefaultPaymentMethod,
+        idempotencyKey
+      } = body;
+      if (!paymentMethod || !VALID_INV_PAYMENT_METHODS.has(String(paymentMethod))) {
+        return res.status(400).json({ error: "Payment method must be Bank Account, Cash, or Credit Card" });
+      }
+      const investments = await queryInvestments(req.user.id);
+      const existingInv = investments.find((i) => i.id === req.params.id);
+      if (!existingInv) {
+        return res.status(404).json({ error: "Investment not found or unauthorized" });
+      }
+      const resolvedAmt = amountInPaise !== void 0 && amountInPaise !== null ? amountInPaise : existingInv.contributionAmountInPaise || existingInv.investedAmountInPaise;
+      const amtCheck = parseStrictIntegerInPaise(resolvedAmt, {
+        allowZero: false,
+        fieldName: "amountInPaise"
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+      const paymentDateIso = normalizeTransactionDate(
+        typeof paymentDate === "string" && paymentDate.trim() ? paymentDate : void 0
+      );
+      const resolvedPeriodKey = typeof periodKey === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey.trim()) ? periodKey.trim() : paymentDateIso.slice(0, 7);
+      const result = await payInvestmentContributionAtomic(req.user.id, req.params.id, {
+        periodKey: resolvedPeriodKey,
+        dueDate: typeof dueDate === "string" ? dueDate : void 0,
+        amountInPaise: amtCheck.value,
+        paymentMethod,
+        sourceAccountId: typeof sourceAccountId === "string" ? sourceAccountId.trim() || void 0 : void 0,
+        creditCardId: typeof creditCardId === "string" ? creditCardId.trim() || void 0 : void 0,
+        paymentDateIso,
+        reference: typeof reference === "string" ? reference : void 0,
+        notes: typeof notes === "string" ? notes : void 0,
+        allowDuplicatePeriod: Boolean(allowDuplicatePeriod),
+        updateDefaultPaymentMethod: Boolean(updateDefaultPaymentMethod),
+        idempotencyKey: typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim() : void 0
+      });
+      return res.status(201).json({
+        message: "Investment contribution recorded successfully",
+        investment: enrichInvestmentWithSip(result.investment),
+        contribution: result.contribution,
+        transaction: result.transaction,
+        bank: result.bank,
+        card: result.card,
+        cash: result.cash
+      });
+    } catch (err) {
+      return sendFinancialError(res, err, "Failed to record investment contribution", 400);
+    }
+  });
+});
+router.post("/investments/:id/skip", authenticate, async (req, res) => {
+  return withUserLock(req.user.id, async () => {
+    try {
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const { periodKey, dueDate, action, deferredToDate, notes } = body;
+      if (!periodKey || typeof periodKey !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey.trim())) {
+        return res.status(400).json({ error: "periodKey in YYYY-MM format is required" });
+      }
+      if (action !== "skip" && action !== "defer") {
+        return res.status(400).json({ error: 'action must be "skip" or "defer"' });
+      }
+      const result = await skipOrDeferInvestmentContributionAtomic(req.user.id, req.params.id, {
+        periodKey: periodKey.trim(),
+        dueDate: typeof dueDate === "string" ? dueDate : void 0,
+        action,
+        deferredToDate: typeof deferredToDate === "string" ? deferredToDate : void 0,
+        notes: typeof notes === "string" ? notes : void 0
+      });
+      return res.json({
+        message: action === "skip" ? "Contribution skipped" : "Contribution deferred",
+        investment: enrichInvestmentWithSip(result.investment),
+        contribution: result.contribution
+      });
+    } catch (err) {
+      return sendFinancialError(res, err, "Failed to update contribution status", 400);
+    }
+  });
+});
+router.put("/investments/:id/notifications", authenticate, async (req, res) => {
+  return withUserLock(req.user.id, async () => {
+    try {
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const { notificationsEnabled, reminderDaysBefore, action, periodKey, snoozeHours, snoozeUntil } = body;
+      const updated = await updateInvestmentNotificationsAtomic(req.user.id, req.params.id, {
+        notificationsEnabled: notificationsEnabled !== void 0 ? Boolean(notificationsEnabled) : void 0,
+        reminderDaysBefore: reminderDaysBefore !== void 0 ? Number(reminderDaysBefore) : void 0,
+        action: action === "dismiss" || action === "remind_later" || action === "clear_snooze" ? action : void 0,
+        periodKey: typeof periodKey === "string" ? periodKey.trim() : void 0,
+        snoozeHours: snoozeHours !== void 0 ? Number(snoozeHours) : void 0,
+        snoozeUntil: typeof snoozeUntil === "string" ? snoozeUntil : void 0
+      });
+      return res.json({
+        message: "Investment notification settings updated",
+        investment: enrichInvestmentWithSip(updated)
+      });
+    } catch (err) {
+      return sendFinancialError(res, err, "Failed to update investment notification settings", 400);
+    }
+  });
 });
 router.put("/investments/:id/valuation", authenticate, async (req, res) => {
   try {
@@ -11608,13 +12582,7 @@ router.put("/investments/:id/valuation", authenticate, async (req, res) => {
         item.currentPriceInPaise = Math.round(numVal / item.units);
       }
     });
-    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
-    const retPct = inv.investedAmountInPaise > 0 ? Number((gainLoss / inv.investedAmountInPaise * 100).toFixed(2)) : 0;
-    return res.json({
-      ...inv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    });
+    return res.json(enrichInvestmentWithSip(inv));
   } catch (err) {
     return sendFinancialError(res, err, "Failed to update valuation", 400);
   }
@@ -12074,6 +13042,46 @@ router.post("/notifications/:id/read", authenticate, async (req, res) => {
     return res.json({ success: true });
   } catch (err) {
     return sendFinancialError(res, err, "Failed to update notification");
+  }
+});
+router.post("/notifications/:id/dismiss", authenticate, async (req, res) => {
+  try {
+    const notif = await findNotificationByIdForUser(req.params.id, req.user.id);
+    if (!notif) {
+      return res.status(404).json({ error: "Notification not found" });
+    }
+    await markNotificationReadForUser(req.params.id, req.user.id);
+    if (notif.metadata?.investmentId && notif.metadata?.periodKey) {
+      await updateInvestmentNotificationsAtomic(req.user.id, String(notif.metadata.investmentId), {
+        action: "dismiss",
+        periodKey: String(notif.metadata.periodKey)
+      }).catch(() => {
+      });
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    return sendFinancialError(res, err, "Failed to dismiss notification");
+  }
+});
+router.post("/notifications/:id/remind-later", authenticate, async (req, res) => {
+  try {
+    const notif = await findNotificationByIdForUser(req.params.id, req.user.id);
+    if (!notif) {
+      return res.status(404).json({ error: "Notification not found" });
+    }
+    await markNotificationReadForUser(req.params.id, req.user.id);
+    let updatedInvestment = null;
+    if (notif.metadata?.investmentId) {
+      const hours = Number(req.body?.snoozeHours) || 24;
+      const inv = await updateInvestmentNotificationsAtomic(req.user.id, String(notif.metadata.investmentId), {
+        action: "remind_later",
+        snoozeHours: hours
+      }).catch(() => null);
+      if (inv) updatedInvestment = enrichInvestmentWithSip(inv);
+    }
+    return res.json({ success: true, investment: updatedInvestment });
+  } catch (err) {
+    return sendFinancialError(res, err, "Failed to snooze reminder");
   }
 });
 router.post("/notifications/mark-all-read", authenticate, async (req, res) => {

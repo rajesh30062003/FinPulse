@@ -11,6 +11,7 @@ import {
   ITransaction,
   IBudgetAllocation,
   IInvestment,
+  IInvestmentContribution,
   IFixedDeposit,
   IEmergencyFund,
   ISavingsGoal,
@@ -19,6 +20,8 @@ import {
   IRefreshToken,
   IEmailVerification
 } from './types.js';
+import { extractCalendarDate } from './utils/dateUtils.js';
+import { addMonthsClamped } from './utils/investmentSipUtils.js';
 import type {
   IImprovementRequest,
   ISupportConversation,
@@ -709,7 +712,24 @@ export const InvestmentSchema = new mongoose.Schema({
   maturityDate: { type: String },
   expectedReturnRate: { type: Number },
   riskLevel: { type: String, default: 'Moderate Risk' },
-  notes: { type: String }
+  notes: { type: String },
+  isRecurring: { type: Boolean, default: false },
+  frequency: { type: String },
+  contributionAmountInPaise: { type: Number },
+  contributionDurationMonths: { type: Number },
+  holdingDurationMonths: { type: Number },
+  paymentDayOfMonth: { type: Number },
+  startDate: { type: String },
+  contributionEndDate: { type: String },
+  defaultPaymentMethod: { type: String },
+  defaultSourceAccountId: { type: String },
+  defaultCreditCardId: { type: String },
+  notificationsEnabled: { type: Boolean },
+  reminderDaysBefore: { type: Number },
+  lastReminderSentForPeriod: { type: String },
+  snoozedUntil: { type: String },
+  dismissedPeriods: [{ type: String }],
+  contributions: [{ type: mongoose.Schema.Types.Mixed }]
 });
 
 export const FixedDepositSchema = new mongoose.Schema({
@@ -3352,6 +3372,11 @@ export async function markAllNotificationsReadForUser(userId: string): Promise<v
   saveDatabase();
 }
 
+export async function findNotificationByIdForUser(id: string, userId: string): Promise<INotification | null> {
+  const list = await queryNotifications(userId);
+  return list.find((n) => n.id === id) || null;
+}
+
 export async function queryAllUsersForScheduler(specificUserId?: string): Promise<IUser[]> {
   if (isAuthoritativeMongoMode()) {
     return executeAuthoritativeMongo('queryAllUsersForScheduler', async (harness) => {
@@ -3871,8 +3896,23 @@ async function applyLedgerEffectsInTx(ctx: FinancialTxContext, tx: ITransaction,
       break;
     }
     case 'investment_deposit':
-      if (sourceAccountId) await adjustBank(sourceAccountId, -amountInPaise, 'Source bank account');
-      else if (paymentMethod === 'Cash') await creditCash(-amountInPaise, false);
+      if (paymentMethod === 'Credit Card') {
+        if (!creditCardId) {
+          throw new FinancialValidationError('Credit card must be specified for credit card investment contribution', 400);
+        }
+        const card = await ctx.getCreditCard(creditCardId, userId);
+        if (!card) throw new FinancialValidationError('Selected credit card not found or unauthorized', 404);
+        if (!isActiveRecordFilter(card)) {
+          throw new FinancialValidationError('Cannot charge investment contribution to a closed or deactivated credit card', 400);
+        }
+        card.outstandingBalanceInPaise += amountInPaise;
+        card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+        await ctx.upsertCreditCard(card);
+      } else if (sourceAccountId) {
+        await adjustBank(sourceAccountId, -amountInPaise, 'Source bank account');
+      } else if (paymentMethod === 'Cash') {
+        await creditCash(-amountInPaise, false);
+      }
       break;
     case 'savings_deposit':
       if (sourceAccountId) await adjustBank(sourceAccountId, -amountInPaise, 'Source bank account');
@@ -3967,8 +4007,18 @@ async function reverseLedgerEffectsInTx(ctx: FinancialTxContext, tx: ITransactio
       }
       break;
     case 'investment_deposit':
-      if (sourceAccountId) await adjustBankIfPresent(sourceAccountId, amountInPaise);
-      else if (paymentMethod === 'Cash') await adjustCashIfPresent(amountInPaise);
+      if (paymentMethod === 'Credit Card' && creditCardId) {
+        const card = await ctx.getCreditCard(creditCardId, userId);
+        if (card) {
+          card.outstandingBalanceInPaise = Math.max(0, card.outstandingBalanceInPaise - amountInPaise);
+          card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+          await ctx.upsertCreditCard(card);
+        }
+      } else if (sourceAccountId) {
+        await adjustBankIfPresent(sourceAccountId, amountInPaise);
+      } else if (paymentMethod === 'Cash') {
+        await adjustCashIfPresent(amountInPaise);
+      }
       break;
     case 'savings_deposit':
       if (sourceAccountId) await adjustBankIfPresent(sourceAccountId, amountInPaise);
@@ -4487,6 +4537,13 @@ export async function updateTransactionAtomic(
     const nextCreditCardId =
       patch.creditCardId !== undefined ? (patch.creditCardId || undefined) : existingTx.creditCardId;
 
+    if (nextPaymentMethod === 'Credit Card' && !nextCreditCardId) {
+      throw new FinancialValidationError('Please select a valid credit card', 400);
+    }
+    if (nextPaymentMethod === 'Bank Account' && nextType === 'investment_deposit' && !nextSourceAccountId) {
+      throw new FinancialValidationError('Please select a valid source bank account', 400);
+    }
+
     if (nextSourceAccountId) {
       const bank = await ctx.getBank(nextSourceAccountId, userId);
       if (!bank) throw new FinancialValidationError('Selected source bank account not found or unauthorized', 404);
@@ -4512,9 +4569,9 @@ export async function updateTransactionAtomic(
       customSubCategory: patch.customSubCategory !== undefined ? patch.customSubCategory : existingTx.customSubCategory,
       paymentMethod: nextPaymentMethod,
       amountInPaise: nextAmount,
-      sourceAccountId: nextSourceAccountId,
+      sourceAccountId: nextPaymentMethod === 'Bank Account' || nextType === 'transfer' ? nextSourceAccountId : undefined,
       destinationAccountId: nextDestAccountId,
-      creditCardId: nextCreditCardId,
+      creditCardId: nextPaymentMethod === 'Credit Card' ? nextCreditCardId : undefined,
       description: patch.description !== undefined ? String(patch.description) : existingTx.description,
       notes: patch.notes !== undefined ? patch.notes : existingTx.notes,
       id: existingTx.id,
@@ -4532,6 +4589,21 @@ export async function deleteTransactionAtomic(id: string, userId: string): Promi
     const existingTx = await ctx.getTransaction(id, userId);
     if (!existingTx) throw new FinancialValidationError('Transaction not found', 404);
     await reverseLedgerEffectsInTx(ctx, existingTx, userId);
+    if (existingTx.type === 'investment_deposit' && existingTx.metadata?.investmentId) {
+      const inv = await ctx.getInvestment(String(existingTx.metadata.investmentId), userId);
+      if (inv && Array.isArray(inv.contributions)) {
+        const contribId = existingTx.metadata.contributionId;
+        const nextContribs = inv.contributions.filter((c) =>
+          contribId ? c.id !== contribId : c.transactionId !== existingTx.id
+        );
+        if (nextContribs.length !== inv.contributions.length) {
+          inv.contributions = nextContribs;
+          inv.investedAmountInPaise = Math.max(0, inv.investedAmountInPaise - existingTx.amountInPaise);
+          inv.currentValueInPaise = Math.max(0, inv.currentValueInPaise - existingTx.amountInPaise);
+          await ctx.upsertInvestment(inv);
+        }
+      }
+    }
     await ctx.removeTransaction(existingTx.id, userId);
   });
 }
@@ -4574,17 +4646,69 @@ export async function upsertBudgetForUser(
   });
 }
 
+export interface CreateInvestmentFundingInput {
+  paymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  sourceAccountId?: string;
+  creditCardId?: string;
+  reference?: string;
+  recordInitialPayment?: boolean;
+  idempotencyKey?: string;
+}
+
 export async function createInvestmentAtomic(
   userId: string,
   newInv: IInvestment,
-  sourceAccountId?: string
-): Promise<IInvestment> {
+  fundingOrSourceAccountId?: string | CreateInvestmentFundingInput
+): Promise<{ investment: IInvestment; transaction?: ITransaction }> {
   return runAuthoritativeFinancialTransaction('createInvestment', async (ctx) => {
-    if (sourceAccountId) {
-      const bank = await ctx.getBank(sourceAccountId, userId);
-      if (!bank) throw new FinancialValidationError('Source bank account not found or unauthorized', 404);
-      if (!isActiveRecordFilter(bank)) throw new FinancialValidationError('Cannot fund investment using a closed bank account', 400);
-      const tx: ITransaction = {
+    const funding: CreateInvestmentFundingInput =
+      typeof fundingOrSourceAccountId === 'string'
+        ? { paymentMethod: 'Bank Account', sourceAccountId: fundingOrSourceAccountId, recordInitialPayment: true }
+        : fundingOrSourceAccountId || {};
+
+    if (funding.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, funding.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError('Duplicate investment creation prevented.', 409, undefined, { transaction: dup });
+      }
+    }
+
+    const effectiveMethod =
+      funding.paymentMethod ||
+      (funding.creditCardId ? 'Credit Card' : funding.sourceAccountId ? 'Bank Account' : undefined);
+
+    const shouldRecordPayment =
+      funding.recordInitialPayment !== false && Boolean(effectiveMethod);
+
+    let createdTx: ITransaction | undefined;
+
+    if (shouldRecordPayment && effectiveMethod) {
+      if (effectiveMethod === 'Bank Account') {
+        if (!funding.sourceAccountId) {
+          throw new FinancialValidationError('Source bank account is required when funding via Bank Account', 400);
+        }
+        const bank = await ctx.getBank(funding.sourceAccountId, userId);
+        if (!bank) throw new FinancialValidationError('Source bank account not found or unauthorized', 404);
+        if (!isActiveRecordFilter(bank)) {
+          throw new FinancialValidationError('Cannot fund investment using a closed bank account', 400);
+        }
+      } else if (effectiveMethod === 'Credit Card') {
+        if (!funding.creditCardId) {
+          throw new FinancialValidationError('Credit card must be selected when funding via Credit Card', 400);
+        }
+        const card = await ctx.getCreditCard(funding.creditCardId, userId);
+        if (!card) throw new FinancialValidationError('Selected credit card not found or unauthorized', 404);
+        if (!isActiveRecordFilter(card)) {
+          throw new FinancialValidationError('Cannot fund investment using a closed credit card', 400);
+        }
+      }
+
+      const calDate = extractCalendarDate(newInv.startDate || newInv.investmentDate) || new Date().toISOString().slice(0, 10);
+      const periodKey = calDate.slice(0, 7);
+      const contributionId = generateSecureId('contrib');
+      const refText = funding.reference?.trim() || undefined;
+
+      createdTx = {
         id: generateSecureId('tx-inv'),
         userId,
         date: newInv.investmentDate,
@@ -4592,17 +4716,328 @@ export async function createInvestmentAtomic(
         mainCategory: 'Investment',
         subCategory: newInv.type,
         amountInPaise: newInv.investedAmountInPaise,
-        paymentMethod: 'Bank Account',
-        sourceAccountId,
-        description: `Investment asset purchase: ${newInv.name}`,
+        paymentMethod: effectiveMethod,
+        sourceAccountId: effectiveMethod === 'Bank Account' ? funding.sourceAccountId : undefined,
+        creditCardId: effectiveMethod === 'Credit Card' ? funding.creditCardId : undefined,
+        description: `Investment contribution: ${newInv.name}`,
+        notes: refText ? `Ref: ${refText}` : newInv.notes,
         status: 'Completed',
+        idempotencyKey: funding.idempotencyKey,
+        metadata: {
+          investmentId: newInv.id,
+          contributionId,
+          periodKey,
+          reference: refText,
+          isSipContribution: Boolean(newInv.isRecurring),
+        },
         createdAt: new Date().toISOString(),
       };
-      await applyLedgerEffectsInTx(ctx, tx, userId);
-      await ctx.upsertTransaction(tx);
+
+      await applyLedgerEffectsInTx(ctx, createdTx, userId);
+      await ctx.upsertTransaction(createdTx);
+
+      const initialContrib: IInvestmentContribution = {
+        id: contributionId,
+        periodKey,
+        dueDate: calDate,
+        scheduledAmountInPaise: newInv.contributionAmountInPaise || newInv.investedAmountInPaise,
+        paidAmountInPaise: newInv.investedAmountInPaise,
+        status: 'Paid',
+        paymentMethod: effectiveMethod,
+        sourceAccountId: createdTx.sourceAccountId,
+        creditCardId: createdTx.creditCardId,
+        transactionId: createdTx.id,
+        paidDate: newInv.investmentDate,
+        reference: refText,
+        notes: newInv.notes,
+        idempotencyKey: funding.idempotencyKey,
+        createdAt: createdTx.createdAt,
+      };
+      newInv.contributions = [...(newInv.contributions || []), initialContrib];
     }
+
     await ctx.upsertInvestment(newInv);
-    return newInv;
+    return { investment: newInv, transaction: createdTx };
+  });
+}
+
+export async function payInvestmentContributionAtomic(
+  userId: string,
+  investmentId: string,
+  input: {
+    periodKey: string;
+    dueDate?: string;
+    amountInPaise: number;
+    paymentMethod: 'Bank Account' | 'Cash' | 'Credit Card';
+    sourceAccountId?: string;
+    creditCardId?: string;
+    paymentDateIso: string;
+    reference?: string;
+    notes?: string;
+    allowDuplicatePeriod?: boolean;
+    updateDefaultPaymentMethod?: boolean;
+    idempotencyKey?: string;
+  }
+): Promise<{
+  investment: IInvestment;
+  contribution: IInvestmentContribution;
+  transaction: ITransaction;
+  bank: IBankAccount | null;
+  card: ICreditCard | null;
+  cash: ICashWallet | null;
+}> {
+  return runAuthoritativeFinancialTransaction('payInvestmentContribution', async (ctx) => {
+    if (input.idempotencyKey) {
+      const dupTx = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dupTx) {
+        throw new FinancialValidationError('Duplicate investment contribution prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', {
+          transaction: dupTx,
+        });
+      }
+    }
+
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError('Investment not found or unauthorized', 404);
+    }
+
+    const existingContribs = Array.isArray(inv.contributions) ? [...inv.contributions] : [];
+    if (input.idempotencyKey && existingContribs.some((c) => c.idempotencyKey === input.idempotencyKey)) {
+      throw new FinancialValidationError('Duplicate investment contribution prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY');
+    }
+
+    const existingPaidForPeriod = existingContribs.find(
+      (c) => c.periodKey === input.periodKey && c.status === 'Paid' && !c.isExtraContribution
+    );
+    if (existingPaidForPeriod && !input.allowDuplicatePeriod) {
+      throw new FinancialValidationError(
+        `Contribution for ${input.periodKey} is already marked Paid. Use separate extra contribution mode to record an additional payment.`,
+        409,
+        'DUPLICATE_PERIOD_CONTRIBUTION'
+      );
+    }
+
+    if (input.paymentMethod === 'Bank Account') {
+      if (!input.sourceAccountId) {
+        throw new FinancialValidationError('Please select an active bank account', 400);
+      }
+      const bank = await ctx.getBank(input.sourceAccountId, userId);
+      if (!bank) throw new FinancialValidationError('Selected bank account not found or unauthorized', 404);
+      if (!isActiveRecordFilter(bank)) {
+        throw new FinancialValidationError('Cannot pay investment contribution using a closed bank account', 400);
+      }
+    } else if (input.paymentMethod === 'Credit Card') {
+      if (!input.creditCardId) {
+        throw new FinancialValidationError('Please select an active credit card', 400);
+      }
+      const card = await ctx.getCreditCard(input.creditCardId, userId);
+      if (!card) throw new FinancialValidationError('Selected credit card not found or unauthorized', 404);
+      if (!isActiveRecordFilter(card)) {
+        throw new FinancialValidationError('Cannot pay investment contribution using a closed credit card', 400);
+      }
+    }
+
+    const amt = Math.round(Number(input.amountInPaise));
+    if (!Number.isFinite(amt) || amt <= 0) {
+      throw new FinancialValidationError('Contribution amount must be a positive integer in paise', 400);
+    }
+
+    const contributionId = generateSecureId('contrib');
+    const paidCalDate = extractCalendarDate(input.paymentDateIso) || input.periodKey + '-01';
+    const dueDateCal =
+      extractCalendarDate(input.dueDate) ||
+      addMonthsClamped(`${input.periodKey}-01`, 0, inv.paymentDayOfMonth || Number(paidCalDate.slice(8, 10)) || 1);
+    const refText = input.reference?.trim() || undefined;
+    const noteParts = [refText ? `Ref: ${refText}` : '', input.notes?.trim() || ''].filter(Boolean);
+
+    const tx: ITransaction = {
+      id: generateSecureId('tx-sip'),
+      userId,
+      date: input.paymentDateIso,
+      type: 'investment_deposit',
+      mainCategory: 'Investment',
+      subCategory: inv.type,
+      amountInPaise: amt,
+      paymentMethod: input.paymentMethod,
+      sourceAccountId: input.paymentMethod === 'Bank Account' ? input.sourceAccountId : undefined,
+      creditCardId: input.paymentMethod === 'Credit Card' ? input.creditCardId : undefined,
+      description: `${inv.isRecurring ? 'SIP Contribution' : 'Investment Contribution'}: ${inv.name} (${input.periodKey})`,
+      notes: noteParts.length > 0 ? noteParts.join(' | ') : undefined,
+      status: 'Completed',
+      idempotencyKey: input.idempotencyKey,
+      metadata: {
+        investmentId: inv.id,
+        contributionId,
+        periodKey: input.periodKey,
+        reference: refText,
+        isSipContribution: true,
+        isExtraContribution: Boolean(existingPaidForPeriod && input.allowDuplicatePeriod),
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    await applyLedgerEffectsInTx(ctx, tx, userId);
+    await ctx.upsertTransaction(tx);
+
+    const isExtra = Boolean(existingPaidForPeriod && input.allowDuplicatePeriod);
+    const newContribution: IInvestmentContribution = {
+      id: contributionId,
+      periodKey: input.periodKey,
+      dueDate: dueDateCal,
+      scheduledAmountInPaise: inv.contributionAmountInPaise || amt,
+      paidAmountInPaise: amt,
+      status: 'Paid',
+      paymentMethod: input.paymentMethod,
+      sourceAccountId: tx.sourceAccountId,
+      creditCardId: tx.creditCardId,
+      transactionId: tx.id,
+      paidDate: input.paymentDateIso,
+      reference: refText,
+      notes: input.notes?.trim() || undefined,
+      isExtraContribution: isExtra,
+      idempotencyKey: input.idempotencyKey,
+      createdAt: tx.createdAt,
+    };
+
+    // Preserve all existing historical Paid records; if the period had a Deferred/Skipped placeholder, replace only that non-paid placeholder.
+    const nextContribs = isExtra
+      ? [...existingContribs, newContribution]
+      : [
+          ...existingContribs.filter(
+            (c) => !(c.periodKey === input.periodKey && c.status !== 'Paid' && !c.isExtraContribution)
+          ),
+          newContribution,
+        ];
+
+    inv.contributions = nextContribs;
+    inv.investedAmountInPaise = (Number(inv.investedAmountInPaise) || 0) + amt;
+    inv.currentValueInPaise = (Number(inv.currentValueInPaise) || 0) + amt;
+    inv.snoozedUntil = undefined;
+
+    if (input.updateDefaultPaymentMethod) {
+      inv.defaultPaymentMethod = input.paymentMethod;
+      inv.defaultSourceAccountId = input.paymentMethod === 'Bank Account' ? input.sourceAccountId : undefined;
+      inv.defaultCreditCardId = input.paymentMethod === 'Credit Card' ? input.creditCardId : undefined;
+    }
+
+    await ctx.upsertInvestment(inv);
+
+    return {
+      investment: inv,
+      contribution: newContribution,
+      transaction: tx,
+      bank: tx.sourceAccountId ? await ctx.getBank(tx.sourceAccountId, userId) : null,
+      card: tx.creditCardId ? await ctx.getCreditCard(tx.creditCardId, userId) : null,
+      cash: input.paymentMethod === 'Cash' ? await ctx.getCashWallet(userId) : null,
+    };
+  });
+}
+
+export async function skipOrDeferInvestmentContributionAtomic(
+  userId: string,
+  investmentId: string,
+  input: {
+    periodKey: string;
+    dueDate?: string;
+    action: 'skip' | 'defer';
+    deferredToDate?: string;
+    notes?: string;
+  }
+): Promise<{ investment: IInvestment; contribution: IInvestmentContribution }> {
+  return runAuthoritativeFinancialTransaction('skipOrDeferInvestmentContribution', async (ctx) => {
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError('Investment not found or unauthorized', 404);
+    }
+
+    const existingContribs = Array.isArray(inv.contributions) ? [...inv.contributions] : [];
+    const existingPaid = existingContribs.find(
+      (c) => c.periodKey === input.periodKey && c.status === 'Paid' && !c.isExtraContribution
+    );
+    if (existingPaid) {
+      throw new FinancialValidationError(
+        `Contribution for ${input.periodKey} is already Paid and cannot be skipped or deferred.`,
+        409
+      );
+    }
+
+    const dueDateCal =
+      extractCalendarDate(input.dueDate) ||
+      addMonthsClamped(`${input.periodKey}-01`, 0, inv.paymentDayOfMonth || 1);
+
+    if (input.action === 'defer' && !extractCalendarDate(input.deferredToDate)) {
+      throw new FinancialValidationError('A valid target date (YYYY-MM-DD) is required when deferring a contribution', 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: IInvestmentContribution = {
+      id: generateSecureId('contrib'),
+      periodKey: input.periodKey,
+      dueDate: dueDateCal,
+      scheduledAmountInPaise: inv.contributionAmountInPaise || inv.investedAmountInPaise || 0,
+      status: input.action === 'skip' ? 'Skipped' : 'Deferred',
+      deferredToDate: input.action === 'defer' ? extractCalendarDate(input.deferredToDate) : undefined,
+      notes: input.notes?.trim() || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextContribs = [
+      ...existingContribs.filter((c) => !(c.periodKey === input.periodKey && !c.isExtraContribution)),
+      record,
+    ];
+    inv.contributions = nextContribs;
+    if (input.action === 'skip') {
+      inv.snoozedUntil = undefined;
+    }
+
+    await ctx.upsertInvestment(inv);
+    return { investment: inv, contribution: record };
+  });
+}
+
+export async function updateInvestmentNotificationsAtomic(
+  userId: string,
+  investmentId: string,
+  input: {
+    notificationsEnabled?: boolean;
+    reminderDaysBefore?: number;
+    action?: 'dismiss' | 'remind_later' | 'clear_snooze';
+    periodKey?: string;
+    snoozeHours?: number;
+    snoozeUntil?: string;
+  }
+): Promise<IInvestment> {
+  return runAuthoritativeFinancialTransaction('updateInvestmentNotifications', async (ctx) => {
+    const inv = await ctx.getInvestment(investmentId, userId);
+    if (!inv) {
+      throw new FinancialValidationError('Investment not found or unauthorized', 404);
+    }
+    if (input.notificationsEnabled !== undefined) {
+      inv.notificationsEnabled = Boolean(input.notificationsEnabled);
+    }
+    if (input.reminderDaysBefore !== undefined) {
+      const days = Math.max(0, Math.min(15, Math.trunc(Number(input.reminderDaysBefore) || 0)));
+      inv.reminderDaysBefore = days;
+    }
+    if (input.action === 'dismiss' && input.periodKey) {
+      const existingDismissed = Array.isArray(inv.dismissedPeriods) ? inv.dismissedPeriods : [];
+      if (!existingDismissed.includes(input.periodKey)) {
+        inv.dismissedPeriods = [...existingDismissed, input.periodKey];
+      }
+      inv.snoozedUntil = undefined;
+    } else if (input.action === 'remind_later') {
+      if (input.snoozeUntil && !Number.isNaN(Date.parse(input.snoozeUntil))) {
+        inv.snoozedUntil = new Date(input.snoozeUntil).toISOString();
+      } else {
+        const hours = Math.max(1, Math.min(24 * 30, Number(input.snoozeHours) || 24));
+        inv.snoozedUntil = new Date(Date.now() + hours * 3600_000).toISOString();
+      }
+    } else if (input.action === 'clear_snooze') {
+      inv.snoozedUntil = undefined;
+    }
+    await ctx.upsertInvestment(inv);
+    return inv;
   });
 }
 

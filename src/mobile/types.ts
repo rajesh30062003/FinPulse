@@ -8,10 +8,16 @@ import type {
   IEmergencyFund,
   IFixedDeposit,
   IInvestment,
+  IInvestmentContribution,
   INotification,
   ISavingsGoal,
   ITransaction,
   IUser,
+  InvestmentLifecycleStatus,
+  InvestmentScheduleItem,
+  InvestmentScheduleStatus,
+  InvestmentSipFrequency,
+  InvestmentSipSummary,
   MainCategory,
   PaymentMethodType,
   TransactionType,
@@ -27,10 +33,16 @@ export type {
   IEmergencyFund,
   IFixedDeposit,
   IInvestment,
+  IInvestmentContribution,
   INotification,
   ISavingsGoal,
   ITransaction,
   IUser,
+  InvestmentLifecycleStatus,
+  InvestmentScheduleItem,
+  InvestmentScheduleStatus,
+  InvestmentSipFrequency,
+  InvestmentSipSummary,
   MainCategory,
   PaymentMethodType,
   TransactionType,
@@ -231,7 +243,24 @@ export interface CreateInvestmentPayload {
   expectedReturnRate?: number;
   riskLevel?: IInvestment['riskLevel'];
   notes?: string;
+  paymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
   sourceAccountId?: string;
+  creditCardId?: string;
+  reference?: string;
+  recordInitialPayment?: boolean;
+  isRecurring?: boolean;
+  frequency?: InvestmentSipFrequency;
+  contributionAmountInPaise?: number;
+  contributionDurationMonths?: number;
+  holdingDurationMonths?: number;
+  paymentDayOfMonth?: number;
+  startDate?: string;
+  maturityDate?: string;
+  defaultPaymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  defaultSourceAccountId?: string;
+  defaultCreditCardId?: string;
+  notificationsEnabled?: boolean;
+  reminderDaysBefore?: number;
 }
 
 export interface UpdateInvestmentPayload {
@@ -246,6 +275,49 @@ export interface UpdateInvestmentPayload {
   expectedReturnRate?: number;
   riskLevel?: IInvestment['riskLevel'];
   notes?: string;
+  isRecurring?: boolean;
+  frequency?: InvestmentSipFrequency;
+  contributionAmountInPaise?: number;
+  contributionDurationMonths?: number;
+  holdingDurationMonths?: number;
+  paymentDayOfMonth?: number;
+  startDate?: string;
+  maturityDate?: string;
+  defaultPaymentMethod?: 'Bank Account' | 'Cash' | 'Credit Card';
+  defaultSourceAccountId?: string | null;
+  defaultCreditCardId?: string | null;
+  notificationsEnabled?: boolean;
+  reminderDaysBefore?: number;
+}
+
+export interface PayInvestmentPayload {
+  periodKey?: string;
+  amountInPaise?: number;
+  paymentMethod: 'Bank Account' | 'Cash' | 'Credit Card';
+  sourceAccountId?: string;
+  creditCardId?: string;
+  paymentDate?: string;
+  reference?: string;
+  notes?: string;
+  allowDuplicatePeriod?: boolean;
+  updateDefaultPaymentMethod?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface SkipOrDeferInvestmentPayload {
+  periodKey: string;
+  action: 'skip' | 'defer';
+  deferredToDate?: string;
+  notes?: string;
+}
+
+export interface UpdateInvestmentNotificationsPayload {
+  notificationsEnabled?: boolean;
+  reminderDaysBefore?: number;
+  action?: 'dismiss' | 'remind_later' | 'clear_snooze';
+  periodKey?: string;
+  snoozeHours?: number;
+  snoozeUntil?: string;
 }
 
 export interface CreateFixedDepositPayload {
