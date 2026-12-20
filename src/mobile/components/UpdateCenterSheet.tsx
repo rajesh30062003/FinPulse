@@ -66,6 +66,7 @@ export const UpdateCenterSheet: React.FC = () => {
       subtitle={`Package ${installedApp.packageId}`}
       icon={<BrandMark size="sm" decorative />}
       isDirty={isDownloading || isInstalling}
+      zIndexClass="z-[66]"
       onClose={() => {
         if (!isDownloading) setIsUpdateCenterOpen(false);
       }}

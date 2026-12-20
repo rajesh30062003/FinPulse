@@ -62,6 +62,7 @@ const AuthenticatedMobileShell: React.FC = () => {
     triggerReminderCheck,
   } = useMobileFinancial();
 
+  const { setIsUpdateCenterOpen } = useMobileAppUpdate();
   const [activeTab, setActiveTabState] = useState<MobileTabId>('home');
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
 
@@ -155,6 +156,10 @@ const AuthenticatedMobileShell: React.FC = () => {
       }
       // Opening or tapping Pay Now opens Investments sheet — NEVER marks paid automatically
       setActiveWealthModule('investments');
+      return;
+    }
+    if (tap.route === 'app-update') {
+      setIsUpdateCenterOpen(true);
       return;
     }
     if (tap.route === 'transactions') {

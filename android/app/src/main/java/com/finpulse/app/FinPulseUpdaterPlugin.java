@@ -42,15 +42,19 @@ public class FinPulseUpdaterPlugin extends Plugin {
     private static final int BUFFER_SIZE = 16 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 45_000;
+    private static final int MANIFEST_TIMEOUT_MS = 12_000;
+    private static final int MANIFEST_MAX_BYTES = 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
 
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService manifestExecutor = Executors.newCachedThreadPool();
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
 
     @Override
     protected void handleOnDestroy() {
         cancelRequested.set(true);
         downloadExecutor.shutdownNow();
+        manifestExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 
@@ -115,6 +119,55 @@ public class FinPulseUpdaterPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("cancelled", true);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void fetchReleaseManifest(PluginCall call) {
+        String manifestUrl = call.getString("url", "");
+        if (!isTrustedHttpsManifestUrl(manifestUrl)) {
+            call.reject("Blocked untrusted or non-HTTPS release manifest URL.");
+            return;
+        }
+
+        manifestExecutor.execute(() -> {
+            HttpsURLConnection conn = null;
+            try {
+                conn = openTrustedManifestConnection(manifestUrl);
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    call.reject("Update server returned HTTP " + status + ".");
+                    return;
+                }
+
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                try (InputStream in = new BufferedInputStream(conn.getInputStream())) {
+                    byte[] buf = new byte[BUFFER_SIZE];
+                    int r;
+                    int total = 0;
+                    while ((r = in.read(buf)) != -1) {
+                        total += r;
+                        if (total > MANIFEST_MAX_BYTES) {
+                            throw new SecurityException("Release manifest exceeded maximum allowed size.");
+                        }
+                        baos.write(buf, 0, r);
+                    }
+                }
+
+                JSObject res = new JSObject();
+                res.put("json", baos.toString("UTF-8"));
+                res.put("httpStatus", status);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(
+                    e.getMessage() != null ? e.getMessage() : "Unable to fetch release manifest.",
+                    e
+                );
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
     }
 
     @PluginMethod
@@ -449,14 +502,55 @@ public class FinPulseUpdaterPlugin extends Plugin {
         return hashes;
     }
 
-    private static boolean isTrustedHttpsApkUrl(String url) {
+    static boolean isTrustedHttpsManifestUrl(String url) {
+        if (url == null) return false;
+        String trimmed = url.trim();
+        return trimmed.startsWith("https://fin-pulse-bay.vercel.app/releases/");
+    }
+
+    static boolean isTrustedHttpsApkUrl(String url) {
         if (url == null) return false;
         String trimmed = url.trim();
         return trimmed.startsWith("https://fin-pulse-bay.vercel.app/releases/apks/") ||
             trimmed.startsWith("https://github.com/rajesh30062003/FinPulse/releases/download/");
     }
 
-    private static boolean isTrustedRedirectTarget(String url) {
+    private static HttpsURLConnection openTrustedManifestConnection(String startUrl) throws Exception {
+        String current = startUrl;
+        for (int i = 0; i <= MAX_REDIRECTS; i++) {
+            URL url = new URL(current);
+            if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                throw new SecurityException("Blocked non-HTTPS manifest or redirect target.");
+            }
+            HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(MANIFEST_TIMEOUT_MS);
+            conn.setReadTimeout(MANIFEST_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate");
+            conn.setRequestProperty("Pragma", "no-cache");
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (!isTrustedHttpsManifestUrl(location)) {
+                    throw new SecurityException("Blocked manifest redirect to untrusted host.");
+                }
+                current = location;
+                continue;
+            }
+            return conn;
+        }
+        throw new SecurityException("Too many redirects while fetching manifest.");
+    }
+
+    static boolean isTrustedRedirectTarget(String url) {
         return isTrustedHttpsApkUrl(url) ||
             (url != null && url.startsWith("https://objects.githubusercontent.com/")) ||
             (url != null && url.startsWith("https://release-assets.githubusercontent.com/"));
@@ -494,7 +588,7 @@ public class FinPulseUpdaterPlugin extends Plugin {
         throw new SecurityException("Too many redirects while downloading APK.");
     }
 
-    private static boolean isSafeApkFileName(String fileName) {
+    static boolean isSafeApkFileName(String fileName) {
         if (fileName == null || fileName.isEmpty()) return false;
         if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) return false;
         if (!fileName.endsWith(".apk")) return false;
@@ -514,7 +608,7 @@ public class FinPulseUpdaterPlugin extends Plugin {
         return toHex(md.digest());
     }
 
-    private static boolean constantTimeEquals(String a, String b) {
+    static boolean constantTimeEquals(String a, String b) {
         if (a == null || b == null || a.length() != b.length()) return false;
         int diff = 0;
         for (int i = 0; i < a.length(); i++) {

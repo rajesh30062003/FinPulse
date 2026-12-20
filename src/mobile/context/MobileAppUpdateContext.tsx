@@ -15,9 +15,11 @@ import {
   FinPulseUpdater,
   checkForAppUpdates,
   isNativeAndroidPlatform,
+  isUpdateDismissedRecently,
   readUpdateCache,
   writeUpdateCache,
 } from '../services/appUpdateChecker';
+import { mobileNotificationService } from '../services/mobileNotificationService';
 
 export type UpdateWorkflowPhase =
   | 'idle'
@@ -50,7 +52,7 @@ interface MobileAppUpdateContextType {
   setIsUpdateCenterOpen: (open: boolean) => void;
   showStartupPrompt: boolean;
   dismissStartupPrompt: () => void;
-  checkForUpdates: (force?: boolean) => Promise<void>;
+  checkForUpdates: (force?: boolean, trigger?: 'startup' | 'resume' | 'manual') => Promise<void>;
   refreshInstallPermission: () => Promise<boolean>;
   openInstallPermissionSettings: () => Promise<boolean>;
   startDownloadAndInstall: () => Promise<void>;
@@ -85,6 +87,10 @@ export const MobileAppUpdateProvider: React.FC<{ children: React.ReactNode }> = 
   const [showStartupPrompt, setShowStartupPrompt] = useState(false);
 
   const startupCheckDoneRef = useRef(false);
+  const lastAttemptFailedRef = useRef(false);
+  const lastResumeCheckMsRef = useRef(0);
+  const phaseRef = useRef<UpdateWorkflowPhase>('idle');
+  phaseRef.current = phase;
   const downloadedFileRef = useRef<{ fileName: string; sha256: string; buildNumber: number } | null>(
     null
   );
@@ -105,12 +111,24 @@ export const MobileAppUpdateProvider: React.FC<{ children: React.ReactNode }> = 
   }, []);
 
   const checkForUpdates = useCallback(
-    async (force = false) => {
+    async (
+      force = false,
+      trigger: 'startup' | 'resume' | 'manual' = force ? 'manual' : 'startup'
+    ) => {
       setPhase('checking');
       setErrorMessage(null);
       setStatusMessage(null);
 
-      const outcome = await checkForAppUpdates({ force });
+      // Cold startup and manual checks always bypass TTL cache so new releases are never hidden.
+      // Resume checks force immediately if the previous attempt failed or after 15s background/foreground cycles.
+      const shouldForce =
+        force || trigger === 'startup' || (trigger === 'resume' && lastAttemptFailedRef.current);
+
+      const outcome = await checkForAppUpdates({
+        force: shouldForce,
+        ttlMs: trigger === 'resume' ? 15_000 : undefined,
+      });
+      lastAttemptFailedRef.current = Boolean(outcome.error);
       const ev = outcome.evaluation;
       setInstalledApp(ev.installed);
       setManifest(ev.manifest);
@@ -149,26 +167,43 @@ export const MobileAppUpdateProvider: React.FC<{ children: React.ReactNode }> = 
         if (outcome.error) {
           setStatusMessage(`Using cached release info (${outcome.error})`);
         }
+
+        // Send a local Android update notification at most once per buildNumber
+        void mobileNotificationService.notifyAppUpdateAvailable({
+          version: ev.candidate.version,
+          buildNumber: ev.candidate.buildNumber,
+          updateType: ev.updateType || 'normal',
+          releaseNotes: ev.candidate.releaseNotes,
+        });
+
         const cache = readUpdateCache();
         const wasDismissed =
-          ev.updateType !== 'critical' && cache.dismissedBuild === ev.candidate.buildNumber;
-        if (!wasDismissed || force) {
-          setShowStartupPrompt(!force);
+          ev.updateType !== 'critical' &&
+          isUpdateDismissedRecently(cache, ev.candidate.buildNumber);
+        if (trigger !== 'manual' && !wasDismissed) {
+          setShowStartupPrompt(true);
         }
         await refreshInstallPermission();
       } else {
         setUpdateAvailable(false);
         setUpdateType(null);
+        setShowStartupPrompt(false);
         setPhase('up_to_date');
         if (outcome.error) {
           setErrorMessage(outcome.error);
+        } else if (trigger === 'manual') {
+          setStatusMessage(
+            ev.decision === 'older_on_server'
+              ? `Installed build ${ev.installed.versionCode} is ahead of server build ${ev.candidate?.buildNumber ?? '—'}.`
+              : `You are on the latest verified FinPulse release (v${ev.installed.versionName} · Build ${ev.installed.versionCode}).`
+          );
         }
       }
     },
     [refreshInstallPermission]
   );
 
-  // Automatic check strictly once per app launch + clean up obsolete downloaded APKs
+  // Automatic cold-startup check + clean up obsolete downloaded APKs
   useEffect(() => {
     if (startupCheckDoneRef.current) return;
     startupCheckDoneRef.current = true;
@@ -176,8 +211,59 @@ export const MobileAppUpdateProvider: React.FC<{ children: React.ReactNode }> = 
     if (isNativeAndroidPlatform()) {
       void FinPulseUpdater.clearDownloadedUpdates().catch(() => null);
     }
-    void checkForUpdates(false);
+    void checkForUpdates(true, 'startup');
   }, [checkForUpdates]);
+
+  // Foreground / resume update check + install permission refresh
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleForeground = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      void refreshInstallPermission();
+      if (['checking', 'downloading', 'verifying', 'installing'].includes(phaseRef.current)) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastResumeCheckMsRef.current < 15_000) {
+        return;
+      }
+      lastResumeCheckMsRef.current = now;
+      void checkForUpdates(false, 'resume');
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleForeground();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('resume', handleForeground);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('resume', handleForeground);
+    };
+  }, [checkForUpdates, refreshInstallPermission]);
+
+  // Ensure app update notification channel and handle tapping an app update notification
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    let active = true;
+    void (async () => {
+      await mobileNotificationService.ensureChannels();
+      const unlisten = await mobileNotificationService.registerListeners((tap) => {
+        if (!active) return;
+        if (tap.route === 'app-update') {
+          setShowStartupPrompt(false);
+          setIsUpdateCenterOpen(true);
+        }
+      });
+      if (active) cleanup = unlisten;
+      else unlisten();
+    })();
+    return () => {
+      active = false;
+      cleanup?.();
+    };
+  }, []);
 
   // Listen to native download progress notifications
   useEffect(() => {
@@ -199,7 +285,10 @@ export const MobileAppUpdateProvider: React.FC<{ children: React.ReactNode }> = 
   const dismissStartupPrompt = useCallback(() => {
     setShowStartupPrompt(false);
     if (latestRelease && updateType !== 'critical') {
-      writeUpdateCache({ dismissedBuild: latestRelease.buildNumber });
+      writeUpdateCache({
+        dismissedBuild: latestRelease.buildNumber,
+        dismissedAt: new Date().toISOString(),
+      });
     }
   }, [latestRelease, updateType]);
 
