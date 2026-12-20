@@ -203,13 +203,13 @@ export const AddTransactionModal: React.FC = () => {
     } else {
       // Expense / Investment Allocation mode
       if (mainCategory === 'Investment') {
-        if (paymentMethod === 'Credit Card') {
-          setError('Investments cannot be funded using a credit card. Please select Bank Account or Cash.');
-          return;
-        }
         txType = 'investment_deposit';
         if (paymentMethod === 'Bank Account' && (!sourceAccountId || !activeAccounts.some(a => a.id === sourceAccountId))) {
           setError('Please select an active source bank account for the investment purchase');
+          return;
+        }
+        if (paymentMethod === 'Credit Card' && (!creditCardId || !activeCards.some(c => c.id === creditCardId))) {
+          setError('Please select an active credit card for the investment contribution');
           return;
         }
       } else if (paymentMethod === 'Credit Card') {
@@ -640,7 +640,9 @@ export const AddTransactionModal: React.FC = () => {
               {paymentMethod === 'Credit Card' && (
                 <div>
                   <label htmlFor="creditCardSelect" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                    Select Credit Card (Will increase card outstanding)
+                    {mainCategory === 'Investment'
+                      ? 'Select Credit Card (Increases card outstanding; tracked as investment, not monthly expense)'
+                      : 'Select Credit Card (Will increase card outstanding)'}
                   </label>
                   {activeCards.length === 0 ? (
                     <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs">

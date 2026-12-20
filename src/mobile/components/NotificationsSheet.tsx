@@ -11,6 +11,7 @@ import {
   Info,
   PieChart,
   RefreshCw,
+  TrendingUp,
 } from 'lucide-react';
 import type { INotification } from '../types';
 import {
@@ -30,6 +31,8 @@ interface NotificationsSheetProps {
   onClose: () => void;
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
+  onDismissNotification?: (id: string) => void;
+  onRemindLaterNotification?: (id: string) => void;
   onCheckReminders?: () => Promise<void>;
   onNavigateNotification?: (notif: INotification) => void;
 }
@@ -43,6 +46,8 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
   onClose,
   onMarkRead,
   onMarkAllRead,
+  onDismissNotification,
+  onRemindLaterNotification,
   onCheckReminders,
   onNavigateNotification,
 }) => {
@@ -279,6 +284,8 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
                 ? Clock
                 : item.type === 'fd_maturity'
                 ? Calendar
+                : item.type === 'investment_sip'
+                ? TrendingUp
                 : item.type === 'budget_exceeded'
                 ? PieChart
                 : item.type === 'low_balance'
@@ -290,6 +297,8 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
                 ? 'bg-rose-500/15 text-rose-400'
                 : item.type === 'fd_maturity'
                 ? 'bg-sky-500/15 text-sky-400'
+                : item.type === 'investment_sip'
+                ? 'bg-indigo-500/15 text-indigo-400'
                 : item.type === 'low_balance'
                 ? 'bg-amber-500/15 text-amber-400'
                 : 'bg-emerald-500/15 text-emerald-400';
@@ -325,6 +334,40 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
                     </div>
                   </div>
                   <p className="text-xs text-slate-400 mt-1 leading-relaxed">{item.message}</p>
+                  {item.type === 'investment_sip' && (
+                    <div
+                      className="flex items-center gap-2 mt-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {onNavigateNotification && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateNotification(item)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-semibold cursor-pointer"
+                        >
+                          Pay Now
+                        </button>
+                      )}
+                      {onRemindLaterNotification && (
+                        <button
+                          type="button"
+                          onClick={() => onRemindLaterNotification(item.id)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 text-[10px] font-semibold cursor-pointer"
+                        >
+                          Later
+                        </button>
+                      )}
+                      {onDismissNotification && (
+                        <button
+                          type="button"
+                          onClick={() => onDismissNotification(item.id)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 text-[10px] font-semibold cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <span className="text-[10px] font-mono text-slate-500 mt-1.5 block">
                     {formatRelativeTimestamp(item.createdAt)}
                   </span>

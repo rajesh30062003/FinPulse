@@ -4,16 +4,19 @@ import {
   DatabaseUnavailableError,
   generateSecureId,
   persistFixedDeposit,
+  persistInvestment,
   persistNotification,
   queryAllUsersForScheduler,
   queryBankAccounts,
   queryCreditCards,
   queryFixedDeposits,
+  queryInvestments,
   queryNotifications,
 } from '../db.js';
 import { EmailService } from './emailService.js';
 import { getBudgetReport } from './analyticsService.js';
 import { getCurrentMonthYear } from '../utils/dateUtils.js';
+import { buildInvestmentSchedule } from '../utils/investmentSipUtils.js';
 import { INotification } from '../types.js';
 import { runScheduledEncryptedBackup } from './backupService.js';
 import { sanitizeApplicationLog } from './cryptoService.js';
@@ -104,10 +107,11 @@ export class SchedulerService {
     const currentMonthYear = getCurrentMonthYear(now);
 
     for (const user of users) {
-      const [userCards, userFDs, accounts, existingNotifs] = await Promise.all([
+      const [userCards, userFDs, accounts, userInvestments, existingNotifs] = await Promise.all([
         queryCreditCards(user.id, { activeOnly: true }),
         queryFixedDeposits(user.id, { activeOnly: true }),
         queryBankAccounts(user.id, { activeOnly: true }),
+        queryInvestments(user.id),
         queryNotifications(user.id),
       ]);
 
@@ -260,6 +264,52 @@ export class SchedulerService {
       } catch (err: any) {
         if ((err as any)?.name === 'DatabaseUnavailableError') throw err;
         console.warn('[Scheduler] Budget check skipped:', sanitizeApplicationLog(err?.message));
+      }
+
+      // 5. Recurring Investment SIP Reminders (never marks contributions paid)
+      const todayCal = todayIso.slice(0, 10);
+      for (const inv of userInvestments) {
+        if (!inv.isRecurring || inv.notificationsEnabled === false) continue;
+        const { summary } = buildInvestmentSchedule(inv, todayCal);
+        if (!summary.isReminderDueNow || !summary.reminderPeriodKey) continue;
+
+        const periodKey = summary.reminderPeriodKey;
+        if (inv.lastReminderSentForPeriod === periodKey) continue;
+
+        const alreadyNotified = existingNotifs.some(
+          (n) =>
+            n.type === 'investment_sip' &&
+            n.metadata?.investmentId === inv.id &&
+            n.metadata?.periodKey === periodKey
+        );
+        if (alreadyNotified) continue;
+
+        const amtPaise = inv.contributionAmountInPaise || inv.investedAmountInPaise || 0;
+        const formattedAmt = (amtPaise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+        const statusWord = summary.nextPaymentStatus === 'Overdue' ? 'Overdue' : 'Due';
+        const notif: INotification = {
+          id: generateSecureId('notif-sip'),
+          userId: user.id,
+          title: `SIP Reminder (${statusWord}): ${inv.name}`,
+          message: `Recurring ${summary.frequency} contribution of ${formattedAmt} for ${periodKey} is ${statusWord.toLowerCase()} (due ${summary.nextDueDate || 'this month'}).`,
+          type: 'investment_sip',
+          isRead: false,
+          metadata: {
+            investmentId: inv.id,
+            periodKey,
+            dueDate: summary.nextDueDate,
+            amountInPaise: amtPaise,
+            status: summary.nextPaymentStatus,
+          },
+          createdAt: todayIso,
+        };
+        await persistNotification(notif);
+        existingNotifs.unshift(notif);
+
+        await persistInvestment({
+          ...inv,
+          lastReminderSentForPeriod: periodKey,
+        });
       }
     }
   }

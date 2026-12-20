@@ -1,16 +1,28 @@
 import React, { useState } from 'react';
-import { Bell, CheckCircle2, Clock, AlertTriangle, ShieldAlert, Check, RefreshCw, Calendar } from 'lucide-react';
+import { Bell, CheckCircle2, Clock, AlertTriangle, Check, RefreshCw, Calendar, TrendingUp } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { api } from '../services/api';
 
 export const NotificationsView: React.FC = () => {
-  const { notifications, unreadNotificationsCount, refreshAll } = useFinancial();
+  const { notifications, unreadNotificationsCount, refreshAll, setActiveTab } = useFinancial();
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
   const handleMarkRead = async (id: string) => {
     await api.markNotificationRead(id);
     await refreshAll();
+  };
+
+  const handleDismiss = async (id: string) => {
+    await api.dismissNotification(id);
+    await refreshAll();
+    setMsg('Reminder dismissed. Contribution remains unpaid until you record a payment.');
+  };
+
+  const handleRemindLater = async (id: string) => {
+    await api.remindLaterNotification(id, 24);
+    await refreshAll();
+    setMsg('Reminder snoozed for 24 hours.');
   };
 
   const handleMarkAllRead = async () => {
@@ -83,12 +95,12 @@ export const NotificationsView: React.FC = () => {
           notifications.map(notif => {
             const isBill = notif.type === 'bill_reminder';
             const isFD = notif.type === 'fd_maturity';
-            const isLowBal = notif.type === 'low_balance';
+            const isSip = notif.type === 'investment_sip';
 
             return (
               <div
                 key={notif.id}
-                className={`p-4 rounded-xl border transition-colors flex items-start justify-between gap-4 ${
+                className={`p-4 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-start justify-between gap-4 ${
                   notif.isRead
                     ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 opacity-75'
                     : 'bg-white dark:bg-slate-900 border-blue-200 dark:border-blue-900 shadow-xs'
@@ -100,9 +112,11 @@ export const NotificationsView: React.FC = () => {
                       ? 'bg-red-500/10 text-red-600'
                       : isFD
                       ? 'bg-blue-500/10 text-blue-600'
+                      : isSip
+                      ? 'bg-indigo-500/10 text-indigo-600'
                       : 'bg-amber-500/10 text-amber-600'
                   }`}>
-                    {isBill ? <Clock className="w-4 h-4" /> : isFD ? <Calendar className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
+                    {isBill ? <Clock className="w-4 h-4" /> : isFD ? <Calendar className="w-4 h-4" /> : isSip ? <TrendingUp className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
                   </div>
 
                   <div className="space-y-1">
@@ -121,14 +135,41 @@ export const NotificationsView: React.FC = () => {
                   </div>
                 </div>
 
-                {!notif.isRead && (
-                  <button
-                    onClick={() => handleMarkRead(notif.id)}
-                    className="text-xs text-blue-600 dark:text-blue-400 hover:underline shrink-0"
-                  >
-                    Mark Read
-                  </button>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {isSip && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('investments')}
+                        className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        Pay Now
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemindLater(notif.id)}
+                        className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Remind Later
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDismiss(notif.id)}
+                        className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </>
+                  )}
+                  {!notif.isRead && (
+                    <button
+                      onClick={() => handleMarkRead(notif.id)}
+                      className="text-xs text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer"
+                    >
+                      Mark Read
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })

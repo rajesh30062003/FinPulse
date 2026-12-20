@@ -236,10 +236,6 @@ export const TransactionFormSheet: React.FC<TransactionFormSheetProps> = ({
           : subCategory;
 
       if (mainCategory === 'Investment') {
-        if (paymentMethod === 'Credit Card') {
-          setError('Investments cannot be funded using a credit card. Select Bank Account or Cash.');
-          return;
-        }
         txType = 'investment_deposit';
         if (
           paymentMethod === 'Bank Account' &&
@@ -248,7 +244,15 @@ export const TransactionFormSheet: React.FC<TransactionFormSheetProps> = ({
           setError('Please select an active source bank account for this investment.');
           return;
         }
+        if (
+          paymentMethod === 'Credit Card' &&
+          (!creditCardId || !activeCards.some((c) => c.id === creditCardId))
+        ) {
+          setError('Please select an active credit card for this investment contribution.');
+          return;
+        }
         if (paymentMethod === 'Bank Account') finalSourceId = sourceAccountId;
+        if (paymentMethod === 'Credit Card') finalCardId = creditCardId;
       } else if (paymentMethod === 'Credit Card') {
         txType = 'credit_card_expense';
         if (!creditCardId || !activeCards.some((c) => c.id === creditCardId)) {
@@ -590,7 +594,11 @@ export const TransactionFormSheet: React.FC<TransactionFormSheetProps> = ({
 
             {paymentMethod === 'Credit Card' && (
               <MobileCardSelect
-                label="Credit Card (Updates card outstanding, not bank)"
+                label={
+                  mainCategory === 'Investment'
+                    ? 'Credit Card (Updates card outstanding; tracked as investment)'
+                    : 'Credit Card (Updates card outstanding, not bank)'
+                }
                 cards={activeCards}
                 value={creditCardId}
                 currency={currency}

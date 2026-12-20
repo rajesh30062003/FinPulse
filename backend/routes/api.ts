@@ -67,6 +67,9 @@ import {
   createInvestmentAtomic,
   updateInvestmentForUser,
   deleteInvestmentForUser,
+  payInvestmentContributionAtomic,
+  skipOrDeferInvestmentContributionAtomic,
+  updateInvestmentNotificationsAtomic,
   queryFixedDeposits,
   createFixedDepositAtomic,
   updateFixedDepositForUser,
@@ -81,6 +84,7 @@ import {
   contributeSavingsGoalAtomic,
   deleteSavingsGoalForUser,
   queryNotifications,
+  findNotificationByIdForUser,
   markNotificationReadForUser,
   markAllNotificationsReadForUser,
   MigrationModel,
@@ -112,6 +116,10 @@ import {
   isDateInRange,
   normalizeTransactionDate
 } from '../utils/dateUtils.js';
+import {
+  buildInvestmentSchedule,
+  computeInvestmentDates
+} from '../utils/investmentSipUtils.js';
 import { EmailService, maskEmail } from '../services/emailService.js';
 import { SchedulerService } from '../services/scheduler.js';
 import {
@@ -2431,6 +2439,23 @@ router.post('/budget/total', authenticate, async (req: AuthRequest, res: Respons
 
 // ================= INVESTMENTS & FIXED DEPOSITS ================= //
 
+function enrichInvestmentWithSip(inv: IInvestment) {
+  const invested = Number(inv.investedAmountInPaise) || 0;
+  const current = Number(inv.currentValueInPaise) || 0;
+  const gainLoss = current - invested;
+  const retPct = invested > 0 ? Number(((gainLoss / invested) * 100).toFixed(2)) : 0;
+  const { summary } = buildInvestmentSchedule(inv);
+  return {
+    ...inv,
+    gainLossInPaise: gainLoss,
+    returnPercentage: retPct,
+    sipSummary: summary,
+  };
+}
+
+const VALID_SIP_FREQUENCIES = new Set(['Monthly', 'Quarterly', 'Half-Yearly', 'Yearly']);
+const VALID_INV_PAYMENT_METHODS = new Set(['Bank Account', 'Cash', 'Credit Card']);
+
 router.get('/investments', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const investments = await queryInvestments(req.user!.id);
@@ -2440,17 +2465,7 @@ router.get('/investments', authenticate, async (req: AuthRequest, res: Response)
     const totalGainLoss = totalCurrent - totalInvested;
     const returnPercentage = totalInvested > 0 ? Number(((totalGainLoss / totalInvested) * 100).toFixed(2)) : 0;
 
-    const enrichedInvestments = investments.map(inv => {
-      const invested = Number(inv.investedAmountInPaise) || 0;
-      const current = Number(inv.currentValueInPaise) || 0;
-      const gainLoss = current - invested;
-      const retPct = invested > 0 ? Number(((gainLoss / invested) * 100).toFixed(2)) : 0;
-      return {
-        ...inv,
-        gainLossInPaise: gainLoss,
-        returnPercentage: retPct
-      };
-    });
+    const enrichedInvestments = investments.map(enrichInvestmentWithSip);
 
     return res.json({
       investments: enrichedInvestments,
@@ -2467,86 +2482,191 @@ router.get('/investments', authenticate, async (req: AuthRequest, res: Response)
 router.post('/investments', authenticate, async (req: AuthRequest, res: Response) => {
   return withUserLock(req.user!.id, async () => {
     try {
-    const {
-      name,
-      type,
-      investedAmountInPaise,
-      currentValueInPaise,
-      units,
-      buyPriceInPaise,
-      currentPriceInPaise,
-      investmentDate,
-      expectedReturnRate,
-      riskLevel,
-      notes,
-      sourceAccountId
-    } = req.body;
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const {
+        name,
+        type,
+        investedAmountInPaise,
+        currentValueInPaise,
+        units,
+        buyPriceInPaise,
+        currentPriceInPaise,
+        investmentDate,
+        expectedReturnRate,
+        riskLevel,
+        notes,
+        paymentMethod,
+        sourceAccountId,
+        creditCardId,
+        reference,
+        recordInitialPayment,
+        idempotencyKey,
+        isRecurring,
+        frequency,
+        contributionAmountInPaise,
+        contributionDurationMonths,
+        holdingDurationMonths,
+        paymentDayOfMonth,
+        startDate,
+        maturityDate,
+        defaultPaymentMethod,
+        defaultSourceAccountId,
+        defaultCreditCardId,
+        notificationsEnabled,
+        reminderDaysBefore
+      } = body;
 
-    if (!name || typeof name !== 'string' || !name.trim()) {
-      return res.status(400).json({ error: 'Asset name is required' });
+      if (!name || typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Asset name is required' });
+      }
+      if (!type) {
+        return res.status(400).json({ error: 'Investment type is required' });
+      }
+
+      const parsedUnits = units !== undefined && units !== null && !isNaN(Number(units)) ? Number(units) : undefined;
+      const parsedBuyPrice = buyPriceInPaise !== undefined && buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) ? Math.round(Number(buyPriceInPaise)) : undefined;
+      const parsedCurrPrice = currentPriceInPaise !== undefined && currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) ? Math.round(Number(currentPriceInPaise)) : undefined;
+
+      let invAmount = Number(investedAmountInPaise);
+      if ((isNaN(invAmount) || invAmount <= 0) && parsedUnits && parsedBuyPrice) {
+        invAmount = Math.round(parsedUnits * parsedBuyPrice);
+      }
+      if ((isNaN(invAmount) || invAmount <= 0) && isRecurring && Number(contributionAmountInPaise) > 0) {
+        invAmount = Math.round(Number(contributionAmountInPaise));
+      }
+      if (isNaN(invAmount) || invAmount <= 0) {
+        return res.status(400).json({ error: 'Invested principal must be a positive number greater than zero' });
+      }
+
+      let currVal = currentValueInPaise !== undefined && currentValueInPaise !== null ? Number(currentValueInPaise) : undefined;
+      if (currVal === undefined && parsedUnits && parsedCurrPrice) {
+        currVal = Math.round(parsedUnits * parsedCurrPrice);
+      }
+      if (currVal === undefined) {
+        currVal = invAmount;
+      }
+      if (isNaN(currVal) || currVal < 0) {
+        return res.status(400).json({ error: 'Current market value must be a non-negative number' });
+      }
+
+      const effectiveMethod =
+        paymentMethod && VALID_INV_PAYMENT_METHODS.has(String(paymentMethod))
+          ? (String(paymentMethod) as 'Bank Account' | 'Cash' | 'Credit Card')
+          : creditCardId
+          ? 'Credit Card'
+          : sourceAccountId
+          ? 'Bank Account'
+          : undefined;
+
+      if (paymentMethod !== undefined && !effectiveMethod) {
+        return res.status(400).json({ error: 'Payment method must be Bank Account, Cash, or Credit Card' });
+      }
+
+      const parsedFrequency =
+        frequency && VALID_SIP_FREQUENCIES.has(String(frequency))
+          ? (String(frequency) as IInvestment['frequency'])
+          : 'Monthly';
+
+      const dates = computeInvestmentDates({
+        startDate: typeof startDate === 'string' ? startDate : undefined,
+        investmentDate: typeof investmentDate === 'string' ? investmentDate : undefined,
+        contributionDurationMonths: contributionDurationMonths !== undefined ? Number(contributionDurationMonths) : undefined,
+        holdingDurationMonths: holdingDurationMonths !== undefined ? Number(holdingDurationMonths) : undefined,
+        maturityDate: typeof maturityDate === 'string' ? maturityDate : undefined,
+      });
+
+      const resolvedStartIso = normalizeTransactionDate(
+        typeof startDate === 'string' && startDate.trim()
+          ? startDate
+          : typeof investmentDate === 'string' && investmentDate.trim()
+          ? investmentDate
+          : dates.startDate
+      );
+
+      const parsedPayDay =
+        paymentDayOfMonth !== undefined && paymentDayOfMonth !== null
+          ? Math.min(31, Math.max(1, Math.trunc(Number(paymentDayOfMonth) || 1)))
+          : Number(dates.startDate.slice(8, 10)) || 1;
+
+      const resolvedDefaultMethod =
+        defaultPaymentMethod && VALID_INV_PAYMENT_METHODS.has(String(defaultPaymentMethod))
+          ? (String(defaultPaymentMethod) as 'Bank Account' | 'Cash' | 'Credit Card')
+          : effectiveMethod;
+
+      const newInv: IInvestment = {
+        id: generateSecureId('inv'),
+        userId: req.user!.id,
+        name: name.trim(),
+        type,
+        investedAmountInPaise: Math.round(invAmount),
+        currentValueInPaise: Math.round(currVal),
+        units: parsedUnits,
+        buyPriceInPaise: parsedBuyPrice,
+        currentPriceInPaise: parsedCurrPrice,
+        investmentDate: resolvedStartIso,
+        durationMonths: dates.totalLifecycleMonths > 0 ? dates.totalLifecycleMonths : undefined,
+        maturityDate: dates.maturityDate || undefined,
+        expectedReturnRate: expectedReturnRate !== undefined && expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : undefined,
+        riskLevel: riskLevel || 'Moderate Risk',
+        notes: notes ? String(notes).trim() : undefined,
+        isRecurring: Boolean(isRecurring),
+        ...(isRecurring
+          ? {
+              frequency: parsedFrequency,
+              contributionAmountInPaise:
+                contributionAmountInPaise !== undefined && Number(contributionAmountInPaise) > 0
+                  ? Math.round(Number(contributionAmountInPaise))
+                  : Math.round(invAmount),
+              contributionDurationMonths: dates.contributionDurationMonths || 12,
+              holdingDurationMonths: dates.holdingDurationMonths,
+              paymentDayOfMonth: parsedPayDay,
+              startDate: dates.startDate,
+              contributionEndDate: dates.contributionEndDate || undefined,
+              defaultPaymentMethod: resolvedDefaultMethod,
+              defaultSourceAccountId:
+                resolvedDefaultMethod === 'Bank Account'
+                  ? (typeof defaultSourceAccountId === 'string' && defaultSourceAccountId.trim()
+                      ? defaultSourceAccountId.trim()
+                      : typeof sourceAccountId === 'string'
+                      ? sourceAccountId.trim() || undefined
+                      : undefined)
+                  : undefined,
+              defaultCreditCardId:
+                resolvedDefaultMethod === 'Credit Card'
+                  ? (typeof defaultCreditCardId === 'string' && defaultCreditCardId.trim()
+                      ? defaultCreditCardId.trim()
+                      : typeof creditCardId === 'string'
+                      ? creditCardId.trim() || undefined
+                      : undefined)
+                  : undefined,
+              notificationsEnabled: notificationsEnabled !== false,
+              reminderDaysBefore:
+                reminderDaysBefore !== undefined ? Math.max(0, Math.min(15, Math.trunc(Number(reminderDaysBefore) || 0))) : 0,
+              contributions: [],
+            }
+          : {}),
+      };
+
+      const { investment: savedInv, transaction } = await createInvestmentAtomic(req.user!.id, newInv, {
+        paymentMethod: effectiveMethod,
+        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId.trim() || undefined : undefined,
+        creditCardId: typeof creditCardId === 'string' ? creditCardId.trim() || undefined : undefined,
+        reference: typeof reference === 'string' ? reference : undefined,
+        recordInitialPayment: recordInitialPayment !== false && Boolean(effectiveMethod),
+        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined,
+      });
+
+      return res.status(201).json({
+        ...enrichInvestmentWithSip(savedInv),
+        ...(transaction ? { transaction } : {}),
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to create investment', 400);
     }
-    if (!type) {
-      return res.status(400).json({ error: 'Investment type is required' });
-    }
-
-    const parsedUnits = units !== undefined && units !== null && !isNaN(Number(units)) ? Number(units) : undefined;
-    const parsedBuyPrice = buyPriceInPaise !== undefined && buyPriceInPaise !== null && !isNaN(Number(buyPriceInPaise)) ? Math.round(Number(buyPriceInPaise)) : undefined;
-    const parsedCurrPrice = currentPriceInPaise !== undefined && currentPriceInPaise !== null && !isNaN(Number(currentPriceInPaise)) ? Math.round(Number(currentPriceInPaise)) : undefined;
-
-    let invAmount = Number(investedAmountInPaise);
-    if ((isNaN(invAmount) || invAmount <= 0) && parsedUnits && parsedBuyPrice) {
-      invAmount = Math.round(parsedUnits * parsedBuyPrice);
-    }
-    if (isNaN(invAmount) || invAmount <= 0) {
-      return res.status(400).json({ error: 'Invested principal must be a positive number greater than zero' });
-    }
-
-    let currVal = currentValueInPaise !== undefined && currentValueInPaise !== null ? Number(currentValueInPaise) : undefined;
-    if (currVal === undefined && parsedUnits && parsedCurrPrice) {
-      currVal = Math.round(parsedUnits * parsedCurrPrice);
-    }
-    if (currVal === undefined) {
-      currVal = invAmount;
-    }
-    if (isNaN(currVal) || currVal < 0) {
-      return res.status(400).json({ error: 'Current market value must be a non-negative number' });
-    }
-
-    const newInv: IInvestment = {
-      id: generateSecureId('inv'),
-      userId: req.user!.id,
-      name: name.trim(),
-      type,
-      investedAmountInPaise: Math.round(invAmount),
-      currentValueInPaise: Math.round(currVal),
-      units: parsedUnits,
-      buyPriceInPaise: parsedBuyPrice,
-      currentPriceInPaise: parsedCurrPrice,
-      investmentDate: investmentDate || new Date().toISOString(),
-      expectedReturnRate: expectedReturnRate !== undefined && expectedReturnRate !== null && !isNaN(Number(expectedReturnRate)) ? Number(expectedReturnRate) : undefined,
-      riskLevel: riskLevel || 'Moderate Risk',
-      notes: notes ? String(notes).trim() : undefined
-    };
-
-    await createInvestmentAtomic(req.user!.id, newInv, sourceAccountId);
-
-    const gainLoss = newInv.currentValueInPaise - newInv.investedAmountInPaise;
-    const retPct = newInv.investedAmountInPaise > 0
-      ? Number(((gainLoss / newInv.investedAmountInPaise) * 100).toFixed(2))
-      : 0;
-
-    return res.status(201).json({
-      ...newInv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    });
-  } catch (err: any) {
-    return sendFinancialError(res, err, 'Failed to create investment', 400);
-  }
   });
 });
 
-// Full update of an existing investment holding
+// Full update of an existing investment holding & recurring SIP configuration (never overwrites historical contributions)
 router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const {
@@ -2560,8 +2680,21 @@ router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Respo
       investmentDate,
       expectedReturnRate,
       riskLevel,
-      notes
-    } = req.body;
+      notes,
+      isRecurring,
+      frequency,
+      contributionAmountInPaise,
+      contributionDurationMonths,
+      holdingDurationMonths,
+      paymentDayOfMonth,
+      startDate,
+      maturityDate,
+      defaultPaymentMethod,
+      defaultSourceAccountId,
+      defaultCreditCardId,
+      notificationsEnabled,
+      reminderDaysBefore
+    } = req.body || {};
 
     const inv = await updateInvestmentForUser(req.params.id, req.user!.id, (item) => {
       if (name !== undefined) {
@@ -2617,21 +2750,254 @@ router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Respo
       }
       if (riskLevel !== undefined) item.riskLevel = riskLevel;
       if (notes !== undefined) item.notes = notes ? String(notes).trim() : undefined;
+
+      // Recurring SIP config updates (strictly future-facing; historical item.contributions are never overwritten)
+      if (isRecurring !== undefined) item.isRecurring = Boolean(isRecurring);
+      if (frequency !== undefined) {
+        if (!VALID_SIP_FREQUENCIES.has(String(frequency))) {
+          throw new FinancialValidationError('Frequency must be Monthly, Quarterly, Half-Yearly, or Yearly', 400);
+        }
+        item.frequency = frequency;
+      }
+      if (contributionAmountInPaise !== undefined) {
+        const contribCheck = parseStrictIntegerInPaise(contributionAmountInPaise, {
+          allowZero: false,
+          fieldName: 'contributionAmountInPaise',
+        });
+        if (!contribCheck.ok) {
+          throw new FinancialValidationError('Contribution amount must be a positive integer in paise', 400);
+        }
+        item.contributionAmountInPaise = contribCheck.value;
+      }
+      if (contributionDurationMonths !== undefined) {
+        const cm = Math.trunc(Number(contributionDurationMonths));
+        if (!Number.isFinite(cm) || cm < 0) {
+          throw new FinancialValidationError('Contribution duration must be a non-negative integer in months', 400);
+        }
+        item.contributionDurationMonths = cm;
+      }
+      if (holdingDurationMonths !== undefined) {
+        const hm = Math.trunc(Number(holdingDurationMonths));
+        if (!Number.isFinite(hm) || hm < 0) {
+          throw new FinancialValidationError('Holding duration must be a non-negative integer in months', 400);
+        }
+        item.holdingDurationMonths = hm;
+      }
+      if (paymentDayOfMonth !== undefined) {
+        const day = Math.trunc(Number(paymentDayOfMonth));
+        if (!Number.isFinite(day) || day < 1 || day > 31) {
+          throw new FinancialValidationError('Payment day of month must be between 1 and 31', 400);
+        }
+        item.paymentDayOfMonth = day;
+        // Clear pending period reminder lock when payment day changes so reminders reschedule accurately
+        item.lastReminderSentForPeriod = undefined;
+      }
+      if (startDate !== undefined) {
+        item.startDate = typeof startDate === 'string' && startDate.trim() ? startDate.trim().slice(0, 10) : item.startDate;
+      }
+      if (defaultPaymentMethod !== undefined) {
+        if (defaultPaymentMethod !== null && !VALID_INV_PAYMENT_METHODS.has(String(defaultPaymentMethod))) {
+          throw new FinancialValidationError('Default payment method must be Bank Account, Cash, or Credit Card', 400);
+        }
+        item.defaultPaymentMethod = defaultPaymentMethod || undefined;
+      }
+      if (defaultSourceAccountId !== undefined) {
+        item.defaultSourceAccountId = defaultSourceAccountId ? String(defaultSourceAccountId).trim() : undefined;
+      }
+      if (defaultCreditCardId !== undefined) {
+        item.defaultCreditCardId = defaultCreditCardId ? String(defaultCreditCardId).trim() : undefined;
+      }
+      if (notificationsEnabled !== undefined) {
+        item.notificationsEnabled = Boolean(notificationsEnabled);
+      }
+      if (reminderDaysBefore !== undefined) {
+        item.reminderDaysBefore = Math.max(0, Math.min(15, Math.trunc(Number(reminderDaysBefore) || 0)));
+      }
+
+      if (
+        startDate !== undefined ||
+        contributionDurationMonths !== undefined ||
+        holdingDurationMonths !== undefined ||
+        maturityDate !== undefined
+      ) {
+        const dates = computeInvestmentDates({
+          startDate: item.startDate,
+          investmentDate: item.investmentDate,
+          contributionDurationMonths: item.contributionDurationMonths,
+          holdingDurationMonths: item.holdingDurationMonths,
+          maturityDate: typeof maturityDate === 'string' ? maturityDate : item.maturityDate,
+        });
+        item.contributionEndDate = dates.contributionEndDate || undefined;
+        item.maturityDate = dates.maturityDate || undefined;
+        if (dates.totalLifecycleMonths > 0) {
+          item.durationMonths = dates.totalLifecycleMonths;
+        }
+      }
     });
 
-    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
-    const retPct = inv.investedAmountInPaise > 0
-      ? Number(((gainLoss / inv.investedAmountInPaise) * 100).toFixed(2))
-      : 0;
-
-    return res.json({
-      ...inv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    });
+    return res.json(enrichInvestmentWithSip(inv));
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to update investment', 400);
   }
+});
+
+router.get('/investments/:id/schedule', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const investments = await queryInvestments(req.user!.id);
+    const inv = investments.find((i) => i.id === req.params.id);
+    if (!inv) {
+      return res.status(404).json({ error: 'Investment not found or unauthorized' });
+    }
+    const todayParam = typeof req.query.asOf === 'string' ? req.query.asOf : undefined;
+    const { schedule, summary } = buildInvestmentSchedule(inv, todayParam);
+    return res.json({
+      investment: enrichInvestmentWithSip(inv),
+      summary,
+      schedule,
+      contributions: inv.contributions || [],
+    });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to load investment schedule');
+  }
+});
+
+router.post('/investments/:id/pay', authenticate, async (req: AuthRequest, res: Response) => {
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const {
+        periodKey,
+        dueDate,
+        amountInPaise,
+        paymentMethod,
+        sourceAccountId,
+        creditCardId,
+        paymentDate,
+        reference,
+        notes,
+        allowDuplicatePeriod,
+        updateDefaultPaymentMethod,
+        idempotencyKey
+      } = body;
+
+      if (!paymentMethod || !VALID_INV_PAYMENT_METHODS.has(String(paymentMethod))) {
+        return res.status(400).json({ error: 'Payment method must be Bank Account, Cash, or Credit Card' });
+      }
+
+      const investments = await queryInvestments(req.user!.id);
+      const existingInv = investments.find((i) => i.id === req.params.id);
+      if (!existingInv) {
+        return res.status(404).json({ error: 'Investment not found or unauthorized' });
+      }
+
+      const resolvedAmt =
+        amountInPaise !== undefined && amountInPaise !== null
+          ? amountInPaise
+          : existingInv.contributionAmountInPaise || existingInv.investedAmountInPaise;
+      const amtCheck = parseStrictIntegerInPaise(resolvedAmt, {
+        allowZero: false,
+        fieldName: 'amountInPaise',
+      });
+      if (!amtCheck.ok) {
+        return res.status(400).json({ error: amtCheck.error });
+      }
+
+      const paymentDateIso = normalizeTransactionDate(
+        typeof paymentDate === 'string' && paymentDate.trim() ? paymentDate : undefined
+      );
+      const resolvedPeriodKey =
+        typeof periodKey === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey.trim())
+          ? periodKey.trim()
+          : paymentDateIso.slice(0, 7);
+
+      const result = await payInvestmentContributionAtomic(req.user!.id, req.params.id, {
+        periodKey: resolvedPeriodKey,
+        dueDate: typeof dueDate === 'string' ? dueDate : undefined,
+        amountInPaise: amtCheck.value,
+        paymentMethod: paymentMethod as 'Bank Account' | 'Cash' | 'Credit Card',
+        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId.trim() || undefined : undefined,
+        creditCardId: typeof creditCardId === 'string' ? creditCardId.trim() || undefined : undefined,
+        paymentDateIso,
+        reference: typeof reference === 'string' ? reference : undefined,
+        notes: typeof notes === 'string' ? notes : undefined,
+        allowDuplicatePeriod: Boolean(allowDuplicatePeriod),
+        updateDefaultPaymentMethod: Boolean(updateDefaultPaymentMethod),
+        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined,
+      });
+
+      return res.status(201).json({
+        message: 'Investment contribution recorded successfully',
+        investment: enrichInvestmentWithSip(result.investment),
+        contribution: result.contribution,
+        transaction: result.transaction,
+        bank: result.bank,
+        card: result.card,
+        cash: result.cash,
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to record investment contribution', 400);
+    }
+  });
+});
+
+router.post('/investments/:id/skip', authenticate, async (req: AuthRequest, res: Response) => {
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const { periodKey, dueDate, action, deferredToDate, notes } = body;
+
+      if (!periodKey || typeof periodKey !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey.trim())) {
+        return res.status(400).json({ error: 'periodKey in YYYY-MM format is required' });
+      }
+      if (action !== 'skip' && action !== 'defer') {
+        return res.status(400).json({ error: 'action must be "skip" or "defer"' });
+      }
+
+      const result = await skipOrDeferInvestmentContributionAtomic(req.user!.id, req.params.id, {
+        periodKey: periodKey.trim(),
+        dueDate: typeof dueDate === 'string' ? dueDate : undefined,
+        action,
+        deferredToDate: typeof deferredToDate === 'string' ? deferredToDate : undefined,
+        notes: typeof notes === 'string' ? notes : undefined,
+      });
+
+      return res.json({
+        message: action === 'skip' ? 'Contribution skipped' : 'Contribution deferred',
+        investment: enrichInvestmentWithSip(result.investment),
+        contribution: result.contribution,
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to update contribution status', 400);
+    }
+  });
+});
+
+router.put('/investments/:id/notifications', authenticate, async (req: AuthRequest, res: Response) => {
+  return withUserLock(req.user!.id, async () => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const { notificationsEnabled, reminderDaysBefore, action, periodKey, snoozeHours, snoozeUntil } = body;
+
+      const updated = await updateInvestmentNotificationsAtomic(req.user!.id, req.params.id, {
+        notificationsEnabled: notificationsEnabled !== undefined ? Boolean(notificationsEnabled) : undefined,
+        reminderDaysBefore: reminderDaysBefore !== undefined ? Number(reminderDaysBefore) : undefined,
+        action:
+          action === 'dismiss' || action === 'remind_later' || action === 'clear_snooze'
+            ? action
+            : undefined,
+        periodKey: typeof periodKey === 'string' ? periodKey.trim() : undefined,
+        snoozeHours: snoozeHours !== undefined ? Number(snoozeHours) : undefined,
+        snoozeUntil: typeof snoozeUntil === 'string' ? snoozeUntil : undefined,
+      });
+
+      return res.json({
+        message: 'Investment notification settings updated',
+        investment: enrichInvestmentWithSip(updated),
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to update investment notification settings', 400);
+    }
+  });
 });
 
 // Dedicated endpoint to update current market valuation
@@ -2654,16 +3020,7 @@ router.put('/investments/:id/valuation', authenticate, async (req: AuthRequest, 
       }
     });
 
-    const gainLoss = inv.currentValueInPaise - inv.investedAmountInPaise;
-    const retPct = inv.investedAmountInPaise > 0
-      ? Number(((gainLoss / inv.investedAmountInPaise) * 100).toFixed(2))
-      : 0;
-
-    return res.json({
-      ...inv,
-      gainLossInPaise: gainLoss,
-      returnPercentage: retPct
-    });
+    return res.json(enrichInvestmentWithSip(inv));
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to update valuation', 400);
   }
@@ -3177,6 +3534,47 @@ router.post('/notifications/:id/read', authenticate, async (req: AuthRequest, re
     return res.json({ success: true });
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to update notification');
+  }
+});
+
+router.post('/notifications/:id/dismiss', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const notif = await findNotificationByIdForUser(req.params.id, req.user!.id);
+    if (!notif) {
+      return res.status(404).json({ error: 'Notification not found' });
+    }
+    await markNotificationReadForUser(req.params.id, req.user!.id);
+    if (notif.metadata?.investmentId && notif.metadata?.periodKey) {
+      await updateInvestmentNotificationsAtomic(req.user!.id, String(notif.metadata.investmentId), {
+        action: 'dismiss',
+        periodKey: String(notif.metadata.periodKey),
+      }).catch(() => {});
+    }
+    return res.json({ success: true });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to dismiss notification');
+  }
+});
+
+router.post('/notifications/:id/remind-later', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const notif = await findNotificationByIdForUser(req.params.id, req.user!.id);
+    if (!notif) {
+      return res.status(404).json({ error: 'Notification not found' });
+    }
+    await markNotificationReadForUser(req.params.id, req.user!.id);
+    let updatedInvestment: any = null;
+    if (notif.metadata?.investmentId) {
+      const hours = Number(req.body?.snoozeHours) || 24;
+      const inv = await updateInvestmentNotificationsAtomic(req.user!.id, String(notif.metadata.investmentId), {
+        action: 'remind_later',
+        snoozeHours: hours,
+      }).catch(() => null);
+      if (inv) updatedInvestment = enrichInvestmentWithSip(inv);
+    }
+    return res.json({ success: true, investment: updatedInvestment });
+  } catch (err: any) {
+    return sendFinancialError(res, err, 'Failed to snooze reminder');
   }
 });
 

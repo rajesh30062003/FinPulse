@@ -111,7 +111,13 @@ export class LedgerService {
         break;
 
       case 'investment_deposit':
-        if (sourceAccountId) {
+        if (paymentMethod === 'Credit Card' && creditCardId) {
+          const card = db.creditCards.find(c => c.id === creditCardId);
+          if (card) {
+            card.outstandingBalanceInPaise = Math.max(0, card.outstandingBalanceInPaise - amountInPaise);
+            card.availableCreditInPaise = card.creditLimitInPaise - card.outstandingBalanceInPaise;
+          }
+        } else if (sourceAccountId) {
           const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise += amountInPaise;
         } else if (paymentMethod === 'Cash') {
@@ -280,7 +286,13 @@ export class LedgerService {
         break;
 
       case 'investment_deposit':
-        if (sourceAccountId) {
+        if (paymentMethod === 'Credit Card') {
+          if (!creditCardId) throw new Error('Credit card must be specified for credit card investment contribution');
+          const invCard = db.creditCards.find(c => c.id === creditCardId);
+          if (!invCard) throw new Error('Credit card not found');
+          invCard.outstandingBalanceInPaise += amountInPaise;
+          invCard.availableCreditInPaise = invCard.creditLimitInPaise - invCard.outstandingBalanceInPaise;
+        } else if (sourceAccountId) {
           const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
           if (bank) bank.balanceInPaise -= amountInPaise;
         } else if (paymentMethod === 'Cash') {

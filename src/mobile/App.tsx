@@ -5,6 +5,7 @@ import {
   mobileNotificationService,
   type NotificationTapRoute,
 } from './services/mobileNotificationService';
+import { mobileFinancialService } from './services/mobileFinancialService';
 import { MobileAuthProvider, useMobileAuth } from './context/MobileAuthContext';
 import { MobileFinancialProvider, useMobileFinancial } from './context/MobileFinancialContext';
 import { MobilePreferencesProvider } from './context/MobilePreferencesContext';
@@ -47,6 +48,7 @@ const AuthenticatedMobileShell: React.FC = () => {
     profile,
     creditCards,
     fixedDeposits,
+    investments,
     budget,
     notifications,
     unreadNotificationsCount,
@@ -116,6 +118,8 @@ const AuthenticatedMobileShell: React.FC = () => {
       setIsPayBillOpen(true);
     } else if (notif.type === 'fd_maturity') {
       setActiveWealthModule('fixed-deposits');
+    } else if (notif.type === 'investment_sip') {
+      setActiveWealthModule('investments');
     } else if (notif.type === 'budget_exceeded') {
       setIsBudgetOpen(true);
     } else if (notif.type === 'low_balance') {
@@ -128,6 +132,31 @@ const AuthenticatedMobileShell: React.FC = () => {
     if (tap.notificationId) {
       void markNotificationRead(tap.notificationId);
     }
+    if (tap.route === 'investments' && tap.investmentId) {
+      if (tap.actionId === 'remind_later') {
+        void mobileFinancialService
+          .updateInvestmentNotifications(tap.investmentId, {
+            action: 'remind_later',
+            snoozeHours: 24,
+          })
+          .then(() => refreshAll({ force: true }))
+          .catch(() => {});
+        return;
+      }
+      if (tap.actionId === 'dismiss' && tap.periodKey) {
+        void mobileFinancialService
+          .updateInvestmentNotifications(tap.investmentId, {
+            action: 'dismiss',
+            periodKey: tap.periodKey,
+          })
+          .then(() => refreshAll({ force: true }))
+          .catch(() => {});
+        return;
+      }
+      // Opening or tapping Pay Now opens Investments sheet — NEVER marks paid automatically
+      setActiveWealthModule('investments');
+      return;
+    }
     if (tap.route === 'transactions') {
       selectTab('transactions');
     } else if (tap.route === 'accounts') {
@@ -139,6 +168,8 @@ const AuthenticatedMobileShell: React.FC = () => {
       }
     } else if (tap.route === 'fixed-deposits') {
       setActiveWealthModule('fixed-deposits');
+    } else if (tap.route === 'investments') {
+      setActiveWealthModule('investments');
     } else if (tap.route === 'budget') {
       setIsBudgetOpen(true);
     } else if (tap.route === 'insights') {
@@ -185,6 +216,13 @@ const AuthenticatedMobileShell: React.FC = () => {
       void mobileNotificationService.scheduleUpcomingReminders(creditCards, fixedDeposits, cur);
     }
   }, [creditCards, fixedDeposits, profile?.currency, user?.currency]);
+
+  useEffect(() => {
+    const cur = profile?.currency || user?.currency || 'INR';
+    if (investments?.investments) {
+      void mobileNotificationService.scheduleInvestmentReminders(investments.investments, cur);
+    }
+  }, [investments, profile?.currency, user?.currency]);
 
   useEffect(() => {
     if (!budget) return;
@@ -277,6 +315,18 @@ const AuthenticatedMobileShell: React.FC = () => {
         onClose={() => setIsNotificationsOpen(false)}
         onMarkRead={(id) => void markNotificationRead(id)}
         onMarkAllRead={() => void markAllNotificationsRead()}
+        onDismissNotification={(id) => {
+          void mobileFinancialService
+            .dismissNotification(id)
+            .then(() => refreshAll({ force: true }))
+            .catch(() => {});
+        }}
+        onRemindLaterNotification={(id) => {
+          void mobileFinancialService
+            .remindLaterNotification(id, 24)
+            .then(() => refreshAll({ force: true }))
+            .catch(() => {});
+        }}
         onCheckReminders={async () => {
           await triggerReminderCheck();
         }}

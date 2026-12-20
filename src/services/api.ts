@@ -596,6 +596,32 @@ export const api = {
     });
   },
 
+  async getInvestmentSchedule(id: string, asOf?: string) {
+    const q = asOf ? `?asOf=${encodeURIComponent(asOf)}` : '';
+    return apiRequest(`/investments/${encodeURIComponent(id)}/schedule${q}`);
+  },
+
+  async payInvestment(id: string, data: any) {
+    return apiRequest(`/investments/${encodeURIComponent(id)}/pay`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  },
+
+  async skipOrDeferInvestment(id: string, data: { periodKey: string; dueDate?: string; action: 'skip' | 'defer'; deferredToDate?: string; notes?: string }) {
+    return apiRequest(`/investments/${encodeURIComponent(id)}/skip`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  },
+
+  async updateInvestmentNotifications(id: string, data: { notificationsEnabled?: boolean; reminderDaysBefore?: number; action?: 'dismiss' | 'remind_later' | 'clear_snooze'; periodKey?: string; snoozeHours?: number; snoozeUntil?: string }) {
+    return apiRequest(`/investments/${encodeURIComponent(id)}/notifications`, {
+      method: 'PUT',
+      body: JSON.stringify(data)
+    });
+  },
+
   async deleteInvestment(id: string) {
     return apiRequest(`/investments/${id}`, {
       method: 'DELETE'
@@ -707,6 +733,19 @@ export const api = {
   async markNotificationRead(id: string) {
     return apiRequest(`/notifications/${id}/read`, {
       method: 'POST'
+    });
+  },
+
+  async dismissNotification(id: string) {
+    return apiRequest(`/notifications/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST'
+    });
+  },
+
+  async remindLaterNotification(id: string, snoozeHours = 24) {
+    return apiRequest(`/notifications/${encodeURIComponent(id)}/remind-later`, {
+      method: 'POST',
+      body: JSON.stringify({ snoozeHours })
     });
   },
 
