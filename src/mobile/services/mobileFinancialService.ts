@@ -1,4 +1,14 @@
 import { mobileApi, MobileApiError } from './mobileApi';
+import {
+  generateIdempotencyKey,
+  generateOperationId,
+  isTransientOfflineError,
+  type SyncEntityType,
+} from '../../services/offline/syncEngine';
+import {
+  mobileSyncCoordinator,
+  type OfflineMutationCoordinator,
+} from './mobileSyncCoordinator';
 import type {
   AiChatMessage,
   AiChatResponse,
@@ -20,6 +30,7 @@ import type {
   CreateCreditCardPayload,
   CreateFixedDepositPayload,
   CreateInvestmentPayload,
+  CreateObligationPayload,
   CreateSavingsGoalPayload,
   CreateTransactionPayload,
   ExecuteTransferPayload,
@@ -40,6 +51,7 @@ import type {
   MobileAnalyticsPeriod,
   PayCreditCardBillPayload,
   PayInvestmentPayload,
+  SettleObligationPayload,
   SkipOrDeferInvestmentPayload,
   UpdateAccountPayload,
   UpdateBudgetPayload,
@@ -61,6 +73,7 @@ export interface MobileFinancialServiceDeps {
   client?: MobileApiRequestClient;
   timeoutMs?: number;
   coldStartRetryDelayMs?: number;
+  offlineCoordinator?: OfflineMutationCoordinator | null;
 }
 
 export interface TransactionQueryParams {
@@ -209,6 +222,83 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   const client: MobileApiRequestClient = deps?.client ?? mobileApi;
   const timeoutMs = deps?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const coldStartRetryDelayMs = deps?.coldStartRetryDelayMs ?? DEFAULT_COLD_START_RETRY_DELAY_MS;
+  const offlineCoordinator: OfflineMutationCoordinator | null =
+    deps?.offlineCoordinator !== undefined
+      ? deps.offlineCoordinator
+      : deps?.client
+      ? null
+      : mobileSyncCoordinator.mutationCoordinator;
+
+  function extractExpectedUpdatedAt(payload: any): string | undefined {
+    const val = payload?.expectedUpdatedAt;
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+  }
+
+  async function mutateWithOfflineQueue<T>(params: {
+    entityType: SyncEntityType;
+    action: string;
+    endpoint: string;
+    method: 'POST' | 'PUT' | 'DELETE';
+    payload?: Record<string, any>;
+    localEntityId?: string;
+    targetEntityId?: string;
+    expectedUpdatedAt?: string;
+    idempotencyKey?: string;
+    buildOptimistic: (idempotencyKey: string, nowIso: string) => T;
+  }): Promise<T> {
+    const idemKey = params.idempotencyKey || generateIdempotencyKey(params.entityType);
+    const nowIso = new Date().toISOString();
+    const expectedUpdatedAt =
+      params.expectedUpdatedAt || extractExpectedUpdatedAt(params.payload);
+
+    const buildQueued = (reason?: string) =>
+      offlineCoordinator!.enqueueOfflineMutation<T>({
+        entityType: params.entityType,
+        action: params.action,
+        endpoint: params.endpoint,
+        method: params.method,
+        payload: params.payload,
+        localEntityId: params.localEntityId,
+        targetEntityId: params.targetEntityId,
+        expectedUpdatedAt,
+        idempotencyKey: idemKey,
+        lastError: reason,
+        optimisticResult: params.buildOptimistic(idemKey, nowIso),
+      });
+
+    if (
+      offlineCoordinator &&
+      offlineCoordinator.getActiveUserId() &&
+      (offlineCoordinator.isNavigatorOffline() ||
+        (params.targetEntityId && params.targetEntityId.startsWith('offline-')))
+    ) {
+      return buildQueued('Offline — Saved locally for automatic synchronization.');
+    }
+
+    const headers: Record<string, string> = {
+      'X-Idempotency-Key': idemKey,
+    };
+    if (expectedUpdatedAt) {
+      headers['X-Expected-Updated-At'] = expectedUpdatedAt;
+    }
+
+    try {
+      return await requestWithColdStartProtection<T>(params.endpoint, {
+        method: params.method,
+        headers,
+        ...(params.payload !== undefined ? { body: JSON.stringify(params.payload) } : {}),
+      });
+    } catch (err) {
+      if (
+        offlineCoordinator &&
+        offlineCoordinator.getActiveUserId() &&
+        isTransientOfflineError(err)
+      ) {
+        return buildQueued(err instanceof Error ? err.message : 'Backend unavailable');
+      }
+      throw err;
+    }
+  }
 
   async function requestWithColdStartProtection<T>(
     endpoint: string,
@@ -263,9 +353,26 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function updateProfile(payload: UpdateProfilePayload): Promise<{ message: string; user: IUser }> {
-    return requestWithColdStartProtection<{ message: string; user: IUser }>('/auth/profile', {
+    return mutateWithOfflineQueue<{ message: string; user: IUser }>({
+      entityType: 'profile',
+      action: 'update',
+      endpoint: '/auth/profile',
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      buildOptimistic: () => ({
+        message: 'Saved offline. Will synchronize automatically when online.',
+        user: {
+          id: offlineCoordinator?.getActiveUserId() || '',
+          name: payload.name || '',
+          email: '',
+          currency: payload.currency || 'INR',
+          monthlyBudgetInPaise: payload.monthlyBudgetInPaise ?? 4000000,
+          reminderDayOfMonth: payload.reminderDayOfMonth ?? 25,
+          emailNotificationsEnabled: payload.emailNotificationsEnabled ?? true,
+          createdAt: new Date().toISOString(),
+        },
+        queuedOffline: true,
+      } as any),
     });
   }
 
@@ -322,31 +429,87 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createAccount(payload: CreateAccountPayload): Promise<IBankAccount> {
-    return requestWithColdStartProtection<IBankAccount>('/accounts', {
+    const localId = `offline-bank-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue<IBankAccount>({
+      entityType: 'account',
+      action: 'create',
+      endpoint: '/accounts',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        bankName: payload.bankName,
+        accountHolderName: payload.accountHolderName,
+        accountType: payload.accountType || 'Savings',
+        accountNickname: payload.accountNickname || payload.bankName,
+        accountNumberMasked: payload.accountNumber ? `•••• ${payload.accountNumber.slice(-4)}` : '•••• 0000',
+        balanceInPaise: Number(payload.openingBalanceInPaise) || 0,
+        openingBalanceInPaise: Number(payload.openingBalanceInPaise) || 0,
+        isActive: true,
+        status: 'Active',
+        notes: payload.notes,
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function updateAccount(id: string, payload: UpdateAccountPayload): Promise<IBankAccount> {
-    return requestWithColdStartProtection<IBankAccount>(`/accounts/${encodeURIComponent(id)}`, {
+    return mutateWithOfflineQueue<IBankAccount>({
+      entityType: 'account',
+      action: 'update',
+      endpoint: `/accounts/${encodeURIComponent(id)}`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        id,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        bankName: payload.bankName || '',
+        accountHolderName: payload.accountHolderName || '',
+        accountType: payload.accountType || 'Savings',
+        accountNickname: payload.accountNickname || '',
+        accountNumberMasked: '••••',
+        balanceInPaise: 0,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function closeAccount(id: string): Promise<{ message: string; account: IBankAccount }> {
-    return requestWithColdStartProtection<{ message: string; account: IBankAccount }>(
-      `/accounts/${encodeURIComponent(id)}/close`,
-      { method: 'POST' }
-    );
+    return mutateWithOfflineQueue<{ message: string; account: IBankAccount }>({
+      entityType: 'account',
+      action: 'close',
+      endpoint: `/accounts/${encodeURIComponent(id)}/close`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline. Will close account when connected.',
+        account: { id, isActive: false, status: 'Closed', syncStatus: 'pending' } as any,
+        queuedOffline: true,
+      } as any),
+    });
   }
 
   async function reopenAccount(id: string): Promise<{ message: string; account: IBankAccount }> {
-    return requestWithColdStartProtection<{ message: string; account: IBankAccount }>(
-      `/accounts/${encodeURIComponent(id)}/reopen`,
-      { method: 'POST' }
-    );
+    return mutateWithOfflineQueue<{ message: string; account: IBankAccount }>({
+      entityType: 'account',
+      action: 'reopen',
+      endpoint: `/accounts/${encodeURIComponent(id)}/reopen`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline. Will reopen account when connected.',
+        account: { id, isActive: true, status: 'Active', syncStatus: 'pending' } as any,
+        queuedOffline: true,
+      } as any),
+    });
   }
 
   async function getCash(signal?: AbortSignal): Promise<ICashWallet> {
@@ -358,9 +521,21 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function adjustCash(payload: AdjustCashPayload): Promise<ICashWallet> {
-    return requestWithColdStartProtection<ICashWallet>('/cash/adjust', {
+    return mutateWithOfflineQueue<ICashWallet>({
+      entityType: 'cash',
+      action: 'adjust',
+      endpoint: '/cash/adjust',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      buildOptimistic: (_, nowIso) => ({
+        id: 'offline-cash',
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        balanceInPaise: Number(payload.newBalanceInPaise) || 0,
+        notes: payload.reason,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
@@ -368,12 +543,39 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     message: string;
     transaction: ITransaction;
   }> {
-    return requestWithColdStartProtection<{ message: string; transaction: ITransaction }>('/transfers', {
+    const localId = `offline-xfer-${generateOperationId().slice(3)}`;
+    const idemKey = payload.idempotencyKey || createIdempotencyKey('xfer');
+    const enrichedPayload = { ...payload, idempotencyKey: idemKey };
+    return mutateWithOfflineQueue<{ message: string; transaction: ITransaction }>({
+      entityType: 'transfer',
+      action: 'create',
+      endpoint: '/transfers',
       method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        idempotencyKey: payload.idempotencyKey || createIdempotencyKey('xfer'),
-      }),
+      payload: enrichedPayload,
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        message: 'Transfer saved offline (pending sync).',
+        queuedOffline: true,
+        transaction: {
+          id: localId,
+          userId: offlineCoordinator?.getActiveUserId() || '',
+          date: payload.date || nowIso,
+          type: payload.transferType === 'cash_to_bank' ? 'cash_deposit' : 'transfer',
+          mainCategory: 'Transfer',
+          subCategory: payload.transferType === 'cash_to_bank' ? 'Cash to Bank Transfer' : 'Bank to Bank Transfer',
+          amountInPaise: Number(payload.amountInPaise) || 0,
+          paymentMethod: payload.transferType === 'cash_to_bank' ? 'Cash' : 'Bank Account',
+          sourceAccountId: payload.sourceAccountId,
+          destinationAccountId: payload.destinationAccountId,
+          description: payload.description || 'Transfer',
+          notes: payload.notes,
+          status: 'Completed',
+          idempotencyKey: resolvedKey,
+          createdAt: nowIso,
+          syncStatus: 'pending',
+        } as any,
+      } as any),
     });
   }
 
@@ -384,41 +586,88 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createCreditCard(payload: CreateCreditCardPayload): Promise<ICreditCard> {
-    return requestWithColdStartProtection<ICreditCard>('/credit-cards', {
+    const localId = `offline-cc-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue<ICreditCard>({
+      entityType: 'credit_card',
+      action: 'create',
+      endpoint: '/credit-cards',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: () => ({
+        id: localId,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        cardName: payload.cardName,
+        bankName: payload.bankName,
+        cardNickname: payload.cardNickname || payload.cardName,
+        lastFourDigits: payload.lastFourDigits,
+        creditLimitInPaise: Number(payload.creditLimitInPaise) || 0,
+        outstandingBalanceInPaise: 0,
+        availableCreditInPaise: Number(payload.creditLimitInPaise) || 0,
+        statementDay: payload.statementDay,
+        dueDay: payload.dueDay,
+        billingCycle: `${payload.statementDay}th`,
+        notes: payload.notes,
+        isActive: true,
+        status: 'Active',
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function updateCreditCard(id: string, payload: UpdateCreditCardPayload): Promise<ICreditCard> {
-    return requestWithColdStartProtection<ICreditCard>(`/credit-cards/${encodeURIComponent(id)}`, {
+    return mutateWithOfflineQueue<ICreditCard>({
+      entityType: 'credit_card',
+      action: 'update',
+      endpoint: `/credit-cards/${encodeURIComponent(id)}`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true } as any),
     });
   }
 
   async function updateCreditCardLimit(id: string, creditLimitInPaise: number): Promise<ICreditCard> {
-    return requestWithColdStartProtection<ICreditCard>(
-      `/credit-cards/${encodeURIComponent(id)}/limit`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ creditLimitInPaise }),
-      }
-    );
+    return mutateWithOfflineQueue<ICreditCard>({
+      entityType: 'credit_card',
+      action: 'update_limit',
+      endpoint: `/credit-cards/${encodeURIComponent(id)}/limit`,
+      method: 'PUT',
+      payload: { creditLimitInPaise },
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, creditLimitInPaise, syncStatus: 'pending', queuedOffline: true } as any),
+    });
   }
 
   async function closeCreditCard(id: string): Promise<{ message: string; card: ICreditCard }> {
-    return requestWithColdStartProtection<{ message: string; card: ICreditCard }>(
-      `/credit-cards/${encodeURIComponent(id)}/close`,
-      { method: 'POST' }
-    );
+    return mutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'close',
+      endpoint: `/credit-cards/${encodeURIComponent(id)}/close`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        card: { id, isActive: false, status: 'Closed', syncStatus: 'pending' } as any,
+        queuedOffline: true,
+      } as any),
+    });
   }
 
   async function reopenCreditCard(id: string): Promise<{ message: string; card: ICreditCard }> {
-    return requestWithColdStartProtection<{ message: string; card: ICreditCard }>(
-      `/credit-cards/${encodeURIComponent(id)}/reopen`,
-      { method: 'POST' }
-    );
+    return mutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'reopen',
+      endpoint: `/credit-cards/${encodeURIComponent(id)}/reopen`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        card: { id, isActive: true, status: 'Active', syncStatus: 'pending' } as any,
+        queuedOffline: true,
+      } as any),
+    });
   }
 
   async function payCreditCardBill(payload: PayCreditCardBillPayload): Promise<{
@@ -427,9 +676,38 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     card: ICreditCard;
     bank: IBankAccount;
   }> {
-    return requestWithColdStartProtection('/credit-cards/pay-bill', {
+    const localId = `offline-ccbill-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue({
+      entityType: 'credit_card_bill',
+      action: 'pay',
+      endpoint: '/credit-cards/pay-bill',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        message: 'Card bill payment saved offline (pending sync).',
+        queuedOffline: true,
+        transaction: {
+          id: localId,
+          userId: offlineCoordinator?.getActiveUserId() || '',
+          date: nowIso,
+          type: 'credit_card_payment',
+          mainCategory: 'Liability Settlement',
+          subCategory: 'Credit Card Bill Payment',
+          amountInPaise: Number(payload.paymentAmountInPaise) || 0,
+          paymentMethod: 'Bank Account',
+          sourceAccountId: payload.sourceAccountId,
+          creditCardId: payload.creditCardId,
+          description: 'Credit Card Bill Payment',
+          notes: payload.notes,
+          status: 'Completed',
+          idempotencyKey: resolvedKey,
+          createdAt: nowIso,
+          syncStatus: 'pending',
+        } as any,
+        card: { id: payload.creditCardId } as any,
+        bank: { id: payload.sourceAccountId } as any,
+      } as any),
     });
   }
 
@@ -455,27 +733,62 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createTransaction(payload: CreateTransactionPayload): Promise<ITransaction> {
-    return requestWithColdStartProtection<ITransaction>('/transactions', {
+    const localId = `offline-tx-${generateOperationId().slice(3)}`;
+    const idemKey = payload.idempotencyKey || createIdempotencyKey('tx');
+    const enrichedPayload = { ...payload, idempotencyKey: idemKey };
+    return mutateWithOfflineQueue<ITransaction>({
+      entityType: 'transaction',
+      action: 'create',
+      endpoint: '/transactions',
       method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        idempotencyKey: payload.idempotencyKey || createIdempotencyKey('tx'),
-      }),
+      payload: enrichedPayload,
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        id: localId,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        date: payload.date || nowIso,
+        type: payload.type,
+        mainCategory: payload.mainCategory,
+        subCategory: payload.customSubCategory || payload.subCategory,
+        customSubCategory: payload.customSubCategory,
+        amountInPaise: Number(payload.amountInPaise) || 0,
+        paymentMethod: payload.paymentMethod,
+        sourceAccountId: payload.sourceAccountId,
+        destinationAccountId: payload.destinationAccountId,
+        creditCardId: payload.creditCardId,
+        description: payload.description || payload.subCategory,
+        notes: payload.notes,
+        status: 'Completed',
+        idempotencyKey: resolvedKey,
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function updateTransaction(id: string, payload: UpdateTransactionPayload): Promise<ITransaction> {
-    return requestWithColdStartProtection<ITransaction>(`/transactions/${encodeURIComponent(id)}`, {
+    return mutateWithOfflineQueue<ITransaction>({
+      entityType: 'transaction',
+      action: 'update',
+      endpoint: `/transactions/${encodeURIComponent(id)}`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true } as any),
     });
   }
 
   async function deleteTransaction(id: string): Promise<{ message: string }> {
-    return requestWithColdStartProtection<{ message: string }>(
-      `/transactions/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
+    return mutateWithOfflineQueue<{ message: string }>({
+      entityType: 'transaction',
+      action: 'delete',
+      endpoint: `/transactions/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline (pending sync).', queuedOffline: true } as any),
+    });
   }
 
   // ---- Budget ----
@@ -518,16 +831,28 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function updateBudget(payload: UpdateBudgetPayload): Promise<{ message: string; allocation: any }> {
-    return requestWithColdStartProtection('/budget', {
+    return mutateWithOfflineQueue({
+      entityType: 'budget',
+      action: 'update',
+      endpoint: '/budget',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      buildOptimistic: () => ({ message: 'Budget saved offline.', allocation: payload, queuedOffline: true } as any),
     });
   }
 
   async function updateTotalBudget(payload: UpdateTotalBudgetPayload): Promise<IMobileBudgetReport & { message: string }> {
-    return requestWithColdStartProtection('/budget/total', {
+    return mutateWithOfflineQueue({
+      entityType: 'budget',
+      action: 'update_total',
+      endpoint: '/budget/total',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      buildOptimistic: () => ({
+        message: 'Total budget saved offline.',
+        totalBudgetPaise: Number(payload.totalBudgetInPaise) || 0,
+        queuedOffline: true,
+      } as any),
     });
   }
 
@@ -544,23 +869,46 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createInvestment(payload: CreateInvestmentPayload): Promise<any> {
-    return requestWithColdStartProtection('/investments', {
+    const localId = `offline-inv-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'create',
+      endpoint: '/investments',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        ...payload,
+        currentValueInPaise: payload.currentValueInPaise ?? payload.investedAmountInPaise,
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   }
 
   async function updateInvestment(id: string, payload: UpdateInvestmentPayload): Promise<any> {
-    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}`, {
+    return mutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'update',
+      endpoint: `/investments/${encodeURIComponent(id)}`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true }),
     });
   }
 
   async function updateInvestmentValuation(id: string, currentValueInPaise: number): Promise<any> {
-    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/valuation`, {
+    return mutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'valuation',
+      endpoint: `/investments/${encodeURIComponent(id)}/valuation`,
       method: 'PUT',
-      body: JSON.stringify({ currentValueInPaise }),
+      payload: { currentValueInPaise },
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, currentValueInPaise, syncStatus: 'pending', queuedOffline: true }),
     });
   }
 
@@ -570,19 +918,34 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function payInvestment(id: string, payload: PayInvestmentPayload): Promise<any> {
-    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/pay`, {
+    const localId = `offline-invpay-${generateOperationId().slice(3)}`;
+    const idemKey = payload.idempotencyKey || createIdempotencyKey('sip');
+    return mutateWithOfflineQueue({
+      entityType: 'investment_pay',
+      action: 'pay',
+      endpoint: `/investments/${encodeURIComponent(id)}/pay`,
       method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        idempotencyKey: payload.idempotencyKey || createIdempotencyKey('sip'),
+      payload: { ...payload, idempotencyKey: idemKey },
+      localEntityId: localId,
+      targetEntityId: id,
+      idempotencyKey: idemKey,
+      buildOptimistic: () => ({
+        message: 'SIP contribution saved offline (pending sync).',
+        syncStatus: 'pending',
+        queuedOffline: true,
       }),
     });
   }
 
   async function skipOrDeferInvestment(id: string, payload: SkipOrDeferInvestmentPayload): Promise<any> {
-    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/skip`, {
+    return mutateWithOfflineQueue({
+      entityType: 'investment_skip',
+      action: 'skip',
+      endpoint: `/investments/${encodeURIComponent(id)}/skip`,
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Saved offline.', queuedOffline: true }),
     });
   }
 
@@ -590,17 +953,26 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     id: string,
     payload: UpdateInvestmentNotificationsPayload
   ): Promise<any> {
-    return requestWithColdStartProtection(`/investments/${encodeURIComponent(id)}/notifications`, {
+    return mutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'notifications',
+      endpoint: `/investments/${encodeURIComponent(id)}/notifications`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, queuedOffline: true }),
     });
   }
 
   async function deleteInvestment(id: string): Promise<{ message: string }> {
-    return requestWithColdStartProtection<{ message: string }>(
-      `/investments/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
+    return mutateWithOfflineQueue<{ message: string }>({
+      entityType: 'investment',
+      action: 'delete',
+      endpoint: `/investments/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline (pending sync).', queuedOffline: true } as any),
+    });
   }
 
   // ---- Fixed Deposits ----
@@ -610,31 +982,69 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createFixedDeposit(payload: CreateFixedDepositPayload): Promise<IFixedDeposit> {
-    return requestWithColdStartProtection<IFixedDeposit>('/fixed-deposits', {
+    const localId = `offline-fd-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue<IFixedDeposit>({
+      entityType: 'fixed_deposit',
+      action: 'create',
+      endpoint: '/fixed-deposits',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        bankName: payload.bankName,
+        fdName: payload.fdName,
+        principalInPaise: payload.principalInPaise,
+        interestRate: payload.interestRate,
+        compoundingFrequency: payload.compoundingFrequency,
+        startDate: payload.startDate || nowIso,
+        maturityDate: payload.maturityDate || nowIso,
+        durationMonths: payload.durationMonths,
+        maturityAmountInPaise: payload.principalInPaise + (payload.customProfitInPaise || 0),
+        interestEarnedInPaise: payload.customProfitInPaise || 0,
+        autoRenewal: Boolean(payload.autoRenewal),
+        status: 'Active',
+        remindersSent: [],
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function updateFixedDeposit(id: string, payload: UpdateFixedDepositPayload): Promise<IFixedDeposit> {
-    return requestWithColdStartProtection<IFixedDeposit>(`/fixed-deposits/${encodeURIComponent(id)}`, {
+    return mutateWithOfflineQueue<IFixedDeposit>({
+      entityType: 'fixed_deposit',
+      action: 'update',
+      endpoint: `/fixed-deposits/${encodeURIComponent(id)}`,
       method: 'PUT',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true } as any),
     });
   }
 
   async function withdrawFixedDeposit(id: string, payload: WithdrawFixedDepositPayload): Promise<any> {
-    return requestWithColdStartProtection(`/fixed-deposits/${encodeURIComponent(id)}/withdraw`, {
+    return mutateWithOfflineQueue({
+      entityType: 'fixed_deposit',
+      action: 'withdraw',
+      endpoint: `/fixed-deposits/${encodeURIComponent(id)}/withdraw`,
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Withdrawal saved offline.', queuedOffline: true }),
     });
   }
 
   async function deleteFixedDeposit(id: string): Promise<{ message: string }> {
-    return requestWithColdStartProtection<{ message: string }>(
-      `/fixed-deposits/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
+    return mutateWithOfflineQueue<{ message: string }>({
+      entityType: 'fixed_deposit',
+      action: 'delete',
+      endpoint: `/fixed-deposits/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline.', queuedOffline: true } as any),
+    });
   }
 
   // ---- Emergency Fund ----
@@ -664,9 +1074,21 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function updateEmergencyTarget(targetAmountInPaise: number): Promise<IEmergencyFund> {
-    return requestWithColdStartProtection<IEmergencyFund>('/emergency-fund/target', {
+    return mutateWithOfflineQueue<IEmergencyFund>({
+      entityType: 'emergency_fund',
+      action: 'target',
+      endpoint: '/emergency-fund/target',
       method: 'POST',
-      body: JSON.stringify({ targetAmountInPaise }),
+      payload: { targetAmountInPaise },
+      buildOptimistic: (_, nowIso) => ({
+        id: 'offline-ef',
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        targetAmountInPaise,
+        currentBalanceInPaise: 0,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
@@ -675,9 +1097,15 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     sourceAccountId: string;
     notes?: string;
   }): Promise<any> {
-    return requestWithColdStartProtection('/emergency-fund/deposit', {
+    const localId = `offline-efd-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue({
+      entityType: 'emergency_fund',
+      action: 'deposit',
+      endpoint: '/emergency-fund/deposit',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: () => ({ message: 'Emergency fund deposit saved offline.', queuedOffline: true }),
     });
   }
 
@@ -686,9 +1114,15 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     destinationAccountId: string;
     notes?: string;
   }): Promise<any> {
-    return requestWithColdStartProtection('/emergency-fund/withdraw', {
+    const localId = `offline-efw-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue({
+      entityType: 'emergency_fund',
+      action: 'withdraw',
+      endpoint: '/emergency-fund/withdraw',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: () => ({ message: 'Emergency fund withdrawal saved offline.', queuedOffline: true }),
     });
   }
 
@@ -699,24 +1133,52 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
   }
 
   async function createSavingsGoal(payload: CreateSavingsGoalPayload): Promise<ISavingsGoal> {
-    return requestWithColdStartProtection<ISavingsGoal>('/savings-goals', {
+    const localId = `offline-goal-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue<ISavingsGoal>({
+      entityType: 'savings_goal',
+      action: 'create',
+      endpoint: '/savings-goals',
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      buildOptimistic: () => ({
+        id: localId,
+        userId: offlineCoordinator?.getActiveUserId() || '',
+        name: payload.name,
+        targetAmountInPaise: payload.targetAmountInPaise,
+        savedAmountInPaise: 0,
+        targetDate: payload.targetDate,
+        monthlyContributionInPaise: payload.monthlyContributionInPaise || 0,
+        notes: payload.notes,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      } as any),
     });
   }
 
   async function contributeSavingsGoal(id: string, payload: ContributeSavingsGoalPayload): Promise<any> {
-    return requestWithColdStartProtection(`/savings-goals/${encodeURIComponent(id)}/contribute`, {
+    const localId = `offline-goaltx-${generateOperationId().slice(3)}`;
+    return mutateWithOfflineQueue({
+      entityType: 'savings_goal',
+      action: 'contribute',
+      endpoint: `/savings-goals/${encodeURIComponent(id)}/contribute`,
       method: 'POST',
-      body: JSON.stringify(payload),
+      payload,
+      localEntityId: localId,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Contribution saved offline.', queuedOffline: true }),
     });
   }
 
   async function deleteSavingsGoal(id: string): Promise<{ message: string }> {
-    return requestWithColdStartProtection<{ message: string }>(
-      `/savings-goals/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
+    return mutateWithOfflineQueue<{ message: string }>({
+      entityType: 'savings_goal',
+      action: 'delete',
+      endpoint: `/savings-goals/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline.', queuedOffline: true } as any),
+    });
   }
 
   // ---- Notifications ----
@@ -864,6 +1326,163 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     });
   }
 
+  // ---- Money Owed & Deposits ----
+  async function getObligations(type?: string): Promise<{ items: any[]; summary: any }> {
+    const qs = type ? `?type=${encodeURIComponent(type)}` : '';
+    return requestWithColdStartProtection<{ items: any[]; summary: any }>(`/obligations${qs}`);
+  }
+
+  async function createObligation(payload: CreateObligationPayload): Promise<any> {
+    const localId = `offline-obl-${generateOperationId().slice(3)}`;
+    const idemKey = payload.idempotencyKey || createIdempotencyKey('obl');
+    return mutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'create',
+      endpoint: '/obligations',
+      method: 'POST',
+      payload: { ...payload, idempotencyKey: idemKey },
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        id: localId,
+        ...payload,
+        settledAmountInPaise: 0,
+        outstandingAmountInPaise: payload.amountInPaise,
+        status: 'Pending',
+        settlements: [],
+        idempotencyKey: resolvedKey,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
+    });
+  }
+
+  async function updateObligation(id: string, payload: Record<string, any>): Promise<any> {
+    return mutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'update',
+      endpoint: `/obligations/${encodeURIComponent(id)}`,
+      method: 'PUT',
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true }),
+    });
+  }
+
+  async function settleObligation(id: string, payload: SettleObligationPayload): Promise<any> {
+    const idemKey = payload.idempotencyKey || createIdempotencyKey('settle');
+    return mutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'settle',
+      endpoint: `/obligations/${encodeURIComponent(id)}/settle`,
+      method: 'POST',
+      payload: { ...payload, idempotencyKey: idemKey },
+      targetEntityId: id,
+      idempotencyKey: idemKey,
+      buildOptimistic: () => ({ id, syncStatus: 'pending', queuedOffline: true }),
+    });
+  }
+
+  async function deleteObligation(id: string): Promise<{ message: string }> {
+    return mutateWithOfflineQueue<{ message: string }>({
+      entityType: 'obligation',
+      action: 'delete',
+      endpoint: `/obligations/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Archived offline.', queuedOffline: true }),
+    });
+  }
+
+  // ---- Admin Panel & Broadcast Emails ----
+  async function getAdminOverview(): Promise<any> {
+    return requestWithColdStartProtection('/admin/overview');
+  }
+
+  async function getAdminUsers(search?: string): Promise<{ users: any[] }> {
+    const qs = search ? `?search=${encodeURIComponent(search)}` : '';
+    return requestWithColdStartProtection<{ users: any[] }>(`/admin/users${qs}`);
+  }
+
+  async function requestAdminUserDeletionOtp(userId: string): Promise<any> {
+    return requestWithColdStartProtection(
+      `/admin/users/${encodeURIComponent(userId)}/delete/request-otp`,
+      { method: 'POST' }
+    );
+  }
+
+  async function confirmAdminUserDeletion(
+    userId: string,
+    payload: { otp: string; confirmation: string }
+  ): Promise<any> {
+    return requestWithColdStartProtection(
+      `/admin/users/${encodeURIComponent(userId)}/delete/confirm`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  }
+
+  async function previewAdminBroadcastEmail(payload: {
+    subject: string;
+    bodyText: string;
+    audienceGroup: string;
+  }): Promise<any> {
+    return requestWithColdStartProtection('/admin/emails/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async function sendAdminBroadcastEmail(payload: {
+    subject: string;
+    bodyText: string;
+    audienceGroup: string;
+  }): Promise<any> {
+    return requestWithColdStartProtection('/admin/emails/broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async function getAdminBroadcastCampaigns(): Promise<{ campaigns: any[] }> {
+    return requestWithColdStartProtection<{ campaigns: any[] }>('/admin/emails/campaigns');
+  }
+
+  async function retryAdminBroadcastCampaign(campaignId: string): Promise<any> {
+    return requestWithColdStartProtection(
+      `/admin/emails/campaigns/${encodeURIComponent(campaignId)}/retry`,
+      { method: 'POST' }
+    );
+  }
+
+  async function getAdminReleaseDrafts(): Promise<{ drafts: any[] }> {
+    return requestWithColdStartProtection<{ drafts: any[] }>('/admin/emails/release-drafts');
+  }
+
+  async function detectAdminReleaseDrafts(): Promise<{ drafts: any[] }> {
+    return requestWithColdStartProtection<{ drafts: any[] }>('/admin/emails/release-drafts/detect', {
+      method: 'POST',
+    });
+  }
+
+  async function approveAdminReleaseDraft(
+    draftId: string,
+    payload: { confirmed: boolean; subject?: string; bodyText?: string; audienceGroup?: string }
+  ): Promise<any> {
+    return requestWithColdStartProtection(
+      `/admin/emails/release-drafts/${encodeURIComponent(draftId)}/approve`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  }
+
+  async function rejectAdminReleaseDraft(draftId: string): Promise<any> {
+    return requestWithColdStartProtection(
+      `/admin/emails/release-drafts/${encodeURIComponent(draftId)}/reject`,
+      { method: 'POST' }
+    );
+  }
+
   return {
     getCurrentUser,
     updateProfile,
@@ -929,6 +1548,23 @@ export function createMobileFinancialService(deps?: MobileFinancialServiceDeps) 
     getMyFeedback,
     submitFeedback,
     addFeedbackDetails,
+    getObligations,
+    createObligation,
+    updateObligation,
+    settleObligation,
+    deleteObligation,
+    getAdminOverview,
+    getAdminUsers,
+    requestAdminUserDeletionOtp,
+    confirmAdminUserDeletion,
+    previewAdminBroadcastEmail,
+    sendAdminBroadcastEmail,
+    getAdminBroadcastCampaigns,
+    retryAdminBroadcastCampaign,
+    getAdminReleaseDrafts,
+    detectAdminReleaseDrafts,
+    approveAdminReleaseDraft,
+    rejectAdminReleaseDraft,
   };
 }
 

@@ -26,6 +26,8 @@ android/.cxx/
 *.keystore
 *.p12
 *.pfx
+keystore.properties
+android/keystore.properties
 
 # Release APK files (allow versioned immutable APKs in public/releases/apks/)
 *.apk

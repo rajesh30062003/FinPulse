@@ -27,7 +27,7 @@ import {
   validateResetPasswordForm,
 } from '../services/authValidation';
 
-type AuthTab = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
+type AuthTab = 'login' | 'register' | 'verify' | 'forgot' | 'reset' | 'reauth';
 
 export const MobileAuthScreen: React.FC = () => {
   const {
@@ -35,23 +35,30 @@ export const MobileAuthScreen: React.FC = () => {
     register,
     verifyEmail,
     resendOtp,
+    requestInactivityOtp,
+    verifyInactivityReauth,
     logout,
     forgotPassword,
     resetPassword,
     checkSession,
     hasRecoverableSession,
+    authStatus,
+    reauthEmail,
     sessionError,
   } = useMobileAuth();
 
-  const [tab, setTab] = useState<AuthTab>('login');
+  const [tab, setTab] = useState<AuthTab>(
+    authStatus === 'inactivity_otp_required' ? 'reauth' : 'login'
+  );
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(reauthEmail || '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [reauthOtpSent, setReauthOtpSent] = useState(false);
 
   const [otpCooldown, setOtpCooldown] = useState(0);
   const [otpExpiresIn, setOtpExpiresIn] = useState(0);
@@ -59,6 +66,13 @@ export const MobileAuthScreen: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (authStatus === 'inactivity_otp_required') {
+      setTab('reauth');
+      if (reauthEmail) setEmail(reauthEmail);
+    }
+  }, [authStatus, reauthEmail]);
 
   useEffect(() => {
     if (otpCooldown <= 0 && otpExpiresIn <= 0) return;
@@ -289,6 +303,77 @@ export const MobileAuthScreen: React.FC = () => {
     }
   };
 
+  const handleRequestInactivityOtp = async () => {
+    if (submitting || resending) return;
+    setError(null);
+    setSuccess(null);
+
+    const validationError = validateLoginForm(email, password);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    try {
+      setResending(true);
+      const res = await requestInactivityOtp(email, password);
+      setReauthOtpSent(true);
+      setOtp('');
+      setOtpCooldown(res.cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 600);
+      setSuccess(res.message || 'Verification code sent to your email.');
+    } catch (err) {
+      if (err instanceof MobileApiError) {
+        const retrySecs = Number((err.data as any)?.retryAfterSeconds);
+        if (err.code === 'RESEND_COOLDOWN' && retrySecs > 0) {
+          setOtpCooldown(retrySecs);
+          setReauthOtpSent(true);
+        }
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to send verification code.');
+      }
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const handleVerifyInactivityReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setSuccess(null);
+
+    if (!reauthOtpSent && !otp.trim()) {
+      await handleRequestInactivityOtp();
+      return;
+    }
+
+    const passErr = validateLoginForm(email, password);
+    if (passErr) {
+      setError(passErr);
+      return;
+    }
+    const otpErr = validateOtpCode(otp);
+    if (otpErr) {
+      setError(otpErr);
+      return;
+    }
+
+    try {
+      setSubmitting(true);
+      await verifyInactivityReauth(email, password, otp);
+    } catch (err) {
+      if (err instanceof MobileApiError) {
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Re-verification failed.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const activeError = error || sessionError;
 
   return (
@@ -317,10 +402,10 @@ export const MobileAuthScreen: React.FC = () => {
               </div>
               <div className="space-y-1">
                 <h2 className="font-display font-bold text-xs text-amber-200">
-                  Saved Session Pending Connection
+                  {authStatus === 'session_expired' ? 'Session expired' : 'Authentication required'}
                 </h2>
                 <p className="text-[11px] text-amber-200/80 leading-relaxed">
-                  Your secure device session is intact, but the server could not be reached right now. Retry when back online.
+                  Your saved device credentials are intact, but server verification could not be completed while offline. Retry when connected or sign in again.
                 </p>
               </div>
             </div>
@@ -753,6 +838,134 @@ export const MobileAuthScreen: React.FC = () => {
                   className="text-xs text-slate-400 hover:text-white cursor-pointer"
                 >
                   Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
+          {tab === 'reauth' && (
+            <form onSubmit={handleVerifyInactivityReauth} className="space-y-4" noValidate>
+              <div>
+                <h2 className="font-display font-bold text-base text-white">Authentication required</h2>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Your session was inactive for more than 48 hours. Confirm your password and verify with a 6-digit email code to unlock your account.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="mobile-reauth-email" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="mobile-reauth-email"
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-950 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="mobile-reauth-password" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="mobile-reauth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full pl-10 pr-11 py-3 rounded-2xl bg-slate-950 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {reauthOtpSent && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="mobile-reauth-otp" className="text-xs font-semibold text-slate-300">
+                      6-Digit Email Verification Code
+                    </label>
+                    {otpExpiresIn > 0 && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono text-indigo-300">
+                        <Clock className="w-3 h-3" />
+                        {formatMmSs(otpExpiresIn)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="mobile-reauth-otp"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={otp}
+                      onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                      placeholder="123456"
+                      className="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-950 border border-slate-800 text-base font-mono tracking-[0.35em] text-white placeholder-slate-500 focus:outline-hidden focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {!reauthOtpSent ? (
+                <button
+                  type="button"
+                  disabled={resending}
+                  onClick={() => void handleRequestInactivityOtp()}
+                  className="w-full py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {resending ? 'Sending Verification Code...' : 'Verify Password & Send Email OTP'}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {submitting ? 'Unlocking Session...' : 'Verify OTP & Unlock FinPulse'}
+                </button>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={resending || otpCooldown > 0}
+                  onClick={() => void handleRequestInactivityOtp()}
+                  className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {resending
+                    ? 'Sending...'
+                    : otpCooldown > 0
+                    ? `Resend OTP in ${otpCooldown}s`
+                    : 'Resend email OTP'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void logout();
+                    switchTab('login');
+                  }}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Sign in manually
                 </button>
               </div>
             </form>

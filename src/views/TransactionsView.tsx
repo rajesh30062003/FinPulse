@@ -347,7 +347,18 @@ export const TransactionsView: React.FC = () => {
                         </span>
                       </td>
                       <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
-                        {t.description}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>{t.description}</span>
+                          {(t as any).syncStatus === 'conflict' ? (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] font-semibold">
+                              Conflict
+                            </span>
+                          ) : (t as any).syncStatus ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold">
+                              Pending sync
+                            </span>
+                          ) : null}
+                        </div>
                         {t.notes && <span className="block text-[10px] text-slate-400 font-normal truncate max-w-xs">{t.notes}</span>}
                       </td>
                       <td className="py-3 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">

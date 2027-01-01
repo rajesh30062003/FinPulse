@@ -6,9 +6,12 @@ import { AuthView } from './components/AuthView';
 import { ReleaseCenterView } from './views/ReleaseCenterView';
 import { SupportView } from './views/SupportView';
 import { AdminFeedbackView } from './views/AdminFeedbackView';
+import { AdminPanelView } from './views/AdminPanelView';
+import { MoneyOwedDepositsView } from './views/MoneyOwedDepositsView';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { MonthYearNavigator } from './components/MonthYearNavigator';
+import { SyncStatusBanner } from './components/SyncStatusBanner';
 import { AddTransactionModal } from './components/AddTransactionModal';
 import { CreditCardBillModal } from './components/CreditCardBillModal';
 import { ScenarioTesterModal } from './components/ScenarioTesterModal';
@@ -34,7 +37,7 @@ import { AiInsightsView } from './views/AiInsightsView';
 
 const MainLayout: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { activeTab } = useFinancial();
+  const { activeTab, syncStatus, pendingOperations, retrySync, resolveSyncConflict } = useFinancial();
 
   const renderActiveView = () => {
     switch (activeTab) {
@@ -54,6 +57,8 @@ const MainLayout: React.FC = () => {
         return <CreditCardsView />;
       case 'credit-card-bills':
         return <CreditCardBillsView />;
+      case 'money-owed':
+        return <MoneyOwedDepositsView />;
       case 'investments':
         return <InvestmentsView />;
       case 'fixed-deposits':
@@ -76,6 +81,8 @@ const MainLayout: React.FC = () => {
         return <AiInsightsView />;
       case 'support':
         return <SupportView />;
+      case 'admin-panel':
+        return <AdminPanelView />;
       case 'admin-feedback':
         return <AdminFeedbackView />;
       default:
@@ -91,6 +98,15 @@ const MainLayout: React.FC = () => {
       <div className="lg:pl-72 flex flex-col min-h-screen flex-1">
         <Header onMenuClick={() => setSidebarOpen(true)} />
         <MonthYearNavigator />
+
+        <div className="px-4 sm:px-6 lg:px-8 pt-3 max-w-7xl w-full mx-auto">
+          <SyncStatusBanner
+            status={syncStatus}
+            pendingOperations={pendingOperations}
+            onRetrySync={() => void retrySync()}
+            onResolveConflict={(opId, action) => void resolveSyncConflict(opId, action)}
+          />
+        </div>
 
         <main className="flex-1 pb-16">
           {renderActiveView()}

@@ -13,6 +13,13 @@ import {
 } from '../types';
 import { api } from '../services/api';
 import { useAuth } from './AuthContext';
+import { webOfflineManager } from '../services/webOfflineManager';
+import {
+  isTransientOfflineError,
+  type CachedFinancialBundle,
+  type PendingSyncOperation,
+  type SyncStatusDescriptor,
+} from '../services/offline/syncEngine';
 import {
   getCurrentMonthYear,
   isValidMonthYear,
@@ -71,6 +78,10 @@ interface FinancialContextType {
   setIsAuthModalOpen: (open: boolean) => void;
 
   refreshAll: () => Promise<void>;
+  retrySync: () => Promise<void>;
+  resolveSyncConflict: (operationId: string, action: 'retry' | 'discard') => Promise<void>;
+  syncStatus: SyncStatusDescriptor;
+  pendingOperations: PendingSyncOperation[];
   clearFinancialData: () => void;
   isLoading: boolean;
   fetchError: string | null;
@@ -101,7 +112,15 @@ function getInitialPeriod(): AnalyticsPeriod {
 }
 
 export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { sessionState, isAuthenticated } = useAuth();
+  const {
+    user,
+    sessionState,
+    authStatus,
+    isAuthenticated,
+    handleSessionExpired,
+    revalidateSessionNow,
+  } = useAuth();
+  const userId = user?.id ?? null;
 
   const [selectedMonthYear, setSelectedMonthYearState] = useState<string>(getInitialMonthYear);
   const [analyticsPeriod, setAnalyticsPeriodState] = useState<AnalyticsPeriod>(getInitialPeriod);
@@ -124,6 +143,16 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [isLoading, setIsLoading] = useState(false);
   const [isMonthLoading, setIsMonthLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusDescriptor>(() =>
+    webOfflineManager.getStatus()
+  );
+  const [pendingOperations, setPendingOperations] = useState<PendingSyncOperation[]>(() =>
+    webOfflineManager.getOperations()
+  );
+  const serverBaseBundleRef = useRef<CachedFinancialBundle | null>(null);
+  const hasHydratedCacheRef = useRef(false);
+  const onSessionExpiredRef = useRef(handleSessionExpired);
+  onSessionExpiredRef.current = handleSessionExpired;
 
   // Modals
   const [isAddTxOpen, setIsAddTxOpen] = useState(false);
@@ -189,12 +218,34 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [selectedMonthYear, analyticsPeriod]);
 
+  const applyProjectedBundle = useCallback((projected: CachedFinancialBundle) => {
+    setSummary(projected.summary);
+    setAnalyticsData(projected.analytics);
+    setAccounts(projected.accounts);
+    setCash(projected.cash);
+    setCreditCards(projected.creditCards);
+    setTransactions(projected.transactions);
+    setBudgetData(projected.budget);
+    setInvestmentsData(projected.investments);
+    setFixedDeposits(projected.fixedDeposits);
+    setEmergencyFund(projected.emergencyFund);
+    setSavingsGoals(projected.savingsGoals);
+    setNotifications(projected.notifications);
+    setUnreadNotificationsCount(projected.unreadNotificationsCount);
+    if (projected.selectedMonthYear) {
+      setLoadedMonthYear(projected.selectedMonthYear);
+    }
+  }, []);
+
   const clearFinancialData = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
     requestSeqRef.current++;
+    serverBaseBundleRef.current = null;
+    hasHydratedCacheRef.current = false;
+    void webOfflineManager.bindUser(null);
     setSummary(null);
     setAnalyticsData(null);
     setLoadedMonthYear(null);
@@ -215,7 +266,7 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const refreshAll = useCallback(async () => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated || !userId) {
       clearFinancialData();
       return;
     }
@@ -232,10 +283,22 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const targetPeriod = analyticsPeriod;
 
     try {
-      setIsLoading(true);
-      setIsMonthLoading(true);
+      await webOfflineManager.bindUser(userId);
+      if (!hasHydratedCacheRef.current) {
+        const cached = await webOfflineManager.loadCachedBundle(userId);
+        if (cached && reqId === requestSeqRef.current && !controller.signal.aborted) {
+          serverBaseBundleRef.current = cached;
+          hasHydratedCacheRef.current = true;
+          applyProjectedBundle(webOfflineManager.projectBundle(cached));
+        }
+      }
+
+      const showSpinner = !hasHydratedCacheRef.current && !serverBaseBundleRef.current;
+      setIsLoading(showSpinner);
+      setIsMonthLoading(showSpinner);
       let errorOccurred = false;
       let monthScopedError = false;
+      let sawTransientOfflineError = false;
 
       const safeFetch = async <T,>(
         fn: () => Promise<T>,
@@ -250,6 +313,9 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           console.error(`Failed to fetch ${name}:`, err);
           errorOccurred = true;
+          if (isTransientOfflineError(err)) {
+            sawTransientOfflineError = true;
+          }
           if (isMonthScoped) monthScopedError = true;
           return null;
         }
@@ -292,37 +358,56 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return;
       }
 
-      if (errorOccurred) {
+      const coreSuccess = sumData !== null || accData !== null || txData !== null || analyticsRes !== null;
+      const base = serverBaseBundleRef.current;
+      const nextBase: CachedFinancialBundle = {
+        userId,
+        selectedMonthYear: !monthScopedError && (sumData !== null || analyticsRes !== null || bgData !== null)
+          ? targetMonth
+          : base?.selectedMonthYear || targetMonth,
+        profile: user ?? base?.profile ?? null,
+        summary: sumData ?? base?.summary ?? null,
+        analytics: analyticsRes ?? base?.analytics ?? null,
+        accounts: accData ?? base?.accounts ?? [],
+        cash: cashData ?? base?.cash ?? null,
+        creditCards: ccData ?? base?.creditCards ?? [],
+        transactions: txData ?? base?.transactions ?? [],
+        budget: bgData ?? base?.budget ?? null,
+        investments: invData ?? base?.investments ?? null,
+        fixedDeposits: fdData ?? base?.fixedDeposits ?? [],
+        emergencyFund: efData ?? base?.emergencyFund ?? null,
+        savingsGoals: saveData ?? base?.savingsGoals ?? [],
+        notifications: notifData ? notifData.notifications || [] : base?.notifications ?? [],
+        unreadNotificationsCount: notifData ? notifData.unreadCount || 0 : base?.unreadNotificationsCount ?? 0,
+        lastSyncedAt: coreSuccess ? new Date().toISOString() : base?.lastSyncedAt ?? null,
+      };
+
+      if (coreSuccess) {
+        serverBaseBundleRef.current = nextBase;
+        hasHydratedCacheRef.current = true;
+        await webOfflineManager.saveCachedBundle(userId, nextBase);
+        webOfflineManager.setNetworkState(false, null);
+        if (!errorOccurred && nextBase.lastSyncedAt) {
+          webOfflineManager.setLastSyncedAt(nextBase.lastSyncedAt);
+        }
+      } else if (sawTransientOfflineError) {
+        webOfflineManager.setNetworkState(true, 'Backend unreachable. Showing offline cached data.');
+      }
+
+      const hasUsableCache = hasHydratedCacheRef.current || coreSuccess;
+      if (errorOccurred && !(hasUsableCache && sawTransientOfflineError && !coreSuccess)) {
         setFetchError('Some financial services could not be reached. Please retry or check your connection.');
       } else {
         setFetchError(null);
       }
 
-      if (sumData !== null) setSummary(sumData);
-      if (analyticsRes !== null) setAnalyticsData(analyticsRes);
-      if (accData !== null) setAccounts(accData);
-      if (cashData !== null) setCash(cashData);
-      if (ccData !== null) setCreditCards(ccData);
-      if (txData !== null) setTransactions(txData);
-      if (bgData !== null) setBudgetData(bgData);
-      if (invData !== null) setInvestmentsData(invData);
-      if (fdData !== null) setFixedDeposits(fdData);
-      if (efData !== null) setEmergencyFund(efData);
-      if (saveData !== null) setSavingsGoals(saveData);
-      if (notifData !== null) {
-        setNotifications(notifData.notifications || []);
-        setUnreadNotificationsCount(notifData.unreadCount || 0);
-      }
-
-      if (!monthScopedError && (sumData !== null || analyticsRes !== null || bgData !== null)) {
-        setLoadedMonthYear(targetMonth);
-      }
+      applyProjectedBundle(webOfflineManager.projectBundle(nextBase));
     } catch (err: any) {
       if (err?.name === 'AbortError' || controller.signal.aborted) {
         return;
       }
       console.error('Error fetching financial datasets:', err);
-      if (reqId === requestSeqRef.current) {
+      if (reqId === requestSeqRef.current && !hasHydratedCacheRef.current) {
         setFetchError('An unexpected error occurred while synchronizing financial records.');
       }
     } finally {
@@ -331,7 +416,83 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setIsMonthLoading(false);
       }
     }
-  }, [isAuthenticated, selectedMonthYear, selectedYear, analyticsPeriod, clearFinancialData]);
+  }, [isAuthenticated, userId, user, selectedMonthYear, selectedYear, analyticsPeriod, clearFinancialData, applyProjectedBundle]);
+
+  useEffect(() => {
+    return webOfflineManager.subscribe((status, ops) => {
+      setSyncStatus(status);
+      setPendingOperations(ops);
+    });
+  }, []);
+
+  useEffect(() => {
+    return webOfflineManager.subscribeMutations(() => {
+      if (!userId) return;
+      const base: CachedFinancialBundle = serverBaseBundleRef.current || {
+        userId,
+        selectedMonthYear,
+        profile: user,
+        summary,
+        analytics: analyticsData,
+        accounts,
+        cash,
+        creditCards,
+        transactions,
+        budget: budgetData,
+        investments: investmentsData,
+        fixedDeposits,
+        emergencyFund,
+        savingsGoals,
+        notifications,
+        unreadNotificationsCount,
+        lastSyncedAt: null,
+      };
+      applyProjectedBundle(webOfflineManager.projectBundle(base));
+    });
+  }, [userId, user, selectedMonthYear, summary, analyticsData, accounts, cash, creditCards, transactions, budgetData, investmentsData, fixedDeposits, emergencyFund, savingsGoals, notifications, unreadNotificationsCount, applyProjectedBundle]);
+
+  useEffect(() => {
+    webOfflineManager.setHandlers({
+      onSessionExpired: (msg) => onSessionExpiredRef.current(msg),
+      onSyncCompleted: async () => {
+        if (sessionState === 'authenticated' && isAuthenticated && userId) {
+          await refreshAll();
+        }
+      },
+    });
+  }, [sessionState, isAuthenticated, userId, refreshAll]);
+
+  useEffect(() => {
+    if (authStatus === 'authenticated_offline') {
+      webOfflineManager.setNetworkState(true);
+    } else if (authStatus === 'authenticated_online') {
+      webOfflineManager.setNetworkState(false);
+    } else if (authStatus === 'session_expired') {
+      webOfflineManager.setAuthBannerState('session_expired');
+    } else if (authStatus === 'auth_required' || authStatus === 'inactivity_otp_required') {
+      webOfflineManager.setAuthBannerState('auth_required');
+    }
+  }, [authStatus]);
+
+  useEffect(() => {
+    if (sessionState !== 'authenticated' || !isAuthenticated || !userId) return;
+    return webOfflineManager.startLifecycleListeners({ probeIntervalMs: 30_000 });
+  }, [sessionState, isAuthenticated, userId]);
+
+  const retrySync = useCallback(async () => {
+    const authedOk = await revalidateSessionNow();
+    await webOfflineManager.syncNow({ manual: true, force: true });
+    if (authedOk || (typeof navigator !== 'undefined' && navigator.onLine !== false)) {
+      await refreshAll();
+    }
+  }, [refreshAll, revalidateSessionNow]);
+
+  const resolveSyncConflict = useCallback(
+    async (operationId: string, action: 'retry' | 'discard') => {
+      await webOfflineManager.resolveConflict(operationId, action);
+    },
+    []
+  );
 
   // Sync state when session state, selected month/year, or analytics period changes
   useEffect(() => {
@@ -395,6 +556,10 @@ export const FinancialProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isAuthModalOpen,
         setIsAuthModalOpen,
         refreshAll,
+        retrySync,
+        resolveSyncConflict,
+        syncStatus,
+        pendingOperations,
         clearFinancialData,
         isLoading,
         fetchError

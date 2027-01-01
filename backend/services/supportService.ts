@@ -175,7 +175,7 @@ export function isAdminUser(
 ): boolean {
   if (!user) return false;
   if (user.isVerified !== true) return false;
-  if (user.accountStatus === 'locked' || user.accountStatus === 'suspended') return false;
+  if (user.accountStatus === 'locked' || user.accountStatus === 'suspended' || user.accountStatus === 'deleted') return false;
   if (evaluateLockUntil(user.lockUntil).isLocked) return false;
   return user.role === 'admin';
 }

@@ -15,6 +15,7 @@ import {
   Settings,
   Sparkles,
   LifeBuoy,
+  HandCoins,
 } from 'lucide-react';
 import { useMobileAuth } from '../context/MobileAuthContext';
 import { useMobileFinancial } from '../context/MobileFinancialContext';
@@ -42,6 +43,8 @@ interface MoreScreenProps {
   onOpenProfileSettings: () => void;
   onOpenAiAssistant: (section?: MobileAiSection) => void;
   onOpenSupport: () => void;
+  onOpenObligations: () => void;
+  onOpenAdminPanel?: () => void;
 }
 
 export const MoreScreen: React.FC<MoreScreenProps> = ({
@@ -51,6 +54,8 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
   onOpenProfileSettings,
   onOpenAiAssistant,
   onOpenSupport,
+  onOpenObligations,
+  onOpenAdminPanel,
 }) => {
   const { user, logout } = useMobileAuth();
   const {
@@ -289,6 +294,25 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
               </button>
             );
           })}
+
+          <button
+            type="button"
+            onClick={onOpenObligations}
+            className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 last:rounded-b-3xl transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                <HandCoins className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">Money Owed &amp; Deposits</p>
+                <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                  Borrowed, lent &amp; refundable deposits
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+          </button>
         </div>
       </section>
 
@@ -298,6 +322,26 @@ export const MoreScreen: React.FC<MoreScreenProps> = ({
           Session &amp; Security
         </h2>
         <div className="rounded-3xl bg-[#111827]/90 border border-slate-800/80 divide-y divide-slate-800/70">
+          {user?.isAdmin && onOpenAdminPanel && (
+            <button
+              type="button"
+              onClick={onOpenAdminPanel}
+              className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-white truncate">Admin Control &amp; Email Center</p>
+                  <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                    Protected stats, OTP deletion &amp; broadcasts
+                  </p>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-indigo-400 shrink-0" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenSupport}

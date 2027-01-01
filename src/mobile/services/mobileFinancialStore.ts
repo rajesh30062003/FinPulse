@@ -1,4 +1,9 @@
 import { isSessionInvalidError, mobileFinancialService } from './mobileFinancialService';
+import {
+  isTransientOfflineError,
+  type CachedFinancialBundle,
+} from '../../services/offline/syncEngine';
+import { mobileSyncCoordinator } from './mobileSyncCoordinator';
 import type {
   FinancialSectionKey,
   IAnalyticsOverview,
@@ -78,6 +83,7 @@ export interface MobileFinancialStoreDeps {
   service?: MobileFinancialDataService;
   onSessionExpired?: (message?: string) => void;
   now?: () => string;
+  syncCoordinator?: ReturnType<typeof import('./mobileSyncCoordinator').createMobileSyncCoordinator> | null;
 }
 
 function createInitialSnapshot(
@@ -124,6 +130,12 @@ function createInitialSnapshot(
 export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
   const service = deps?.service ?? mobileFinancialService;
   const nowFn = deps?.now ?? (() => new Date().toISOString());
+  const syncCoord =
+    deps?.syncCoordinator !== undefined
+      ? deps.syncCoordinator
+      : deps?.service
+      ? null
+      : mobileSyncCoordinator;
 
   let state: MobileFinancialSnapshot = createInitialSnapshot();
   const listeners = new Set<(snapshot: MobileFinancialSnapshot) => void>();
@@ -134,6 +146,63 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
   let inFlightPromise: Promise<void> | null = null;
   let lastSuccessfulKey: string | null = null;
   let currentSessionUserId: string | null = null;
+  let serverBaseBundle: CachedFinancialBundle | null = null;
+
+  function buildBundleFromState(userId: string): CachedFinancialBundle {
+    return {
+      userId,
+      selectedMonthYear: state.selectedMonthYear,
+      profile: state.profile,
+      summary: state.summary,
+      analytics: state.analytics,
+      accounts: state.accounts,
+      cash: state.cash,
+      creditCards: state.creditCards,
+      transactions: state.transactions,
+      budget: state.budget,
+      investments: state.investments,
+      fixedDeposits: state.fixedDeposits,
+      emergencyFund: state.emergencyFund,
+      savingsGoals: state.savingsGoals,
+      notifications: state.notifications,
+      unreadNotificationsCount: state.unreadNotificationsCount,
+      lastSyncedAt: state.lastSyncedAt,
+    };
+  }
+
+  function applyBundleToState(projected: CachedFinancialBundle, extraPatch: Partial<MobileFinancialSnapshot> = {}) {
+    updateState({
+      activeUserId: projected.userId,
+      profile: projected.profile,
+      summary: projected.summary,
+      analytics: projected.analytics,
+      accounts: projected.accounts,
+      cash: projected.cash,
+      creditCards: projected.creditCards,
+      transactions: projected.transactions,
+      budget: projected.budget,
+      investments: projected.investments,
+      fixedDeposits: projected.fixedDeposits,
+      emergencyFund: projected.emergencyFund,
+      savingsGoals: projected.savingsGoals,
+      notifications: projected.notifications,
+      unreadNotificationsCount: projected.unreadNotificationsCount,
+      ...extraPatch,
+    });
+  }
+
+  if (syncCoord) {
+    syncCoord.subscribeMutations(() => {
+      if (!currentSessionUserId) return;
+      const base = serverBaseBundle && serverBaseBundle.userId === currentSessionUserId
+        ? serverBaseBundle
+        : buildBundleFromState(currentSessionUserId);
+      const projected = syncCoord.projectBundle(base);
+      applyBundleToState(projected, {
+        hasLoadedOnce: state.hasLoadedOnce || Boolean(projected.summary || projected.accounts.length || projected.transactions.length),
+      });
+    });
+  }
 
   function emit() {
     for (const listener of listeners) {
@@ -167,6 +236,10 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
     inFlightPromise = null;
     lastSuccessfulKey = null;
     currentSessionUserId = null;
+    serverBaseBundle = null;
+    if (syncCoord) {
+      void syncCoord.bindUser(null);
+    }
 
     const nextMonth = preservePeriodSelection ? state.selectedMonthYear : getCurrentMonthYear();
     const nextPeriod = preservePeriodSelection ? state.analyticsPeriod : 'monthly';
@@ -275,17 +348,41 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
     const mySeq = ++requestSeq;
     inFlightKey = requestKey;
 
-    const isInitial = !state.hasLoadedOnce;
+    let hydratedFromCache = state.hasLoadedOnce;
+    if (syncCoord && (!state.hasLoadedOnce || state.activeUserId !== userId)) {
+      await syncCoord.bindUser(userId);
+      const cached = await syncCoord.loadCachedBundle(userId).catch(() => null);
+      if (mySeq !== requestSeq || currentSessionUserId !== userId) {
+        return;
+      }
+      if (cached) {
+        serverBaseBundle = cached;
+        const projected = syncCoord.projectBundle(cached);
+        hydratedFromCache = true;
+        applyBundleToState(projected, {
+          loadedMonthYear: cached.selectedMonthYear || state.loadedMonthYear,
+          lastSyncedAt: cached.lastSyncedAt ?? state.lastSyncedAt,
+          hasLoadedOnce: true,
+          isLoading: false,
+          isRefreshing: true,
+          isMonthLoading: false,
+          fetchError: null,
+        });
+      }
+    }
+
+    const isInitial = !hydratedFromCache;
     updateState({
       isLoading: isInitial,
       isRefreshing: !isInitial,
-      isMonthLoading: true,
+      isMonthLoading: isInitial,
       fetchError: null,
     });
 
     const run = async () => {
       const sectionErrors: SectionErrors = {};
       let sessionInvalidErr: Error | null = null;
+      let sawTransientOfflineError = false;
 
       const safeFetch = async <T>(
         section: FinancialSectionKey | 'profile',
@@ -300,6 +397,9 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
           if (isSessionInvalidError(err)) {
             sessionInvalidErr = err;
             return null;
+          }
+          if (isTransientOfflineError(err)) {
+            sawTransientOfflineError = true;
           }
           if (section !== 'profile') {
             sectionErrors[section] =
@@ -386,24 +486,70 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
         lastSuccessfulKey = null;
       }
 
-      updateState({
-        activeUserId: userId,
-        profile: profileData ?? state.profile,
-        summary: summaryData ?? state.summary,
-        analytics: analyticsData ?? state.analytics,
-        accounts: accountsData ?? state.accounts,
-        cash: cashData ?? state.cash,
-        creditCards: cardsData ?? state.creditCards,
-        transactions: txData ?? state.transactions,
-        budget: budgetData ?? state.budget,
-        investments: investmentsData ?? state.investments,
-        fixedDeposits: fdData ?? state.fixedDeposits,
-        emergencyFund: efData ?? state.emergencyFund,
-        savingsGoals: savingsData ?? state.savingsGoals,
-        notifications: notificationsData ? notificationsData.notifications : state.notifications,
+      const syncedTimestamp = coreSuccess ? nowFn() : state.lastSyncedAt;
+      const baseFallback =
+        serverBaseBundle && serverBaseBundle.userId === userId
+          ? serverBaseBundle
+          : buildBundleFromState(userId);
+
+      const cleanServerBundle: CachedFinancialBundle = {
+        userId,
+        selectedMonthYear:
+          summaryData !== null || analyticsData !== null || budgetData !== null
+            ? targetMonth
+            : baseFallback.selectedMonthYear,
+        profile: profileData ?? baseFallback.profile,
+        summary: summaryData ?? baseFallback.summary,
+        analytics: analyticsData ?? baseFallback.analytics,
+        accounts: accountsData ?? baseFallback.accounts,
+        cash: cashData ?? baseFallback.cash,
+        creditCards: cardsData ?? baseFallback.creditCards,
+        transactions: txData ?? baseFallback.transactions,
+        budget: budgetData ?? baseFallback.budget,
+        investments: investmentsData ?? baseFallback.investments,
+        fixedDeposits: fdData ?? baseFallback.fixedDeposits,
+        emergencyFund: efData ?? baseFallback.emergencyFund,
+        savingsGoals: savingsData ?? baseFallback.savingsGoals,
+        notifications: notificationsData ? notificationsData.notifications : baseFallback.notifications,
         unreadNotificationsCount: notificationsData
           ? notificationsData.unreadCount
-          : state.unreadNotificationsCount,
+          : baseFallback.unreadNotificationsCount,
+        lastSyncedAt: syncedTimestamp,
+      };
+
+      if (coreSuccess && syncCoord) {
+        serverBaseBundle = cleanServerBundle;
+        await syncCoord.saveCachedBundle(userId, cleanServerBundle).catch(() => {});
+        syncCoord.setNetworkState(false, null);
+        if (errorCount === 0) {
+          syncCoord.setLastSyncedAt(syncedTimestamp);
+        }
+      } else if (syncCoord && sawTransientOfflineError) {
+        syncCoord.setNetworkState(true, fetchError);
+      }
+
+      const projectedBundle = syncCoord ? syncCoord.projectBundle(cleanServerBundle) : cleanServerBundle;
+      const hasUsableCachedSnapshot = state.hasLoadedOnce || coreSuccess;
+      // Do not show a blocking connection error banner when offline sync coordinator & cached data are active.
+      const effectiveFetchError =
+        syncCoord && hasUsableCachedSnapshot && sawTransientOfflineError && !coreSuccess ? null : fetchError;
+
+      updateState({
+        activeUserId: userId,
+        profile: projectedBundle.profile,
+        summary: projectedBundle.summary,
+        analytics: projectedBundle.analytics,
+        accounts: projectedBundle.accounts,
+        cash: projectedBundle.cash,
+        creditCards: projectedBundle.creditCards,
+        transactions: projectedBundle.transactions,
+        budget: projectedBundle.budget,
+        investments: projectedBundle.investments,
+        fixedDeposits: projectedBundle.fixedDeposits,
+        emergencyFund: projectedBundle.emergencyFund,
+        savingsGoals: projectedBundle.savingsGoals,
+        notifications: projectedBundle.notifications,
+        unreadNotificationsCount: projectedBundle.unreadNotificationsCount,
         loadedMonthYear:
           summaryData !== null || analyticsData !== null || budgetData !== null
             ? targetMonth
@@ -412,10 +558,10 @@ export function createMobileFinancialStore(deps?: MobileFinancialStoreDeps) {
         isLoading: false,
         isRefreshing: false,
         isMonthLoading: false,
-        hasLoadedOnce: state.hasLoadedOnce || coreSuccess,
-        fetchError,
-        sectionErrors,
-        lastSyncedAt: coreSuccess ? nowFn() : state.lastSyncedAt,
+        hasLoadedOnce: hasUsableCachedSnapshot,
+        fetchError: effectiveFetchError,
+        sectionErrors: syncCoord && hasUsableCachedSnapshot && sawTransientOfflineError && !coreSuccess ? {} : sectionErrors,
+        lastSyncedAt: syncedTimestamp,
       });
     };
 

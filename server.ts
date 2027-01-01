@@ -35,6 +35,16 @@ async function startServer() {
     cors({
       origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
       credentials: true,
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'Accept',
+        'Origin',
+        'x-refresh-token',
+        'x-idempotency-key',
+        'x-expected-updated-at',
+      ],
     })
   );
   app.use(express.json());

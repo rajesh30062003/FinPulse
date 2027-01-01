@@ -136,6 +136,30 @@ import { EmailService as SupportEmailService, maskEmail as maskSupportEmail, res
 import { resolveJwtSecrets } from '../services/securityConfig.js';
 import { createRateLimitMiddleware, extractClientIp } from '../services/rateLimiter.js';
 import {
+  getAdminOverviewData,
+  listSafeAdminUsers,
+  requestUserDeletionOtp,
+  confirmAndSoftDeleteUser,
+} from '../services/adminPanelService.js';
+import {
+  approveAndBroadcastReleaseDraft,
+  detectAndGenerateReleaseDrafts,
+  listBroadcastCampaignsSafe,
+  previewBroadcastEmail,
+  rejectReleaseDraft,
+  retryFailedCampaignDeliveries,
+  sanitizeCampaignForAdmin,
+  sendBroadcastEmailCampaign,
+} from '../services/adminEmailService.js';
+import {
+  createUserObligation,
+  deleteUserObligation,
+  getUserObligationsSummary,
+  listUserObligations,
+  settleUserObligation,
+  updateUserObligation,
+} from '../services/obligationService.js';
+import {
   ITransaction,
   TransactionType,
   PaymentMethodType,
@@ -163,6 +187,12 @@ const VALID_TRANSACTION_TYPES = [
   'emergency_withdrawal',
   'savings_deposit',
   'fd_withdrawal',
+  'borrowing_inflow',
+  'loan_repayment',
+  'lending_outflow',
+  'loan_recovery',
+  'deposit_paid',
+  'deposit_refund',
 ] as const satisfies readonly TransactionType[];
 
 const VALID_PAYMENT_METHODS = [
@@ -384,6 +414,32 @@ const resetPasswordLimiter = createRateLimitMiddleware({
   message: 'Too many password reset attempts. Please try again later.',
 });
 
+const adminDeletionRequestOtpLimiter = createRateLimitMiddleware({
+  name: 'admin-delete-request-otp',
+  windowMs: 15 * 60 * 1000,
+  defaultWindowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_ADMIN_OTP_MAX,
+  defaultMaxRequests: 8,
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthRequest).user?.id || 'anon';
+    return `admin-del-req:${uid}:${extractClientIp(req)}`;
+  },
+  message: 'Too many account deletion OTP requests. Please wait 15 minutes before requesting again.',
+});
+
+const adminDeletionConfirmLimiter = createRateLimitMiddleware({
+  name: 'admin-delete-confirm',
+  windowMs: 15 * 60 * 1000,
+  defaultWindowMs: 15 * 60 * 1000,
+  maxRequests: process.env.RATE_LIMIT_ADMIN_OTP_MAX,
+  defaultMaxRequests: 12,
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthRequest).user?.id || 'anon';
+    return `admin-del-conf:${uid}:${extractClientIp(req)}`;
+  },
+  message: 'Too many account deletion verification attempts. Please wait 15 minutes before retrying.',
+});
+
 const adminRateLimiter = createRateLimitMiddleware({
   name: 'admin-ops',
   windowMs: 5 * 60 * 1000,
@@ -465,7 +521,7 @@ function hashToken(val: string): string {
   return crypto.createHash('sha256').update(val).digest('hex');
 }
 
-function hashOtp(purpose: 'verify' | 'reset', email: string, otp: string): string {
+function hashOtp(purpose: 'verify' | 'reset' | 'reauth', email: string, otp: string): string {
   return crypto
     .createHash('sha256')
     .update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`)
@@ -479,6 +535,20 @@ function safeHexEqual(a?: string, b?: string): boolean {
   } catch {
     return false;
   }
+}
+
+function extractIdempotencyKey(req: Request): string | undefined {
+  const fromBody = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+  const headerVal = req.headers['x-idempotency-key'];
+  const fromHeader = typeof headerVal === 'string' ? headerVal.trim() : '';
+  return fromBody || fromHeader || undefined;
+}
+
+function extractExpectedUpdatedAt(req: Request): string | undefined {
+  const fromBody = typeof req.body?.expectedUpdatedAt === 'string' ? req.body.expectedUpdatedAt.trim() : '';
+  const headerVal = req.headers['x-expected-updated-at'];
+  const fromHeader = typeof headerVal === 'string' ? headerVal.trim() : '';
+  return fromBody || fromHeader || undefined;
 }
 
 async function seedStarterAccountsForUser(userId: string, cleanName: string) {
@@ -904,12 +974,14 @@ router.post('/auth/verify-email', verifyOtpLimiter, async (req: Request, res: Re
       });
 
       setRefreshTokenCookie(res, refreshToken);
+      const sessionExpiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
 
       return res.json({
         success: true,
         message: 'Email verified and FinPulse account activated.',
         accessToken,
         refreshToken,
+        sessionExpiresAt,
         user: {
           id: sessionUserId,
           name: activeUser.name,
@@ -1080,7 +1152,13 @@ router.post('/auth/login', loginIpLimiter, loginAccountLimiter, async (req: Requ
       });
     }
 
-    // 2. Check account suspension
+    // 2. Check account deletion / suspension
+    if (user.accountStatus === 'deleted') {
+      return res.status(403).json({
+        error: 'This account has been deleted and can no longer be accessed.',
+        code: 'ACCOUNT_DELETED'
+      });
+    }
     if (user.accountStatus === 'suspended') {
       return res.status(403).json({
         error: 'Your account has been suspended. Please contact support.',
@@ -1138,12 +1216,14 @@ router.post('/auth/login', loginIpLimiter, loginAccountLimiter, async (req: Requ
     });
 
     setRefreshTokenCookie(res, refreshToken);
+    const sessionExpiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
 
     return res.json({
       success: true,
       message: 'Login successful',
       accessToken,
       refreshToken,
+      sessionExpiresAt,
       user: {
         id: user.id,
         name: user.name,
@@ -1156,6 +1236,244 @@ router.post('/auth/login', loginIpLimiter, loginAccountLimiter, async (req: Requ
     });
   } catch (err: any) {
     return sendSanitizedError(res, err, 'Login failed');
+  }
+});
+
+// 4b. INACTIVITY RE-VERIFICATION CHALLENGE - Verifies password and dispatches 6-digit email OTP (for >48h inactivity)
+router.post('/auth/reauth/challenge', loginIpLimiter, loginAccountLimiter, async (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || typeof email !== 'string' || !password || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const user = await findUserByEmail(cleanEmail);
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
+    }
+
+    const lockState = evaluateLockUntil(user.lockUntil);
+    if (lockState.isLocked) {
+      const minutesLeft = lockState.timestampMs
+        ? Math.max(1, Math.ceil((lockState.timestampMs - Date.now()) / 60000))
+        : 15;
+      return res.status(403).json({
+        error: `Account is temporarily locked due to multiple failed attempts. Please try again in ${minutesLeft} minute(s).`,
+        code: 'ACCOUNT_LOCKED',
+        minutesLeft,
+      });
+    }
+
+    if (user.accountStatus === 'suspended') {
+      return res.status(403).json({
+        error: 'Your account has been suspended. Please contact support.',
+        code: 'ACCOUNT_SUSPENDED',
+      });
+    }
+
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
+      if (user.failedLoginAttempts >= 5) {
+        user.lockUntil = Date.now() + 15 * 60 * 1000;
+      }
+      await persistUser(user);
+      return res.status(401).json({ error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
+    }
+
+    if (!user.isVerified) {
+      return res.status(403).json({
+        error: 'Please verify your email address before signing in.',
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email,
+      });
+    }
+
+    const existingVerif = await findEmailVerification(cleanEmail);
+    if (
+      existingVerif &&
+      existingVerif.purpose === 'reauth' &&
+      !existingVerif.verified &&
+      existingVerif.lastSentAt &&
+      Date.now() - existingVerif.lastSentAt < OTP_RESEND_COOLDOWN_MS
+    ) {
+      const retryAfterSeconds = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (Date.now() - existingVerif.lastSentAt)) / 1000
+      );
+      return res.status(429).json({
+        error: `Please wait ${retryAfterSeconds}s before requesting another verification code.`,
+        code: 'RESEND_COOLDOWN',
+        retryAfterSeconds,
+      });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = hashOtp('reauth', cleanEmail, otp);
+
+    try {
+      await EmailService.sendReauthVerificationEmail({
+        email: user.email,
+        name: user.name,
+        otp,
+      });
+    } catch (mailErr: any) {
+      console.error(`[Reauth OTP Failed] ${maskEmail(cleanEmail)}:`, sanitizeApplicationLog(mailErr?.message || mailErr));
+      return res.status(503).json({
+        success: false,
+        error: 'Unable to deliver verification email right now.',
+        code: 'EMAIL_DELIVERY_FAILED',
+      });
+    }
+
+    const nowMs = Date.now();
+    await persistEmailVerification({
+      id: existingVerif?.id || generateSecureId('reauth'),
+      email: cleanEmail,
+      name: user.name,
+      passwordHash: user.passwordHash,
+      otpHash,
+      purpose: 'reauth',
+      expiresAt: nowMs + OTP_TTL_MS,
+      attempts: 0,
+      verified: false,
+      lastSentAt: nowMs,
+      createdAt: existingVerif?.createdAt || new Date(nowMs).toISOString(),
+    });
+
+    return res.json({
+      success: true,
+      requiresOtp: true,
+      emailMasked: maskEmail(cleanEmail),
+      message: `A 6-digit verification code has been sent to ${maskEmail(cleanEmail)}.`,
+      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+    });
+  } catch (err: any) {
+    return sendSanitizedError(res, err, 'Session re-verification challenge failed');
+  }
+});
+
+// 4c. INACTIVITY RE-VERIFICATION VERIFY - Atomically validates password + email OTP and issues fresh tokens
+router.post('/auth/reauth/verify', verifyOtpLimiter, loginAccountLimiter, async (req: Request, res: Response) => {
+  try {
+    const { email, password, otp } = req.body || {};
+    if (!email || typeof email !== 'string' || !password || typeof password !== 'string' || !otp || typeof otp !== 'string') {
+      return res.status(400).json({ error: 'Email, password, and 6-digit verification code are required.' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Verification code must be a 6-digit number.', code: 'INVALID_OTP_FORMAT' });
+    }
+
+    const user = await findUserByEmail(cleanEmail);
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
+    }
+
+    const lockState = evaluateLockUntil(user.lockUntil);
+    if (lockState.isLocked) {
+      const minutesLeft = lockState.timestampMs
+        ? Math.max(1, Math.ceil((lockState.timestampMs - Date.now()) / 60000))
+        : 15;
+      return res.status(403).json({
+        error: `Account is temporarily locked due to multiple failed attempts. Please try again in ${minutesLeft} minute(s).`,
+        code: 'ACCOUNT_LOCKED',
+        minutesLeft,
+      });
+    }
+
+    if (user.accountStatus === 'suspended') {
+      return res.status(403).json({
+        error: 'Your account has been suspended. Please contact support.',
+        code: 'ACCOUNT_SUSPENDED',
+      });
+    }
+
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
+      if (user.failedLoginAttempts >= 5) {
+        user.lockUntil = Date.now() + 15 * 60 * 1000;
+      }
+      await persistUser(user);
+      return res.status(401).json({ error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
+    }
+
+    const expectedHash = hashOtp('reauth', cleanEmail, cleanOtp);
+    const otpResult = await consumeEmailVerificationAtomic({
+      email: cleanEmail,
+      expectedHashes: [expectedHash],
+      expectedPurpose: 'reauth',
+      nowMs: Date.now(),
+      maxAttempts: OTP_MAX_ATTEMPTS,
+    });
+
+    if (otpResult.status !== 'consumed') {
+      switch (otpResult.status) {
+        case 'not_found':
+          return res.status(400).json({ error: 'No active verification code found. Please request a new code.', code: 'OTP_NOT_FOUND' });
+        case 'invalid_purpose':
+          return res.status(400).json({ error: 'Verification code purpose is invalid for session re-verification.', code: 'INVALID_OTP_PURPOSE' });
+        case 'max_attempts':
+          return res.status(429).json({ error: 'Too many incorrect verification attempts. Please request a new code.', code: 'OTP_MAX_ATTEMPTS' });
+        case 'expired':
+          return res.status(400).json({ error: 'Verification code has expired. Please request a new code.', code: 'OTP_EXPIRED' });
+        case 'invalid_otp':
+          return res.status(otpResult.remainingAttempts === 0 ? 429 : 400).json({
+            error:
+              otpResult.remainingAttempts === 0
+                ? 'Maximum incorrect attempts reached. Please request a new verification code.'
+                : `Incorrect verification code. ${otpResult.remainingAttempts} attempt(s) remaining.`,
+            code: otpResult.remainingAttempts === 0 ? 'OTP_MAX_ATTEMPTS' : 'INVALID_OTP',
+            remainingAttempts: otpResult.remainingAttempts,
+          });
+      }
+    }
+
+    user.failedLoginAttempts = 0;
+    user.lockUntil = null;
+    await persistUser(user);
+
+    const accessToken = jwt.sign({ id: user.id, email: user.email }, getJwtSecret(), { expiresIn: '15m' });
+    const refreshToken = jwt.sign(
+      { id: user.id, email: user.email, jti: crypto.randomUUID() },
+      getJwtRefreshSecret(),
+      { expiresIn: '7d' }
+    );
+    const sessionExpiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
+
+    await persistRefreshToken({
+      id: generateSecureId('token'),
+      userId: user.id,
+      tokenHash: hashToken(refreshToken),
+      expiresAt: sessionExpiresAt,
+      revoked: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    setRefreshTokenCookie(res, refreshToken);
+
+    return res.json({
+      success: true,
+      message: 'Identity verified and session restored.',
+      accessToken,
+      refreshToken,
+      sessionExpiresAt,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        isVerified: user.isVerified,
+        isAdmin: isAdminUser(user),
+        currency: user.currency,
+        monthlyBudgetInPaise: user.monthlyBudgetInPaise,
+      },
+    });
+  } catch (err: any) {
+    return sendSanitizedError(res, err, 'Session re-verification failed');
   }
 });
 
@@ -1200,6 +1518,7 @@ router.post('/auth/refresh', refreshTokenLimiter, async (req: Request, res: Resp
       user.isVerified !== true ||
       user.accountStatus === 'locked' ||
       user.accountStatus === 'suspended' ||
+      user.accountStatus === 'deleted' ||
       evaluateLockUntil(user.lockUntil).isLocked
     ) {
       clearRefreshTokenCookie(res);
@@ -1241,6 +1560,7 @@ router.post('/auth/refresh', refreshTokenLimiter, async (req: Request, res: Resp
       success: true,
       accessToken: newAccessToken,
       refreshToken: newRefreshToken,
+      sessionExpiresAt: newRefreshTokenRecord.expiresAt,
       user: {
         id: user.id,
         name: user.name,
@@ -1591,6 +1911,17 @@ router.get('/accounts', authenticate, async (req: AuthRequest, res: Response) =>
 router.post('/accounts', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const { bankName, accountHolderName, accountType, accountNickname, accountNumber, openingBalanceInPaise, notes } = req.body || {};
+    const cleanKey = extractIdempotencyKey(req);
+    if (cleanKey) {
+      const existing = (await queryBankAccounts(req.user!.id)).find((a) => a.idempotencyKey === cleanKey);
+      if (existing) {
+        return res.status(409).json({
+          error: 'Duplicate bank account creation prevented.',
+          code: 'DUPLICATE_IDEMPOTENCY_KEY',
+          account: existing,
+        });
+      }
+    }
 
     if (!bankName || typeof bankName !== 'string' || !bankName.trim() || !accountHolderName || typeof accountHolderName !== 'string' || !accountHolderName.trim()) {
       return res.status(400).json({ error: 'Bank name and account holder name are required' });
@@ -1624,6 +1955,7 @@ router.post('/accounts', authenticate, async (req: AuthRequest, res: Response) =
       balanceInPaise: validatedOpeningBalance,
       isActive: true,
       notes: typeof notes === 'string' ? notes : undefined,
+      idempotencyKey: cleanKey,
       createdAt: new Date().toISOString()
     };
 
@@ -1653,7 +1985,7 @@ router.put('/accounts/:id', authenticate, async (req: AuthRequest, res: Response
       if (status !== undefined) acc.status = status;
       else if (isActive === false) acc.status = 'Closed';
       else if (isActive === true) acc.status = 'Active';
-    });
+    }, extractExpectedUpdatedAt(req));
     return res.json(account);
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to update bank account');
@@ -1770,6 +2102,17 @@ router.get('/credit-cards', authenticate, async (req: AuthRequest, res: Response
 router.post('/credit-cards', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const { cardName, bankName, cardNickname, lastFourDigits, creditLimitInPaise, statementDay, dueDay, billingCycle, notes } = req.body || {};
+    const cleanKey = extractIdempotencyKey(req);
+    if (cleanKey) {
+      const existing = (await queryCreditCards(req.user!.id)).find((c) => c.idempotencyKey === cleanKey);
+      if (existing) {
+        return res.status(409).json({
+          error: 'Duplicate credit card creation prevented.',
+          code: 'DUPLICATE_IDEMPOTENCY_KEY',
+          card: existing,
+        });
+      }
+    }
 
     if (!cardName || typeof cardName !== 'string' || !cardName.trim() || !bankName || typeof bankName !== 'string' || !bankName.trim()) {
       return res.status(400).json({ error: 'Card name, bank name, and credit limit are required' });
@@ -1818,7 +2161,8 @@ router.post('/credit-cards', authenticate, async (req: AuthRequest, res: Respons
       billingCycle: typeof billingCycle === 'string' && billingCycle.trim() ? billingCycle.trim() : 'Monthly',
       notes: typeof notes === 'string' ? notes : undefined,
       isActive: true,
-      status: 'Active' as const
+      status: 'Active' as const,
+      idempotencyKey: cleanKey,
     };
 
     await persistCreditCard(newCard);
@@ -1870,7 +2214,7 @@ router.put('/credit-cards/:id', authenticate, async (req: AuthRequest, res: Resp
         c.creditLimitInPaise = validatedLimit;
         c.availableCreditInPaise = validatedLimit - c.outstandingBalanceInPaise;
       }
-    });
+    }, extractExpectedUpdatedAt(req));
     return res.json(card);
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to update credit card');
@@ -1960,7 +2304,7 @@ router.post('/credit-cards/pay-bill', authenticate, async (req: AuthRequest, res
         return res.status(400).json({ error: amtCheck.error });
       }
 
-      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const cleanKey = extractIdempotencyKey(req);
       const result = await payCreditCardBillAtomic(req.user!.id, {
         creditCardId,
         sourceAccountId,
@@ -2039,7 +2383,7 @@ router.post('/transfers', authenticate, async (req: AuthRequest, res: Response) 
         }
       }
 
-      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const cleanKey = extractIdempotencyKey(req);
       const result = await recordTransferAtomic(req.user!.id, {
         transferType,
         sourceAccountId,
@@ -2163,7 +2507,7 @@ router.post('/transactions', authenticate, async (req: AuthRequest, res: Respons
       }
       const numAmount = amtCheck.value;
 
-      const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
+      const cleanKey = extractIdempotencyKey(req);
       const tx = await createTransactionAtomic(req.user!.id, {
         type: validatedType,
         mainCategory: typeof mainCategory === 'string' ? mainCategory : undefined,
@@ -2239,7 +2583,13 @@ router.put('/transactions/:id', authenticate, async (req: AuthRequest, res: Resp
       }
 
       const incomingDate = body.date !== undefined ? normalizeTransactionDate(body.date) : undefined;
-      const updatedTx = await updateTransactionAtomic(req.params.id, req.user!.id, allowedPatch, incomingDate);
+      const updatedTx = await updateTransactionAtomic(
+        req.params.id,
+        req.user!.id,
+        allowedPatch,
+        incomingDate,
+        extractExpectedUpdatedAt(req)
+      );
       return res.json(updatedTx);
     } catch (err: any) {
       return sendFinancialError(res, err, 'Transaction update failed', 400);
@@ -2653,7 +3003,7 @@ router.post('/investments', authenticate, async (req: AuthRequest, res: Response
         creditCardId: typeof creditCardId === 'string' ? creditCardId.trim() || undefined : undefined,
         reference: typeof reference === 'string' ? reference : undefined,
         recordInitialPayment: recordInitialPayment !== false && Boolean(effectiveMethod),
-        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
 
       return res.status(201).json({
@@ -2833,7 +3183,7 @@ router.put('/investments/:id', authenticate, async (req: AuthRequest, res: Respo
           item.durationMonths = dates.totalLifecycleMonths;
         }
       }
-    });
+    }, extractExpectedUpdatedAt(req));
 
     return res.json(enrichInvestmentWithSip(inv));
   } catch (err: any) {
@@ -2922,7 +3272,7 @@ router.post('/investments/:id/pay', authenticate, async (req: AuthRequest, res: 
         notes: typeof notes === 'string' ? notes : undefined,
         allowDuplicatePeriod: Boolean(allowDuplicatePeriod),
         updateDefaultPaymentMethod: Boolean(updateDefaultPaymentMethod),
-        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
 
       return res.status(201).json({
@@ -3141,7 +3491,7 @@ router.post('/fixed-deposits', authenticate, async (req: AuthRequest, res: Respo
       remindersSent: []
     };
 
-    await createFixedDepositAtomic(req.user!.id, newFD, sourceAccountId);
+    await createFixedDepositAtomic(req.user!.id, newFD, sourceAccountId, extractIdempotencyKey(req));
     return res.status(201).json(newFD);
   } catch (err: any) {
     return sendFinancialError(res, err, 'Failed to create fixed deposit', 400);
@@ -3254,7 +3604,7 @@ router.put('/fixed-deposits/:id', authenticate, async (req: AuthRequest, res: Re
       }
 
       item.maturityAmountInPaise = item.principalInPaise + item.interestEarnedInPaise;
-    });
+    }, extractExpectedUpdatedAt(req));
 
     return res.json(fd);
   } catch (err: any) {
@@ -3313,7 +3663,8 @@ router.post('/fixed-deposits/:id/withdraw', authenticate, async (req: AuthReques
         destinationType,
         destinationAccountId,
         txDate: normalizeTransactionDate(withdrawalDate),
-        notes: notes ? String(notes) : undefined
+        notes: notes ? String(notes) : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
 
       return res.json({
@@ -3390,7 +3741,8 @@ router.post('/emergency-fund/deposit', authenticate, async (req: AuthRequest, re
       const result = await depositEmergencyFundAtomic(req.user!.id, {
         amountInPaise: amtCheck.value,
         sourceAccountId,
-        notes: typeof notes === 'string' ? notes : undefined
+        notes: typeof notes === 'string' ? notes : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
       return res.json({ message: 'Emergency fund deposit successful', ef: result.ef, transaction: result.transaction });
     } catch (err: any) {
@@ -3416,7 +3768,8 @@ router.post('/emergency-fund/withdraw', authenticate, async (req: AuthRequest, r
       const result = await withdrawEmergencyFundAtomic(req.user!.id, {
         amountInPaise: amtCheck.value,
         destinationAccountId,
-        notes: typeof notes === 'string' ? notes : undefined
+        notes: typeof notes === 'string' ? notes : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
       return res.json({ message: 'Emergency fund withdrawal completed', ef: result.ef, transaction: result.transaction });
     } catch (err: any) {
@@ -3439,6 +3792,17 @@ router.get('/savings-goals', authenticate, async (req: AuthRequest, res: Respons
 router.post('/savings-goals', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const { name, targetAmountInPaise, savedAmountInPaise, targetDate, monthlyContributionInPaise, notes } = req.body || {};
+    const cleanKey = extractIdempotencyKey(req);
+    if (cleanKey) {
+      const existing = (await querySavingsGoals(req.user!.id)).find((g) => g.idempotencyKey === cleanKey);
+      if (existing) {
+        return res.status(409).json({
+          error: 'Duplicate savings goal creation prevented.',
+          code: 'DUPLICATE_IDEMPOTENCY_KEY',
+          goal: existing,
+        });
+      }
+    }
 
     if (!name || typeof name !== 'string' || !name.trim() || targetAmountInPaise === undefined) {
       return res.status(400).json({ error: 'Name and target amount are required' });
@@ -3475,7 +3839,8 @@ router.post('/savings-goals', authenticate, async (req: AuthRequest, res: Respon
       savedAmountInPaise: savedAmt,
       targetDate: typeof targetDate === 'string' && targetDate.trim() ? targetDate.trim() : '2027-12-31',
       monthlyContributionInPaise: monthlyAmt,
-      notes: typeof notes === 'string' ? notes : undefined
+      notes: typeof notes === 'string' ? notes : undefined,
+      idempotencyKey: cleanKey,
     };
 
     await persistSavingsGoal(newGoal);
@@ -3498,7 +3863,8 @@ router.post('/savings-goals/:id/contribute', authenticate, async (req: AuthReque
       }
       const result = await contributeSavingsGoalAtomic(req.params.id, req.user!.id, {
         amountInPaise: amtCheck.value,
-        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId : undefined
+        sourceAccountId: typeof sourceAccountId === 'string' ? sourceAccountId : undefined,
+        idempotencyKey: extractIdempotencyKey(req),
       });
       return res.json({ message: 'Savings goal contribution recorded', goal: result.goal, transaction: result.transaction });
     } catch (err: any) {
@@ -4097,6 +4463,239 @@ export function registerSupportAndAdminRoutes(
     } catch (err: any) {
       return sendSanitizedError(res, err, 'Backup verification failed', 400, { valid: false });
     }
+  });
+
+  // ---------------- MODULE 1: ADMIN PANEL (USERS, STATS, OTP-GATED 1/DAY DELETION) ---------------- //
+  targetRouter.get('/admin/overview', authenticate, requireAdmin, adminRateLimiter, async (_req: AuthRequest, res: Response) => {
+    try {
+      const overview = await getAdminOverviewData();
+      return res.json(overview);
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Failed to load admin dashboard statistics');
+    }
+  });
+
+  targetRouter.get('/admin/users', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const users = await listSafeAdminUsers({
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        role: typeof req.query.role === 'string' ? req.query.role : undefined,
+      });
+      await persistAdminAuditLog({
+        id: `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        actorId: req.user!.id,
+        actorEmailMasked: maskEmail(req.user!.email),
+        action: 'admin_users_list',
+        targetType: 'user_directory',
+        status: 'success',
+        summary: `Viewed safe user directory (${users.length} accounts)`,
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+      return res.json({ users });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Failed to load user directory');
+    }
+  });
+
+  targetRouter.post('/admin/users/:id/delete/request-otp', authenticate, requireAdmin, adminRateLimiter, adminDeletionRequestOtpLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const result = await requestUserDeletionOtp({
+        adminUser: adminDbUser,
+        targetUserId: req.params.id,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to dispatch deletion verification OTP', 400);
+    }
+  });
+
+  targetRouter.post('/admin/users/:id/delete/confirm', authenticate, requireAdmin, adminRateLimiter, adminDeletionConfirmLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const result = await confirmAndSoftDeleteUser({
+        adminUser: adminDbUser,
+        targetUserId: req.params.id,
+        otp: req.body?.otp,
+        confirmation: req.body?.confirmation,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to confirm account deletion', 400);
+    }
+  });
+
+  // ---------------- MODULE 2: ADMIN EMAIL BROADCAST & RELEASE ANNOUNCEMENTS ---------------- //
+  targetRouter.post('/admin/emails/preview', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const preview = await previewBroadcastEmail({
+        subject: req.body?.subject,
+        bodyText: req.body?.bodyText,
+        audienceGroup: req.body?.audienceGroup || 'all_verified',
+      });
+      return res.json(preview);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to generate broadcast preview', 400);
+    }
+  });
+
+  targetRouter.post('/admin/emails/broadcast', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const campaign = await sendBroadcastEmailCampaign({
+        adminUser: adminDbUser,
+        subject: req.body?.subject,
+        bodyText: req.body?.bodyText,
+        audienceGroup: req.body?.audienceGroup || 'all_verified',
+      });
+      return res.status(201).json({ success: true, campaign: sanitizeCampaignForAdmin(campaign) });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Broadcast email delivery failed', 400);
+    }
+  });
+
+  targetRouter.get('/admin/emails/campaigns', authenticate, requireAdmin, adminRateLimiter, async (_req: AuthRequest, res: Response) => {
+    try {
+      const campaigns = await listBroadcastCampaignsSafe();
+      return res.json({ campaigns });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Failed to load broadcast campaigns');
+    }
+  });
+
+  targetRouter.post('/admin/emails/campaigns/:id/retry', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const campaign = await retryFailedCampaignDeliveries({
+        adminUser: adminDbUser,
+        campaignId: req.params.id,
+      });
+      return res.json({ success: true, campaign: sanitizeCampaignForAdmin(campaign) });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Retry failed deliveries error', 400);
+    }
+  });
+
+  targetRouter.get('/admin/emails/release-drafts', authenticate, requireAdmin, adminRateLimiter, async (_req: AuthRequest, res: Response) => {
+    try {
+      const drafts = await detectAndGenerateReleaseDrafts();
+      return res.json({ drafts });
+    } catch (err: any) {
+      return sendSanitizedError(res, err, 'Failed to load release announcement drafts');
+    }
+  });
+
+  targetRouter.post('/admin/emails/release-drafts/detect', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const custom = req.body?.platform && req.body?.version ? req.body : undefined;
+      const drafts = await detectAndGenerateReleaseDrafts(custom);
+      return res.json({ drafts });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to detect release drafts', 400);
+    }
+  });
+
+  targetRouter.post('/admin/emails/release-drafts/:id/approve', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const result = await approveAndBroadcastReleaseDraft({
+        adminUser: adminDbUser,
+        draftId: req.params.id,
+        confirmed: req.body?.confirmed === true,
+        subject: req.body?.subject,
+        bodyText: req.body?.bodyText,
+        audienceGroup: req.body?.audienceGroup,
+      });
+      return res.json({
+        success: true,
+        draft: result.draft,
+        campaign: sanitizeCampaignForAdmin(result.campaign),
+      });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to approve release announcement', 400);
+    }
+  });
+
+  targetRouter.post('/admin/emails/release-drafts/:id/reject', authenticate, requireAdmin, adminRateLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const adminDbUser = (await findUserById(req.user!.id, { strictExact: true }))!;
+      const draft = await rejectReleaseDraft({ adminUser: adminDbUser, draftId: req.params.id });
+      return res.json({ success: true, draft });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to reject release announcement', 400);
+    }
+  });
+
+  // ---------------- MODULE 3: BORROW, LEND & REFUNDABLE DEPOSITS ---------------- //
+  targetRouter.get('/obligations', authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const [items, summary] = await Promise.all([
+        listUserObligations(req.user!.id, typeof req.query.type === 'string' ? req.query.type : undefined),
+        getUserObligationsSummary(req.user!.id),
+      ]);
+      return res.json({ items, summary });
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to fetch Money Owed & Deposits records');
+    }
+  });
+
+  targetRouter.get('/obligations/summary', authenticate, async (req: AuthRequest, res: Response) => {
+    try {
+      const summary = await getUserObligationsSummary(req.user!.id);
+      return res.json(summary);
+    } catch (err: any) {
+      return sendFinancialError(res, err, 'Failed to fetch Money Owed & Deposits summary');
+    }
+  });
+
+  targetRouter.post('/obligations', authenticate, async (req: AuthRequest, res: Response) => {
+    return withUserLock(req.user!.id, async () => {
+      try {
+        const item = await createUserObligation(req.user!.id, req.body, extractIdempotencyKey(req));
+        return res.status(201).json(item);
+      } catch (err: any) {
+        return sendFinancialError(res, err, 'Failed to save Money Owed & Deposits entry', 400);
+      }
+    });
+  });
+
+  targetRouter.put('/obligations/:id', authenticate, async (req: AuthRequest, res: Response) => {
+    return withUserLock(req.user!.id, async () => {
+      try {
+        const item = await updateUserObligation(req.user!.id, req.params.id, req.body, extractExpectedUpdatedAt(req));
+        return res.json(item);
+      } catch (err: any) {
+        return sendFinancialError(res, err, 'Failed to update record', 400);
+      }
+    });
+  });
+
+  targetRouter.post('/obligations/:id/settle', authenticate, async (req: AuthRequest, res: Response) => {
+    return withUserLock(req.user!.id, async () => {
+      try {
+        const item = await settleUserObligation(
+          req.user!.id,
+          req.params.id,
+          req.body,
+          extractIdempotencyKey(req),
+          extractExpectedUpdatedAt(req)
+        );
+        return res.json(item);
+      } catch (err: any) {
+        return sendFinancialError(res, err, 'Failed to record repayment or refund', 400);
+      }
+    });
+  });
+
+  targetRouter.delete('/obligations/:id', authenticate, async (req: AuthRequest, res: Response) => {
+    return withUserLock(req.user!.id, async () => {
+      try {
+        const result = await deleteUserObligation(req.user!.id, req.params.id);
+        return res.json(result);
+      } catch (err: any) {
+        return sendFinancialError(res, err, 'Failed to archive record', 400);
+      }
+    });
   });
 }
 

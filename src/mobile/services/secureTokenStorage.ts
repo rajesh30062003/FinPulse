@@ -14,6 +14,9 @@ export interface RefreshTokenStore {
   setRefreshToken(token: string): Promise<void>;
   clearRefreshToken(): Promise<void>;
   isHardwareBackedPlatform(): boolean;
+  getSecureItem?(key: string): Promise<string | null>;
+  setSecureItem?(key: string, value: string): Promise<void>;
+  removeSecureItem?(key: string): Promise<void>;
 }
 
 function isMissingKeyError(err: unknown): boolean {
@@ -40,6 +43,50 @@ export function createSecureRefreshTokenStore(options?: {
   // Ephemeral in-memory fallback ONLY for non-native desktop browser preview of mobile.html.
   // Never touches localStorage or sessionStorage.
   let nonNativeMemoryToken: string | null = null;
+  const nonNativeMemoryItems = new Map<string, string>();
+
+  async function getNativeKey(key: string): Promise<string | null> {
+    if (!isNative()) {
+      return nonNativeMemoryItems.get(key) ?? null;
+    }
+    try {
+      const res = await nativePlugin.get({ key });
+      const val = typeof res?.value === 'string' ? res.value.trim() : '';
+      return val || null;
+    } catch (err) {
+      if (isMissingKeyError(err)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async function setNativeKey(key: string, value: string): Promise<void> {
+    const clean = value.trim();
+    if (!clean) {
+      await removeNativeKey(key);
+      return;
+    }
+    if (!isNative()) {
+      nonNativeMemoryItems.set(key, clean);
+      return;
+    }
+    await nativePlugin.set({ key, value: clean });
+  }
+
+  async function removeNativeKey(key: string): Promise<void> {
+    nonNativeMemoryItems.delete(key);
+    if (!isNative()) {
+      return;
+    }
+    try {
+      await nativePlugin.remove({ key });
+    } catch (err) {
+      if (!isMissingKeyError(err)) {
+        throw err;
+      }
+    }
+  }
 
   return {
     isHardwareBackedPlatform() {
@@ -50,16 +97,7 @@ export function createSecureRefreshTokenStore(options?: {
       if (!isNative()) {
         return nonNativeMemoryToken;
       }
-      try {
-        const res = await nativePlugin.get({ key: REFRESH_TOKEN_KEY });
-        const val = typeof res?.value === 'string' ? res.value.trim() : '';
-        return val || null;
-      } catch (err) {
-        if (isMissingKeyError(err)) {
-          return null;
-        }
-        throw err;
-      }
+      return getNativeKey(REFRESH_TOKEN_KEY);
     },
 
     async setRefreshToken(token: string): Promise<void> {
@@ -72,21 +110,24 @@ export function createSecureRefreshTokenStore(options?: {
         nonNativeMemoryToken = clean;
         return;
       }
-      await nativePlugin.set({ key: REFRESH_TOKEN_KEY, value: clean });
+      await setNativeKey(REFRESH_TOKEN_KEY, clean);
     },
 
     async clearRefreshToken(): Promise<void> {
       nonNativeMemoryToken = null;
-      if (!isNative()) {
-        return;
-      }
-      try {
-        await nativePlugin.remove({ key: REFRESH_TOKEN_KEY });
-      } catch (err) {
-        if (!isMissingKeyError(err)) {
-          throw err;
-        }
-      }
+      await removeNativeKey(REFRESH_TOKEN_KEY);
+    },
+
+    async getSecureItem(key: string): Promise<string | null> {
+      return getNativeKey(key);
+    },
+
+    async setSecureItem(key: string, value: string): Promise<void> {
+      await setNativeKey(key, value);
+    },
+
+    async removeSecureItem(key: string): Promise<void> {
+      await removeNativeKey(key);
     },
   };
 }

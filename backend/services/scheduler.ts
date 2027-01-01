@@ -5,6 +5,7 @@ import {
   generateSecureId,
   persistFixedDeposit,
   persistInvestment,
+  persistMoneyObligation,
   persistNotification,
   queryAllUsersForScheduler,
   queryBankAccounts,
@@ -12,6 +13,7 @@ import {
   queryFixedDeposits,
   queryInvestments,
   queryNotifications,
+  queryObligationsForUser,
 } from '../db.js';
 import { EmailService } from './emailService.js';
 import { getBudgetReport } from './analyticsService.js';
@@ -107,11 +109,13 @@ export class SchedulerService {
     const currentMonthYear = getCurrentMonthYear(now);
 
     for (const user of users) {
-      const [userCards, userFDs, accounts, userInvestments, existingNotifs] = await Promise.all([
+      if ((user as any).accountStatus === 'deleted' || (user as any).accountStatus === 'suspended') continue;
+      const [userCards, userFDs, accounts, userInvestments, userObligations, existingNotifs] = await Promise.all([
         queryCreditCards(user.id, { activeOnly: true }),
         queryFixedDeposits(user.id, { activeOnly: true }),
         queryBankAccounts(user.id, { activeOnly: true }),
         queryInvestments(user.id),
+        queryObligationsForUser(user.id),
         queryNotifications(user.id),
       ]);
 
@@ -309,6 +313,87 @@ export class SchedulerService {
         await persistInvestment({
           ...inv,
           lastReminderSentForPeriod: periodKey,
+        });
+      }
+
+      // 6. Borrow, Lend & Refundable Deposit Upcoming / Pending / Overdue Reminders (owner-only, deduplicated)
+      for (const ob of userObligations) {
+        if (!ob.reminderEnabled || ob.outstandingAmountInPaise <= 0 || ob.status === 'Fully settled') {
+          continue;
+        }
+        if (ob.lastReminderSentDateKey === todayCal) continue;
+
+        let shouldNotify = false;
+        if (ob.dueDate) {
+          const dueCal = String(ob.dueDate).slice(0, 10);
+          const diffDays = Math.ceil(
+            (new Date(dueCal).getTime() - new Date(todayCal).getTime()) / (1000 * 60 * 60 * 24)
+          );
+          const daysBefore = Number.isFinite(Number(ob.reminderDaysBefore)) ? Number(ob.reminderDaysBefore) : 3;
+          if (diffDays <= daysBefore) {
+            shouldNotify = true;
+          }
+        } else if (ob.status === 'Overdue') {
+          shouldNotify = true;
+        }
+        if (!shouldNotify) continue;
+
+        const alreadyInApp = existingNotifs.some(
+          (n) =>
+            n.metadata?.obligationId === ob.id &&
+            String(n.createdAt).slice(0, 10) === todayCal
+        );
+        if (!alreadyInApp) {
+          const formattedOut = (ob.outstandingAmountInPaise / 100).toLocaleString('en-IN', {
+            style: 'currency',
+            currency: 'INR',
+          });
+          const typeLabel =
+            ob.type === 'borrow'
+              ? 'Borrowed Loan Repayment'
+              : ob.type === 'lend'
+              ? 'Lent Money Recovery'
+              : 'Refundable Deposit';
+          const notif: INotification = {
+            id: generateSecureId('notif-obl'),
+            userId: user.id,
+            title: `${ob.status === 'Overdue' ? 'Overdue' : 'Upcoming'} Reminder: ${typeLabel}`,
+            message: `${ob.counterpartyName} · Outstanding ${formattedOut}${ob.dueDate ? ` (due ${ob.dueDate.slice(0, 10)})` : ''}.`,
+            type: 'bill_reminder',
+            isRead: false,
+            metadata: {
+              obligationId: ob.id,
+              obligationType: ob.type,
+              amountInPaise: ob.outstandingAmountInPaise,
+              dueDate: ob.dueDate,
+              status: ob.status,
+            },
+            createdAt: todayIso,
+          };
+          await persistNotification(notif);
+          existingNotifs.unshift(notif);
+        }
+
+        if (user.isVerified && user.emailNotificationsEnabled) {
+          try {
+            await EmailService.sendObligationReminderEmail(user, {
+              id: ob.id,
+              type: ob.type,
+              counterpartyName: ob.counterpartyName,
+              outstandingAmountInPaise: ob.outstandingAmountInPaise,
+              dueDate: ob.dueDate,
+              status: ob.status,
+              dateKey: todayCal,
+            });
+          } catch (err: any) {
+            if (err instanceof DatabaseUnavailableError) throw err;
+            console.warn('[Scheduler] Obligation reminder email skipped:', sanitizeApplicationLog(err?.message));
+          }
+        }
+
+        await persistMoneyObligation({
+          ...ob,
+          lastReminderSentDateKey: todayCal,
         });
       }
     }

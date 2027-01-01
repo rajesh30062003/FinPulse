@@ -33,7 +33,16 @@ export function createStandaloneApp() {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'x-refresh-token']
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'Accept',
+      'Origin',
+      'x-refresh-token',
+      'x-idempotency-key',
+      'x-expected-updated-at',
+    ]
   };
 
   expressApp.use(createSecurityHeadersMiddleware());

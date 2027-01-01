@@ -7,7 +7,14 @@ import {
 import type { IUser, MobileAnalyticsPeriod } from '../types';
 import { getCurrentMonthYear, shiftMonthYear } from '../utils/formatters';
 
+import { mobileSyncCoordinator } from '../services/mobileSyncCoordinator';
+import type { PendingSyncOperation, SyncStatusDescriptor } from '../../services/offline/syncEngine';
+
 interface MobileFinancialContextType extends MobileFinancialSnapshot {
+  syncStatus: SyncStatusDescriptor;
+  pendingOperations: PendingSyncOperation[];
+  retrySync: () => Promise<void>;
+  resolveSyncConflict: (operationId: string, action: 'retry' | 'discard') => Promise<void>;
   setSelectedMonthYear: (monthYear: string) => void;
   setAnalyticsPeriod: (period: MobileAnalyticsPeriod, customRange?: { startDate?: string; endDate?: string }) => void;
   setCustomAnalyticsRange: (startDate: string, endDate: string) => void;
@@ -25,7 +32,14 @@ interface MobileFinancialContextType extends MobileFinancialSnapshot {
 const MobileFinancialContext = createContext<MobileFinancialContextType | undefined>(undefined);
 
 export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, sessionState, isAuthenticated, handleSessionExpired } = useMobileAuth();
+  const {
+    user,
+    sessionState,
+    authStatus,
+    isAuthenticated,
+    handleSessionExpired,
+    revalidateSessionNow,
+  } = useMobileAuth();
 
   const onSessionExpiredRef = useRef(handleSessionExpired);
   onSessionExpiredRef.current = handleSessionExpired;
@@ -39,12 +53,67 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
   const store = storeRef.current;
 
   const [snapshot, setSnapshot] = useState<MobileFinancialSnapshot>(() => store.getSnapshot());
+  const [syncStatus, setSyncStatus] = useState<SyncStatusDescriptor>(() =>
+    mobileSyncCoordinator.getStatus()
+  );
+  const [pendingOperations, setPendingOperations] = useState<PendingSyncOperation[]>(() =>
+    mobileSyncCoordinator.getOperations()
+  );
 
   useEffect(() => {
     return store.subscribe(setSnapshot);
   }, [store]);
 
+  useEffect(() => {
+    return mobileSyncCoordinator.subscribe((status, ops) => {
+      setSyncStatus(status);
+      setPendingOperations(ops);
+    });
+  }, []);
+
   const userId = user?.id ?? null;
+
+  useEffect(() => {
+    mobileSyncCoordinator.setHandlers({
+      onSessionExpired: (msg) => onSessionExpiredRef.current(msg),
+      onSyncCompleted: async () => {
+        if (sessionState === 'authenticated' && isAuthenticated && userId) {
+          const current = store.getSnapshot();
+          await store.fetchForUser({
+            userId,
+            isAuthenticated: true,
+            monthYear: current.selectedMonthYear,
+            period: current.analyticsPeriod,
+            startDate: current.customStartDate,
+            endDate: current.customEndDate,
+            force: true,
+          });
+        }
+      },
+    });
+  }, [store, sessionState, isAuthenticated, userId]);
+
+  useEffect(() => {
+    if (authStatus === 'authenticated_offline') {
+      mobileSyncCoordinator.setNetworkState(true);
+    } else if (authStatus === 'authenticated_online') {
+      mobileSyncCoordinator.setNetworkState(false);
+    } else if (authStatus === 'session_expired') {
+      mobileSyncCoordinator.setAuthBannerState('session_expired');
+    } else if (authStatus === 'auth_required' || authStatus === 'inactivity_otp_required') {
+      mobileSyncCoordinator.setAuthBannerState('auth_required');
+    }
+  }, [authStatus]);
+
+  useEffect(() => {
+    if (sessionState !== 'authenticated' || !isAuthenticated || !userId) return;
+    const stopListeners = mobileSyncCoordinator.startLifecycleListeners({
+      probeIntervalMs: 30_000,
+    });
+    return () => {
+      stopListeners();
+    };
+  }, [sessionState, isAuthenticated, userId]);
 
   useEffect(() => {
     if (sessionState === 'authenticated' && isAuthenticated && userId) {
@@ -166,9 +235,28 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
     [store]
   );
 
+  const retrySync = useCallback(async () => {
+    const authedOk = await revalidateSessionNow();
+    await mobileSyncCoordinator.syncNow({ manual: true, force: true });
+    if (authedOk || (typeof navigator !== 'undefined' && navigator.onLine !== false)) {
+      await refreshAll({ force: true });
+    }
+  }, [refreshAll, revalidateSessionNow]);
+
+  const resolveSyncConflict = useCallback(
+    async (operationId: string, action: 'retry' | 'discard') => {
+      await mobileSyncCoordinator.resolveConflict(operationId, action);
+    },
+    []
+  );
+
   const value = useMemo<MobileFinancialContextType>(
     () => ({
       ...snapshot,
+      syncStatus,
+      pendingOperations,
+      retrySync,
+      resolveSyncConflict,
       setSelectedMonthYear,
       setAnalyticsPeriod,
       setCustomAnalyticsRange,
@@ -184,6 +272,10 @@ export const MobileFinancialProvider: React.FC<{ children: React.ReactNode }> = 
     }),
     [
       snapshot,
+      syncStatus,
+      pendingOperations,
+      retrySync,
+      resolveSyncConflict,
       setSelectedMonthYear,
       setAnalyticsPeriod,
       setCustomAnalyticsRange,
