@@ -99,7 +99,8 @@ async function main() {
   });
   const verified = verifyBackupIntegrity(filePath, { includeCollections: false });
   const restored = await restoreBackupToIsolatedTarget(filePath, {
-    databaseName: `finpulse_verify_restore_${Date.now()}`,
+    databaseName: `finpulse_restore_verify_${Date.now()}`,
+    sourceDatabaseName: artifact.databaseName,
     applyCollections: () => {},
   });
   if (!verified.valid || !restored.valid) {

@@ -7101,6 +7101,9 @@ var backupService_exports = {};
 __export(backupService_exports, {
   BACKUP_FORMAT_VERSION: () => BACKUP_FORMAT_VERSION,
   DEFAULT_BACKUP_RETENTION_DAYS: () => DEFAULT_BACKUP_RETENTION_DAYS,
+  LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS: () => LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS,
+  REQUIRED_BACKUP_COLLECTION_KEYS: () => REQUIRED_BACKUP_COLLECTION_KEYS,
+  computeCollectionCounts: () => computeCollectionCounts,
   createEncryptedBackup: () => createEncryptedBackup,
   enforceBackupRetentionPolicy: () => enforceBackupRetentionPolicy,
   exportCollectionsReadOnly: () => exportCollectionsReadOnly,
@@ -7163,7 +7166,15 @@ async function exportCollectionsReadOnly() {
       improvementRequests,
       supportConversations,
       emailOutbox,
-      migrations
+      migrations,
+      moneyObligations,
+      adminAuditLogs,
+      auditBudgetSnapshots,
+      broadcastCampaigns,
+      releaseDrafts,
+      adminDeletionQuotas,
+      refreshTokens,
+      emailVerifications
     ] = await Promise.all([
       UserModel.find({}).lean(),
       BankAccountModel.find({}).lean(),
@@ -7180,7 +7191,15 @@ async function exportCollectionsReadOnly() {
       ImprovementRequestModel.find({}).lean(),
       SupportConversationModel.find({}).lean(),
       EmailOutboxModel.find({}).lean(),
-      MigrationModel.find({}).lean()
+      MigrationModel.find({}).lean(),
+      MoneyObligationModel.find({}).lean(),
+      AdminAuditLogModel.find({}).lean(),
+      AuditBudgetSnapshotModel.find({}).lean(),
+      BroadcastCampaignModel.find({}).lean(),
+      ReleaseDraftModel.find({}).lean(),
+      AdminDeletionQuotaModel.find({}).lean(),
+      RefreshTokenModel.find({}).lean(),
+      EmailVerificationModel.find({}).lean()
     ]);
     return {
       source: "mongodb_atlas",
@@ -7201,7 +7220,15 @@ async function exportCollectionsReadOnly() {
         improvementRequests: improvementRequests.map(stripMongoInternalFields),
         supportConversations: supportConversations.map(stripMongoInternalFields),
         emailOutbox: emailOutbox.map(stripMongoInternalFields),
-        migrations: migrations.map(stripMongoInternalFields)
+        migrations: migrations.map(stripMongoInternalFields),
+        moneyObligations: moneyObligations.map(stripMongoInternalFields),
+        adminAuditLogs: adminAuditLogs.map(stripMongoInternalFields),
+        auditBudgetSnapshots: auditBudgetSnapshots.map(stripMongoInternalFields),
+        broadcastCampaigns: broadcastCampaigns.map(stripMongoInternalFields),
+        releaseDrafts: releaseDrafts.map(stripMongoInternalFields),
+        adminDeletionQuotas: adminDeletionQuotas.map(stripMongoInternalFields),
+        refreshTokens: refreshTokens.map(stripMongoInternalFields),
+        emailVerifications: emailVerifications.map(stripMongoInternalFields)
       }
     };
   }
@@ -7226,30 +7253,26 @@ async function exportCollectionsReadOnly() {
         improvementRequests: db.improvementRequests || [],
         supportConversations: db.supportConversations || [],
         emailOutbox: db.emailOutbox || [],
-        migrations: db.migrations || []
+        migrations: db.migrations || [],
+        moneyObligations: db.moneyObligations || [],
+        adminAuditLogs: db.adminAuditLogs || [],
+        auditBudgetSnapshots: [],
+        broadcastCampaigns: db.broadcastCampaigns || [],
+        releaseDrafts: db.releaseDrafts || [],
+        adminDeletionQuotas: db.adminDeletionQuotas || [],
+        refreshTokens: db.refreshTokens || [],
+        emailVerifications: db.emailVerifications || []
       })
     )
   };
 }
 function computeCollectionCounts(cols) {
-  return {
-    users: cols.users.length,
-    bankAccounts: cols.bankAccounts.length,
-    cashWallets: cols.cashWallets.length,
-    creditCards: cols.creditCards.length,
-    transactions: cols.transactions.length,
-    budgetAllocations: cols.budgetAllocations.length,
-    investments: cols.investments.length,
-    fixedDeposits: cols.fixedDeposits.length,
-    emergencyFunds: cols.emergencyFunds.length,
-    savingsGoals: cols.savingsGoals.length,
-    notifications: cols.notifications.length,
-    emailLogs: cols.emailLogs.length,
-    improvementRequests: cols.improvementRequests.length,
-    supportConversations: cols.supportConversations.length,
-    emailOutbox: cols.emailOutbox.length,
-    migrations: cols.migrations.length
-  };
+  const counts = {};
+  for (const key of REQUIRED_BACKUP_COLLECTION_KEYS) {
+    const list = cols[key];
+    counts[key] = Array.isArray(list) ? list.length : 0;
+  }
+  return counts;
 }
 function appendBackupManifest(backupDir, entry) {
   const manifestPath = path2.join(backupDir, "backup-manifest.json");
@@ -7355,10 +7378,16 @@ function verifyBackupIntegrity(backupFilePath, options = {}) {
     );
   }
   const collections = JSON.parse(plaintext);
-  const requiredKeys = Object.keys(artifact.collectionCounts);
-  for (const key of requiredKeys) {
-    if (!Array.isArray(collections[key])) {
-      throw new Error(`Backup verification failed: collection "${key}" is not an array.`);
+  if (!artifact.collectionCounts || typeof artifact.collectionCounts !== "object") {
+    throw new Error("Malformed encrypted backup: missing collectionCounts metadata.");
+  }
+  const expectedKeys = options.expectedCollectionKeys && options.expectedCollectionKeys.length > 0 ? options.expectedCollectionKeys : REQUIRED_BACKUP_COLLECTION_KEYS;
+  for (const key of expectedKeys) {
+    if (!(key in artifact.collectionCounts)) {
+      throw new Error(`Backup verification failed: missing collection count for "${key}".`);
+    }
+    if (!(key in collections) || !Array.isArray(collections[key])) {
+      throw new Error(`Backup verification failed: collection "${key}" is missing or not an array.`);
     }
     if (collections[key].length !== artifact.collectionCounts[key]) {
       throw new Error(
@@ -7386,10 +7415,43 @@ async function restoreBackupToIsolatedTarget(backupFilePath, sink) {
       `Safety block: restore target "${dbName}" must be an explicitly isolated database name (e.g. finpulse_restore_test_*). Production auto-restore is forbidden.`
     );
   }
-  const verified = verifyBackupIntegrity(backupFilePath, { includeCollections: true });
-  await sink.applyCollections(verified.decryptedCollections);
+  if (sink.sourceDatabaseName && dbName.toLowerCase() === sink.sourceDatabaseName.trim().toLowerCase()) {
+    throw new Error(
+      `Safety block: restore target "${dbName}" cannot match source database "${sink.sourceDatabaseName}".`
+    );
+  }
+  if (Array.isArray(sink.existingDatabaseNames) && sink.existingDatabaseNames.some((n) => n.trim().toLowerCase() === dbName.toLowerCase())) {
+    throw new Error(
+      `Safety block: isolated database "${dbName}" already exists; choose a fresh empty isolated database name.`
+    );
+  }
+  if (sink.isTargetEmpty) {
+    const empty = await sink.isTargetEmpty();
+    if (!empty) {
+      throw new Error(
+        `Safety block: isolated restore target "${dbName}" already contains data; refusing to overwrite existing isolated records.`
+      );
+    }
+  }
+  const expectedKeys = sink.expectedCollectionKeys && sink.expectedCollectionKeys.length > 0 ? sink.expectedCollectionKeys : REQUIRED_BACKUP_COLLECTION_KEYS;
+  const verified = verifyBackupIntegrity(backupFilePath, {
+    includeCollections: true,
+    expectedCollectionKeys: expectedKeys
+  });
+  const cols = verified.decryptedCollections;
+  const restoredCounts = computeCollectionCounts(cols);
+  for (const key of expectedKeys) {
+    if (restoredCounts[key] !== verified.collectionCounts[key]) {
+      throw new Error(
+        `Isolated restore count mismatch for "${key}": expected ${verified.collectionCounts[key]}, got ${restoredCounts[key]}.`
+      );
+    }
+  }
+  await sink.applyCollections(cols);
   return {
     ...verified,
+    restoredCounts,
+    countsMatch: true,
     decryptedCollections: void 0
   };
 }
@@ -7487,7 +7549,7 @@ Reason: ${safeErr}`,
     return { success: false, error: safeErr };
   }
 }
-var BACKUP_FORMAT_VERSION, DEFAULT_BACKUP_RETENTION_DAYS, MIN_BACKUPS_TO_RETAIN;
+var BACKUP_FORMAT_VERSION, DEFAULT_BACKUP_RETENTION_DAYS, MIN_BACKUPS_TO_RETAIN, LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS, REQUIRED_BACKUP_COLLECTION_KEYS;
 var init_backupService = __esm({
   "backend/services/backupService.ts"() {
     init_db();
@@ -7496,6 +7558,50 @@ var init_backupService = __esm({
     BACKUP_FORMAT_VERSION = 1;
     DEFAULT_BACKUP_RETENTION_DAYS = 30;
     MIN_BACKUPS_TO_RETAIN = 3;
+    LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS = [
+      "users",
+      "bankAccounts",
+      "cashWallets",
+      "creditCards",
+      "transactions",
+      "budgetAllocations",
+      "investments",
+      "fixedDeposits",
+      "emergencyFunds",
+      "savingsGoals",
+      "notifications",
+      "emailLogs",
+      "improvementRequests",
+      "supportConversations",
+      "emailOutbox",
+      "migrations"
+    ];
+    REQUIRED_BACKUP_COLLECTION_KEYS = [
+      "users",
+      "bankAccounts",
+      "cashWallets",
+      "creditCards",
+      "transactions",
+      "budgetAllocations",
+      "investments",
+      "fixedDeposits",
+      "emergencyFunds",
+      "savingsGoals",
+      "notifications",
+      "emailLogs",
+      "improvementRequests",
+      "supportConversations",
+      "emailOutbox",
+      "migrations",
+      "moneyObligations",
+      "adminAuditLogs",
+      "auditBudgetSnapshots",
+      "broadcastCampaigns",
+      "releaseDrafts",
+      "adminDeletionQuotas",
+      "refreshTokens",
+      "emailVerifications"
+    ];
   }
 });
 

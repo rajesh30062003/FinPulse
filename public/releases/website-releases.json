@@ -2,21 +2,21 @@
   "schemaVersion": 1,
   "siteName": "FinPulse Web",
   "productionUrl": "https://fin-pulse-bay.vercel.app",
-  "currentVersion": "3.1.0",
-  "updatedAt": "2026-12-20T13:33:08.986Z",
+  "currentVersion": "3.2.0",
+  "updatedAt": "2027-01-01T14:29:00.000Z",
   "releases": [
     {
-      "version": "3.1.0",
+      "version": "3.2.0",
       "status": "current",
-      "releaseDate": "2026-12-20",
-      "gitCommit": "3ec41872e23cc844686273f2b8581b63a023eb2c",
+      "releaseDate": "2027-01-01",
+      "gitCommit": "df920527af49a65575541e00c78cc18271cec9ac",
       "url": "/",
       "archivePath": null,
       "readonly": false,
       "changelog": [
-        "Added recurring Investment SIP schedule, Pay Now (Bank/Card/Cash), lifecycle maturity tracking, and SIP reminder alerts",
-        "Fixed Android in-app update detection, foreground/resume checks, notification channel routing, and temporary deferral",
-        "Hardened native APK download verification, SHA-256 checksum validation, and signing certificate checks"
+        "Offline-first session restoration with 48-hour inactivity policy, Keystore/encrypted persistence, and idempotent background sync queue",
+        "Secure RBAC Admin Control & Email Center with OTP-gated 1/day deletion, broadcast approval workflow, and release drafts",
+        "Money Owed & Deposits module (Borrow, Lend, Refundable Deposits) with partial settlements and ordinary ledger exclusion"
       ]
     },
     {
@@ -58,6 +58,20 @@
         "Added permanent Android App Release Center & automatic latest APK distribution",
         "Added immutable Website Version History archive (/archive/vX.Y.Z/) with historical safeguard banners",
         "Applied official FinPulse logo consistently across web headers, auth screens, dashboard, mobile views, favicons, OG previews, and Android adaptive icons/splash"
+      ]
+    },
+    {
+      "version": "3.1.0",
+      "status": "archived",
+      "releaseDate": "2026-12-20",
+      "gitCommit": "4700c40ac8e01ee396bc395552c1ab0d232ae336",
+      "url": "/archive/v3.1.0/",
+      "archivePath": "/archive/v3.1.0/",
+      "readonly": true,
+      "changelog": [
+        "Added recurring Investment SIP schedule, Pay Now (Bank/Card/Cash), lifecycle maturity tracking, and SIP reminder alerts",
+        "Fixed Android in-app update detection, foreground/resume checks, notification channel routing, and temporary deferral",
+        "Hardened native APK download verification, SHA-256 checksum validation, and signing certificate checks"
       ]
     }
   ]

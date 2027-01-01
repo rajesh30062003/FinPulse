@@ -34,6 +34,8 @@ import {
 import { sanitizeLabel } from '../aiContextService.js';
 import { EmailService, resolveSupportNotificationEmail } from '../emailService.js';
 import {
+  REQUIRED_BACKUP_COLLECTION_KEYS,
+  computeCollectionCounts,
   createEncryptedBackup,
   enforceBackupRetentionPolicy,
   resolveBackupDirectory,
@@ -576,6 +578,428 @@ test('Encrypted backup creation, SHA-256 verification, isolated restore, retenti
     const goodUri = inspectMongoUriSecurity('mongodb+srv://u:p@cluster0.mongodb.net/finpulse?retryWrites=true&w=majority');
     assert.equal(goodUri.tlsRequired, true);
     assert.equal(goodUri.hasInsecureTlsFlags, false);
+  } finally {
+    fs.rmSync(tmpBackupDir, { recursive: true, force: true });
+    restoreEnv();
+    restoreDb();
+  }
+});
+
+test('Full 16-collection backup & isolated restore verification covers empty, missing, corrupted ciphertext, wrong key, count mismatch, and isolated DB protection', async () => {
+  const restoreDb = captureStateSnapshot();
+  const restoreEnv = saveEnv(['BACKUP_ENCRYPTION_KEY', 'BACKUP_ENCRYPTION_KEY_ID', 'BACKUP_DIR', 'MONGODB_URI']);
+  const tmpBackupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'finpulse-bkp16-'));
+
+  const makeSha256 = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+
+  try {
+    resetMemoryDbForTest();
+    const key1 = makeKeyBase64();
+    const wrongKey = makeKeyBase64();
+    process.env.BACKUP_ENCRYPTION_KEY = key1;
+    process.env.BACKUP_ENCRYPTION_KEY_ID = 'bk-16';
+
+    // 1. All 16 collections populated + isolated restore count comparison
+    const db = getDb();
+    db.users.push({
+      id: 'bkp16-u1',
+      name: 'Backup User',
+      email: 'bkp16@example.com',
+      passwordHash: 'hash',
+      isVerified: true,
+      currency: 'INR',
+      monthlyBudgetInPaise: 500000,
+      reminderDayOfMonth: 5,
+      emailNotificationsEnabled: true,
+      role: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    db.bankAccounts.push({
+      id: 'bkp16-bank1',
+      userId: 'bkp16-u1',
+      bankName: 'SBI',
+      accountHolderName: 'Backup User',
+      accountType: 'Savings',
+      accountNickname: 'Main',
+      accountNumberMasked: 'XXXX-1111',
+      balanceInPaise: 420000,
+      openingBalanceInPaise: 420000,
+      isActive: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    db.cashWallets.push({ id: 'bkp16-cash1', userId: 'bkp16-u1', balanceInPaise: 15000, updatedAt: '2026-01-01T00:00:00.000Z' });
+    db.creditCards.push({
+      id: 'bkp16-cc1',
+      userId: 'bkp16-u1',
+      cardName: 'Regalia',
+      bankName: 'HDFC',
+      cardNickname: 'Primary Card',
+      lastFourDigits: '4321',
+      creditLimitInPaise: 1000000,
+      outstandingBalanceInPaise: 25000,
+      availableCreditInPaise: 975000,
+      statementDay: 15,
+      dueDay: 5,
+      billingCycle: 'monthly',
+      status: 'Active',
+      isActive: true,
+    });
+    db.transactions.push({
+      id: 'bkp16-tx1',
+      userId: 'bkp16-u1',
+      date: '2026-12-01',
+      type: 'expense',
+      mainCategory: 'Essential',
+      subCategory: 'Groceries',
+      amountInPaise: 5000,
+      paymentMethod: 'Cash',
+      description: 'Market',
+      status: 'Completed',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.budgetAllocations.push({
+      id: 'bkp16-bud1',
+      userId: 'bkp16-u1',
+      monthYear: '2026-12',
+      totalBudgetInPaise: 500000,
+      essentialBudgetInPaise: 300000,
+      funBudgetInPaise: 100000,
+      investmentBudgetInPaise: 50000,
+      emergencyBudgetInPaise: 25000,
+      savingsBudgetInPaise: 25000,
+      carryForwardEnabled: false,
+    });
+    db.investments.push({
+      id: 'bkp16-inv1',
+      userId: 'bkp16-u1',
+      name: 'Nifty 50',
+      type: 'Mutual Funds',
+      investedAmountInPaise: 100000,
+      currentValueInPaise: 112000,
+      riskLevel: 'Moderate Risk',
+      investmentDate: '2026-11-01',
+    });
+    db.fixedDeposits.push({
+      id: 'bkp16-fd1',
+      userId: 'bkp16-u1',
+      bankName: 'ICICI',
+      fdName: 'Tax Saver',
+      principalInPaise: 500000,
+      interestRate: 7.1,
+      durationMonths: 12,
+      compoundingFrequency: 'Quarterly',
+      startDate: '2026-01-01T00:00:00.000Z',
+      maturityDate: '2027-01-01T00:00:00.000Z',
+      maturityAmountInPaise: 536450,
+      interestEarnedInPaise: 36450,
+      autoRenewal: false,
+      remindersSent: [],
+      status: 'Active',
+    });
+    db.emergencyFunds.push({
+      id: 'bkp16-ef1',
+      userId: 'bkp16-u1',
+      targetAmountInPaise: 1000000,
+      currentBalanceInPaise: 300000,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.savingsGoals.push({
+      id: 'bkp16-sg1',
+      userId: 'bkp16-u1',
+      name: 'Laptop',
+      targetAmountInPaise: 120000,
+      savedAmountInPaise: 40000,
+      targetDate: '2027-06-01',
+      monthlyContributionInPaise: 10000,
+    });
+    db.notifications.push({
+      id: 'bkp16-n1',
+      userId: 'bkp16-u1',
+      title: 'Reminder',
+      message: 'Card bill due soon',
+      type: 'bill_reminder',
+      isRead: false,
+      createdAt: '2026-12-10T00:00:00.000Z',
+    });
+    db.emailLogs.push({
+      id: 'bkp16-el1',
+      userId: 'bkp16-u1',
+      to: 'b***6@example.com',
+      subject: 'Card Reminder',
+      htmlBody: '<p>Reminder</p>',
+      previewText: 'Reminder',
+      sentAt: '2026-12-10T00:00:00.000Z',
+      status: 'sent',
+      triggerType: 'cc_bill_reminder',
+    });
+    db.improvementRequests!.push({
+      id: 'bkp16-fb1',
+      requestNumber: 'FP-16',
+      userId: 'bkp16-u1',
+      userDisplayName: 'enc',
+      title: 'enc',
+      description: 'enc',
+      originalMessage: 'enc',
+      category: 'other',
+      priority: 'low',
+      affectedModule: 'Other',
+      source: 'web',
+      status: 'new',
+      adminNotes: 'enc',
+      adminResponse: 'enc',
+      supporterCount: 1,
+      supporterUserIds: ['bkp16-u1'],
+      auditTrail: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.supportConversations!.push({
+      id: 'bkp16-sc1',
+      userId: 'bkp16-u1',
+      messages: [],
+      expiresAt: '2027-12-01T00:00:00.000Z',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.emailOutbox!.push({
+      id: 'bkp16-eo1',
+      eventKey: 'evt-16',
+      recipientMasked: 'b***6@example.com',
+      subject: 'Subj',
+      provider: 'brevo',
+      status: 'sent',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.migrations!.push({
+      id: 'mig-1',
+      name: 'baseline',
+      version: 1,
+      status: 'completed',
+      executedAt: '2026-01-01T00:00:00.000Z',
+    });
+    db.moneyObligations!.push({
+      id: 'bkp24-obl1',
+      userId: 'bkp16-u1',
+      type: 'borrow',
+      counterpartyName: 'Friend',
+      amountInPaise: 50000,
+      settledAmountInPaise: 0,
+      outstandingAmountInPaise: 50000,
+      date: '2026-12-01',
+      description: 'Borrow test',
+      status: 'Pending',
+      reminderEnabled: true,
+      reminderDaysBefore: 3,
+      settlements: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.adminAuditLogs!.push({
+      id: 'bkp24-aud1',
+      actorId: 'bkp16-u1',
+      actorEmailMasked: 'b***6@example.com',
+      action: 'test_audit',
+      targetType: 'system',
+      status: 'success',
+      summary: 'audit snapshot test',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.broadcastCampaigns!.push({
+      id: 'bkp24-camp1',
+      subject: 'Update',
+      bodyText: 'Body text here',
+      bodyHtml: '<p>Body</p>',
+      audienceGroup: 'all_verified',
+      createdByAdminId: 'bkp16-u1',
+      createdByEmailMasked: 'b***6@example.com',
+      kind: 'broadcast',
+      status: 'completed',
+      counts: { total: 0, queued: 0, sent: 0, delivered: 0, failed: 0 },
+      deliveries: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.releaseDrafts!.push({
+      id: 'bkp24-rd1',
+      platform: 'android',
+      version: '3.2.0',
+      releaseKey: 'android:3.2.0',
+      releaseDate: '2026-12-20',
+      releaseNotes: ['Note'],
+      updateInstructions: 'Update',
+      subject: 'Subj',
+      bodyText: 'Body',
+      bodyHtml: '<p>Body</p>',
+      status: 'pending_approval',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.adminDeletionQuotas!.push({
+      id: 'bkp24-dq1',
+      dateKey: '2026-12-01',
+      deletedCount: 1,
+      targetUserId: 'deleted-1',
+      adminId: 'bkp16-u1',
+      status: 'completed',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.refreshTokens!.push({
+      id: 'bkp24-rt1',
+      userId: 'bkp16-u1',
+      tokenHash: 'hash',
+      expiresAt: '2027-01-01T00:00:00.000Z',
+      revoked: false,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    db.emailVerifications!.push({
+      id: 'bkp24-ev1',
+      email: 'bkp16@example.com',
+      name: 'Backup User',
+      passwordHash: 'hash',
+      otpHash: 'otphash',
+      purpose: 'verify',
+      expiresAt: Date.now() + 60000,
+      attempts: 0,
+      verified: true,
+      lastSentAt: Date.now(),
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+
+    const fullRes = await createEncryptedBackup({ backupDir: tmpBackupDir, label: 'all16' });
+    const fullVerified = verifyBackupIntegrity(fullRes.filePath);
+    assert.equal(fullVerified.valid, true);
+    assert.equal(REQUIRED_BACKUP_COLLECTION_KEYS.length, 24);
+    for (const k of REQUIRED_BACKUP_COLLECTION_KEYS) {
+      const expected = k === 'auditBudgetSnapshots' ? 0 : 1;
+      assert.equal(fullVerified.collectionCounts[k], expected, `Expected count ${expected} for ${k}`);
+    }
+
+    let restoredCols16: BackupCollectionsDump | null = null;
+    const fullRestored = await restoreBackupToIsolatedTarget(fullRes.filePath, {
+      databaseName: 'finpulse_restore_test_all16',
+      sourceDatabaseName: fullRes.artifact.databaseName,
+      existingDatabaseNames: ['finpulse', 'finpulse_restore_existing'],
+      isTargetEmpty: () => restoredCols16 === null,
+      applyCollections: (cols) => {
+        restoredCols16 = cols;
+      },
+    });
+    assert.equal(fullRestored.valid, true);
+    assert.equal(fullRestored.countsMatch, true);
+    assert.ok(fullRestored.restoredCounts);
+    assert.deepEqual(computeCollectionCounts(restoredCols16!), fullVerified.collectionCounts);
+    assert.deepEqual(fullRestored.restoredCounts, fullVerified.collectionCounts);
+
+    // 2. Empty collections backup & restore succeeds across all 16 collections
+    resetMemoryDbForTest();
+    const emptyRes = await createEncryptedBackup({ backupDir: tmpBackupDir, label: 'empty16' });
+    const emptyVerified = verifyBackupIntegrity(emptyRes.filePath);
+    assert.equal(emptyVerified.valid, true);
+    let restoredEmpty: BackupCollectionsDump | null = null;
+    const emptyRestored = await restoreBackupToIsolatedTarget(emptyRes.filePath, {
+      databaseName: 'finpulse_restore_test_empty16',
+      isTargetEmpty: () => restoredEmpty === null,
+      applyCollections: (cols) => {
+        restoredEmpty = cols;
+      },
+    });
+    assert.equal(emptyRestored.countsMatch, true);
+    for (const k of REQUIRED_BACKUP_COLLECTION_KEYS) {
+      assert.equal(emptyRestored.restoredCounts![k], 0);
+    }
+
+    // 3. Corrupted ciphertext fails loudly
+    const corruptedPath = path.join(tmpBackupDir, 'corrupted-cipher.bak.enc.json');
+    const fullArtifact = JSON.parse(fs.readFileSync(fullRes.filePath, 'utf8'));
+    const parts = fullArtifact.encryptedPayload.split(':');
+    parts[5] = (parts[5][0] === 'A' ? 'B' : 'A') + parts[5].slice(1);
+    const badCipherArt = { ...fullArtifact, encryptedPayload: parts.join(':') };
+    // Even if sha256Ciphertext were recomputed over corrupted ciphertext, AES-256-GCM auth tag fails!
+    badCipherArt.sha256Ciphertext = makeSha256(badCipherArt.encryptedPayload);
+    fs.writeFileSync(corruptedPath, JSON.stringify(badCipherArt), 'utf8');
+    assert.throws(() => verifyBackupIntegrity(corruptedPath), /Authenticated decryption failed|AUTH_FAILED/i);
+
+    // 4. Incorrect encryption key fails loudly
+    process.env.BACKUP_ENCRYPTION_KEY = wrongKey;
+    assert.throws(() => verifyBackupIntegrity(fullRes.filePath), /Authenticated decryption failed|AUTH_FAILED/i);
+    process.env.BACKUP_ENCRYPTION_KEY = key1;
+
+    // 5. Missing collection rejected cleanly
+    const partialCols: any = { ...restoredCols16! };
+    delete partialCols.migrations;
+    const partialPlain = JSON.stringify(partialCols);
+    const missingEnc = encryptSensitiveString(partialPlain, {
+      scope: 'backup',
+      aad: fullArtifact.aadContext,
+    });
+    const missingCounts = { ...fullArtifact.collectionCounts };
+    delete missingCounts.migrations;
+    const missingPath = path.join(tmpBackupDir, 'missing-col.bak.enc.json');
+    fs.writeFileSync(
+      missingPath,
+      JSON.stringify({
+        ...fullArtifact,
+        collectionCounts: missingCounts,
+        sha256Plaintext: makeSha256(partialPlain),
+        sha256Ciphertext: makeSha256(missingEnc),
+        encryptedPayload: missingEnc,
+      }),
+      'utf8'
+    );
+    assert.throws(() => verifyBackupIntegrity(missingPath), /missing collection/i);
+
+    // 6. Collection count mismatch rejected cleanly
+    const fullPlain = JSON.stringify(restoredCols16!);
+    const validEnc = encryptSensitiveString(fullPlain, {
+      scope: 'backup',
+      aad: fullArtifact.aadContext,
+    });
+    const mismatchPath = path.join(tmpBackupDir, 'mismatch-count.bak.enc.json');
+    fs.writeFileSync(
+      mismatchPath,
+      JSON.stringify({
+        ...fullArtifact,
+        collectionCounts: { ...fullArtifact.collectionCounts, transactions: 999 },
+        sha256Plaintext: makeSha256(fullPlain),
+        sha256Ciphertext: makeSha256(validEnc),
+        encryptedPayload: validEnc,
+      }),
+      'utf8'
+    );
+    assert.throws(() => verifyBackupIntegrity(mismatchPath), /count mismatch/i);
+
+    // 7. Existing isolated database & non-empty target & same-DB protection
+    await assert.rejects(
+      () =>
+        restoreBackupToIsolatedTarget(fullRes.filePath, {
+          databaseName: 'finpulse_restore_existing',
+          existingDatabaseNames: ['finpulse', 'finpulse_restore_existing'],
+          applyCollections: () => {},
+        }),
+      /already exists/i
+    );
+    let existingIsolatedSentinel = 'keep-untouched';
+    await assert.rejects(
+      () =>
+        restoreBackupToIsolatedTarget(fullRes.filePath, {
+          databaseName: 'finpulse_restore_nonempty',
+          isTargetEmpty: () => false,
+          applyCollections: () => {
+            existingIsolatedSentinel = 'OVERWRITTEN';
+          },
+        }),
+      /already contains data/i
+    );
+    assert.equal(existingIsolatedSentinel, 'keep-untouched');
+    await assert.rejects(
+      () =>
+        restoreBackupToIsolatedTarget(fullRes.filePath, {
+          databaseName: 'finpulse_restore_same',
+          sourceDatabaseName: 'finpulse_restore_same',
+          applyCollections: () => {},
+        }),
+      /cannot match source database/i
+    );
   } finally {
     fs.rmSync(tmpBackupDir, { recursive: true, force: true });
     restoreEnv();

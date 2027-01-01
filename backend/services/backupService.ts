@@ -3,18 +3,26 @@ import fs from 'fs';
 import path from 'path';
 import mongoose from 'mongoose';
 import {
+  AdminAuditLogModel,
+  AdminDeletionQuotaModel,
+  AuditBudgetSnapshotModel,
   BankAccountModel,
+  BroadcastCampaignModel,
   BudgetAllocationModel,
   CashWalletModel,
   CreditCardModel,
   EmailLogModel,
   EmailOutboxModel,
+  EmailVerificationModel,
   EmergencyFundModel,
   FixedDepositModel,
   ImprovementRequestModel,
   InvestmentModel,
   MigrationModel,
+  MoneyObligationModel,
   NotificationModel,
+  RefreshTokenModel,
+  ReleaseDraftModel,
   SavingsGoalModel,
   SupportConversationModel,
   TransactionModel,
@@ -37,6 +45,52 @@ export const BACKUP_FORMAT_VERSION = 1;
 export const DEFAULT_BACKUP_RETENTION_DAYS = 30;
 const MIN_BACKUPS_TO_RETAIN = 3;
 
+export const LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS = [
+  'users',
+  'bankAccounts',
+  'cashWallets',
+  'creditCards',
+  'transactions',
+  'budgetAllocations',
+  'investments',
+  'fixedDeposits',
+  'emergencyFunds',
+  'savingsGoals',
+  'notifications',
+  'emailLogs',
+  'improvementRequests',
+  'supportConversations',
+  'emailOutbox',
+  'migrations',
+] as const;
+
+export const REQUIRED_BACKUP_COLLECTION_KEYS = [
+  'users',
+  'bankAccounts',
+  'cashWallets',
+  'creditCards',
+  'transactions',
+  'budgetAllocations',
+  'investments',
+  'fixedDeposits',
+  'emergencyFunds',
+  'savingsGoals',
+  'notifications',
+  'emailLogs',
+  'improvementRequests',
+  'supportConversations',
+  'emailOutbox',
+  'migrations',
+  'moneyObligations',
+  'adminAuditLogs',
+  'auditBudgetSnapshots',
+  'broadcastCampaigns',
+  'releaseDrafts',
+  'adminDeletionQuotas',
+  'refreshTokens',
+  'emailVerifications',
+] as const;
+
 export interface BackupCollectionsDump {
   users: any[];
   bankAccounts: any[];
@@ -54,6 +108,14 @@ export interface BackupCollectionsDump {
   supportConversations: any[];
   emailOutbox: any[];
   migrations: any[];
+  moneyObligations: any[];
+  adminAuditLogs: any[];
+  auditBudgetSnapshots: any[];
+  broadcastCampaigns: any[];
+  releaseDrafts: any[];
+  adminDeletionQuotas: any[];
+  refreshTokens: any[];
+  emailVerifications: any[];
 }
 
 export interface EncryptedBackupArtifact {
@@ -79,11 +141,17 @@ export interface BackupVerificationResult {
   sha256Plaintext: string;
   sha256Ciphertext: string;
   collectionCounts: Record<keyof BackupCollectionsDump, number>;
+  restoredCounts?: Record<keyof BackupCollectionsDump, number>;
+  countsMatch?: boolean;
   decryptedCollections?: BackupCollectionsDump;
 }
 
 export interface IsolatedRestoreSink {
   databaseName: string;
+  sourceDatabaseName?: string;
+  existingDatabaseNames?: string[];
+  expectedCollectionKeys?: readonly (keyof BackupCollectionsDump)[];
+  isTargetEmpty?: () => Promise<boolean> | boolean;
   applyCollections: (collections: BackupCollectionsDump) => Promise<void> | void;
 }
 
@@ -165,6 +233,14 @@ export async function exportCollectionsReadOnly(): Promise<{
       supportConversations,
       emailOutbox,
       migrations,
+      moneyObligations,
+      adminAuditLogs,
+      auditBudgetSnapshots,
+      broadcastCampaigns,
+      releaseDrafts,
+      adminDeletionQuotas,
+      refreshTokens,
+      emailVerifications,
     ] = await Promise.all([
       UserModel.find({}).lean(),
       BankAccountModel.find({}).lean(),
@@ -182,6 +258,14 @@ export async function exportCollectionsReadOnly(): Promise<{
       SupportConversationModel.find({}).lean(),
       EmailOutboxModel.find({}).lean(),
       MigrationModel.find({}).lean(),
+      MoneyObligationModel.find({}).lean(),
+      AdminAuditLogModel.find({}).lean(),
+      AuditBudgetSnapshotModel.find({}).lean(),
+      BroadcastCampaignModel.find({}).lean(),
+      ReleaseDraftModel.find({}).lean(),
+      AdminDeletionQuotaModel.find({}).lean(),
+      RefreshTokenModel.find({}).lean(),
+      EmailVerificationModel.find({}).lean(),
     ]);
 
     return {
@@ -204,6 +288,14 @@ export async function exportCollectionsReadOnly(): Promise<{
         supportConversations: supportConversations.map(stripMongoInternalFields),
         emailOutbox: emailOutbox.map(stripMongoInternalFields),
         migrations: migrations.map(stripMongoInternalFields),
+        moneyObligations: moneyObligations.map(stripMongoInternalFields),
+        adminAuditLogs: adminAuditLogs.map(stripMongoInternalFields),
+        auditBudgetSnapshots: auditBudgetSnapshots.map(stripMongoInternalFields),
+        broadcastCampaigns: broadcastCampaigns.map(stripMongoInternalFields),
+        releaseDrafts: releaseDrafts.map(stripMongoInternalFields),
+        adminDeletionQuotas: adminDeletionQuotas.map(stripMongoInternalFields),
+        refreshTokens: refreshTokens.map(stripMongoInternalFields),
+        emailVerifications: emailVerifications.map(stripMongoInternalFields),
       },
     };
   }
@@ -230,32 +322,28 @@ export async function exportCollectionsReadOnly(): Promise<{
         supportConversations: db.supportConversations || [],
         emailOutbox: db.emailOutbox || [],
         migrations: db.migrations || [],
+        moneyObligations: db.moneyObligations || [],
+        adminAuditLogs: db.adminAuditLogs || [],
+        auditBudgetSnapshots: [],
+        broadcastCampaigns: db.broadcastCampaigns || [],
+        releaseDrafts: db.releaseDrafts || [],
+        adminDeletionQuotas: db.adminDeletionQuotas || [],
+        refreshTokens: db.refreshTokens || [],
+        emailVerifications: db.emailVerifications || [],
       })
     ),
   };
 }
 
-function computeCollectionCounts(
+export function computeCollectionCounts(
   cols: BackupCollectionsDump
 ): Record<keyof BackupCollectionsDump, number> {
-  return {
-    users: cols.users.length,
-    bankAccounts: cols.bankAccounts.length,
-    cashWallets: cols.cashWallets.length,
-    creditCards: cols.creditCards.length,
-    transactions: cols.transactions.length,
-    budgetAllocations: cols.budgetAllocations.length,
-    investments: cols.investments.length,
-    fixedDeposits: cols.fixedDeposits.length,
-    emergencyFunds: cols.emergencyFunds.length,
-    savingsGoals: cols.savingsGoals.length,
-    notifications: cols.notifications.length,
-    emailLogs: cols.emailLogs.length,
-    improvementRequests: cols.improvementRequests.length,
-    supportConversations: cols.supportConversations.length,
-    emailOutbox: cols.emailOutbox.length,
-    migrations: cols.migrations.length,
-  };
+  const counts = {} as Record<keyof BackupCollectionsDump, number>;
+  for (const key of REQUIRED_BACKUP_COLLECTION_KEYS) {
+    const list = (cols as unknown as Record<string, unknown>)[key];
+    counts[key] = Array.isArray(list) ? list.length : 0;
+  }
+  return counts;
 }
 
 function appendBackupManifest(backupDir: string, entry: BackupManifestEntry) {
@@ -359,7 +447,10 @@ export async function createEncryptedBackup(options?: {
  */
 export function verifyBackupIntegrity(
   backupFilePath: string,
-  options: { includeCollections?: boolean } = {}
+  options: {
+    includeCollections?: boolean;
+    expectedCollectionKeys?: readonly (keyof BackupCollectionsDump)[];
+  } = {}
 ): BackupVerificationResult {
   if (!fs.existsSync(backupFilePath)) {
     throw new Error(`Backup file not found: ${backupFilePath}`);
@@ -397,10 +488,20 @@ export function verifyBackupIntegrity(
   }
 
   const collections = JSON.parse(plaintext) as BackupCollectionsDump;
-  const requiredKeys = Object.keys(artifact.collectionCounts) as Array<keyof BackupCollectionsDump>;
-  for (const key of requiredKeys) {
-    if (!Array.isArray(collections[key])) {
-      throw new Error(`Backup verification failed: collection "${key}" is not an array.`);
+  if (!artifact.collectionCounts || typeof artifact.collectionCounts !== 'object') {
+    throw new Error('Malformed encrypted backup: missing collectionCounts metadata.');
+  }
+  const expectedKeys =
+    options.expectedCollectionKeys && options.expectedCollectionKeys.length > 0
+      ? options.expectedCollectionKeys
+      : REQUIRED_BACKUP_COLLECTION_KEYS;
+
+  for (const key of expectedKeys) {
+    if (!(key in artifact.collectionCounts)) {
+      throw new Error(`Backup verification failed: missing collection count for "${key}".`);
+    }
+    if (!(key in collections) || !Array.isArray(collections[key])) {
+      throw new Error(`Backup verification failed: collection "${key}" is missing or not an array.`);
     }
     if (collections[key].length !== artifact.collectionCounts[key]) {
       throw new Error(
@@ -439,11 +540,52 @@ export async function restoreBackupToIsolatedTarget(
       `Safety block: restore target "${dbName}" must be an explicitly isolated database name (e.g. finpulse_restore_test_*). Production auto-restore is forbidden.`
     );
   }
+  if (sink.sourceDatabaseName && dbName.toLowerCase() === sink.sourceDatabaseName.trim().toLowerCase()) {
+    throw new Error(
+      `Safety block: restore target "${dbName}" cannot match source database "${sink.sourceDatabaseName}".`
+    );
+  }
+  if (
+    Array.isArray(sink.existingDatabaseNames) &&
+    sink.existingDatabaseNames.some((n) => n.trim().toLowerCase() === dbName.toLowerCase())
+  ) {
+    throw new Error(
+      `Safety block: isolated database "${dbName}" already exists; choose a fresh empty isolated database name.`
+    );
+  }
+  if (sink.isTargetEmpty) {
+    const empty = await sink.isTargetEmpty();
+    if (!empty) {
+      throw new Error(
+        `Safety block: isolated restore target "${dbName}" already contains data; refusing to overwrite existing isolated records.`
+      );
+    }
+  }
 
-  const verified = verifyBackupIntegrity(backupFilePath, { includeCollections: true });
-  await sink.applyCollections(verified.decryptedCollections!);
+  const expectedKeys =
+    sink.expectedCollectionKeys && sink.expectedCollectionKeys.length > 0
+      ? sink.expectedCollectionKeys
+      : REQUIRED_BACKUP_COLLECTION_KEYS;
+
+  const verified = verifyBackupIntegrity(backupFilePath, {
+    includeCollections: true,
+    expectedCollectionKeys: expectedKeys,
+  });
+  const cols = verified.decryptedCollections!;
+  const restoredCounts = computeCollectionCounts(cols);
+  for (const key of expectedKeys) {
+    if (restoredCounts[key] !== verified.collectionCounts[key]) {
+      throw new Error(
+        `Isolated restore count mismatch for "${key}": expected ${verified.collectionCounts[key]}, got ${restoredCounts[key]}.`
+      );
+    }
+  }
+
+  await sink.applyCollections(cols);
   return {
     ...verified,
+    restoredCounts,
+    countsMatch: true,
     decryptedCollections: undefined,
   };
 }
