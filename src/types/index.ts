@@ -10,7 +10,13 @@ export type TransactionType =
   | 'emergency_deposit'
   | 'emergency_withdrawal'
   | 'savings_deposit'
-  | 'fd_withdrawal';
+  | 'fd_withdrawal'
+  | 'borrowing_inflow'
+  | 'loan_repayment'
+  | 'lending_outflow'
+  | 'loan_recovery'
+  | 'deposit_paid'
+  | 'deposit_refund';
 
 export type MainCategory =
   | 'Essential'
@@ -20,6 +26,7 @@ export type MainCategory =
   | 'Savings'
   | 'Transfer'
   | 'Liability Settlement'
+  | 'Money Owed & Deposits'
   | 'Other';
 
 export type PaymentMethodType = 'Cash' | 'Bank Account' | 'Credit Card' | 'UPI';
@@ -35,6 +42,7 @@ export interface IUser {
   monthlyBudgetInPaise: number;
   reminderDayOfMonth: number;
   emailNotificationsEnabled: boolean;
+  accountStatus?: 'active' | 'locked' | 'suspended' | 'deleted';
   createdAt: string;
 }
 
@@ -552,4 +560,144 @@ export interface IAnalyticsOverview {
     totalCashPaise: number;
     totalLiquidPaise: number;
   };
+}
+
+export type MoneyObligationType = 'borrow' | 'lend' | 'refundable_deposit';
+export type MoneyObligationStatus = 'Pending' | 'Partially settled' | 'Fully settled' | 'Overdue';
+
+export interface IObligationSettlement {
+  id: string;
+  amountInPaise: number;
+  date: string;
+  notes?: string;
+  paymentMethod?: 'Cash' | 'Bank Account' | 'None';
+  accountId?: string;
+  transactionId?: string;
+  idempotencyKey?: string;
+  isOverpayment?: boolean;
+  createdAt: string;
+}
+
+export interface IMoneyObligation {
+  id: string;
+  userId: string;
+  type: MoneyObligationType;
+  counterpartyName: string;
+  amountInPaise: number;
+  settledAmountInPaise: number;
+  outstandingAmountInPaise: number;
+  date: string;
+  dueDate?: string;
+  description: string;
+  notes?: string;
+  status: MoneyObligationStatus;
+  reminderEnabled: boolean;
+  reminderDaysBefore?: number;
+  paymentMethod?: 'Cash' | 'Bank Account' | 'None';
+  accountId?: string;
+  linkedTransactionId?: string;
+  settlements: IObligationSettlement[];
+  idempotencyKey?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IMoneyObligationSummary {
+  totalBorrowedInPaise: number;
+  totalLentInPaise: number;
+  totalDepositsPaidInPaise: number;
+  totalDepositsReturnedInPaise: number;
+  outstandingBorrowedInPaise: number;
+  outstandingLentInPaise: number;
+  outstandingDepositsInPaise: number;
+  counts: {
+    pending: number;
+    partiallySettled: number;
+    fullySettled: number;
+    overdue: number;
+  };
+}
+
+export interface AdminOverviewStats {
+  totalUsers: number;
+  publicUsers: number;
+  adminUsers: number;
+  verifiedUsers: number;
+  unverifiedUsers: number;
+  lockedOrSuspendedUsers: number;
+  deletedUsers: number;
+  dailyDeletionUsed: boolean;
+  dailyDeletionDateKey: string;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  isVerified: boolean;
+  accountStatus: string;
+  createdAt: string;
+}
+
+export type BroadcastAudienceGroup =
+  | 'all_verified'
+  | 'verified_notifications_enabled'
+  | 'non_admin_verified'
+  | 'admins_only';
+
+export type BroadcastDeliveryStatus = 'queued' | 'sent' | 'delivered' | 'failed';
+
+export interface IBroadcastRecipientDelivery {
+  userId: string;
+  email: string;
+  emailMasked: string;
+  name: string;
+  status: BroadcastDeliveryStatus;
+  messageId?: string;
+  error?: string;
+  retryCount: number;
+  updatedAt: string;
+}
+
+export interface IBroadcastEmailCampaign {
+  id: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string;
+  audienceGroup: BroadcastAudienceGroup;
+  createdByAdminId: string;
+  createdByEmailMasked: string;
+  kind: 'broadcast' | 'release_announcement';
+  releaseDraftId?: string;
+  status: 'queued' | 'sending' | 'completed' | 'partial_failure' | 'failed';
+  counts: {
+    total: number;
+    queued: number;
+    sent: number;
+    delivered: number;
+    failed: number;
+  };
+  deliveries: IBroadcastRecipientDelivery[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IReleaseAnnouncementDraft {
+  id: string;
+  platform: 'android' | 'web';
+  version: string;
+  releaseKey: string;
+  releaseDate: string;
+  releaseNotes: string[];
+  updateInstructions: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string;
+  status: 'pending_approval' | 'approved_and_sent' | 'rejected';
+  campaignId?: string;
+  approvedByAdminId?: string;
+  approvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
 }

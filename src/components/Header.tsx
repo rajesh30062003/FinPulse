@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Menu, Plus, Bell, Mail, ShieldAlert, Sun, Moon, User, CheckCircle2, Smartphone, Sparkles, LifeBuoy } from 'lucide-react';
+import { Menu, Plus, Bell, Mail, ShieldAlert, Sun, Moon, User, CheckCircle2, Smartphone, Sparkles, LifeBuoy, WifiOff, RefreshCw } from 'lucide-react';
 import { useFinancial } from '../context/FinancialContext';
 import { useAuth } from '../context/AuthContext';
 import { BrandMark } from './BrandMark';
@@ -15,7 +15,8 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
     setEditingTransaction,
     unreadNotificationsCount,
     setIsAuthModalOpen,
-    setActiveTab
+    setActiveTab,
+    syncStatus,
   } = useFinancial();
 
   const { user } = useAuth();
@@ -58,6 +59,8 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
       releases: 'Android App & Version History',
       'ai-assistant': 'FinPulse AI Advisor & Chat',
       support: 'FinPulse AI Help & Support',
+      'money-owed': 'Money Owed & Refundable Deposits',
+      'admin-panel': 'Admin Control, Users & Broadcast Email',
       'admin-feedback': 'Admin: User Feedback & Improvements'
     };
     return labels[id] || 'Dashboard';
@@ -84,6 +87,17 @@ export const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
           <span className="text-sm font-semibold text-slate-700 dark:text-slate-200 truncate">
             {getTabLabel(activeTab)}
           </span>
+          {syncStatus.isOffline ? (
+            <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <WifiOff className="w-3 h-3" />
+              <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline'}</span>
+            </span>
+          ) : syncStatus.pendingCount > 0 || syncStatus.isSyncing ? (
+            <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+              <RefreshCw className={`w-3 h-3 ${syncStatus.isSyncing ? 'animate-spin' : ''}`} />
+              <span>{syncStatus.isSyncing ? 'Syncing' : `Pending (${syncStatus.pendingCount})`}</span>
+            </span>
+          ) : null}
         </div>
       </div>
 

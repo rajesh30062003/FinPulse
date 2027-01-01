@@ -1495,7 +1495,7 @@ test('Auth -> Loading -> Dashboard -> Month Switch -> Refresh -> Logout -> Re-lo
     );
     assert.equal(reactErrors.length, 0, `Unexpected React errors on month switch: ${reactErrors.map(String).join('; ')}`);
 
-    // 4. Simulated page refresh while authenticated (SessionLoader -> authenticated -> DashboardView)
+    // 4. Simulated page refresh while authenticated (valid offline-first local session opens Dashboard immediately without waiting for Render; background refresh still completes cleanly)
     await act(async () => {
       activeRoot = null;
       root1.unmount();
@@ -1510,11 +1510,15 @@ test('Auth -> Loading -> Dashboard -> Month Switch -> Refresh -> Logout -> Re-lo
     const root2 = mountApp();
     await act(async () => {
       root2.render(React.createElement(AppComponent));
-      await flushAsyncTurns(1);
+      await flushAsyncTurns(3);
     });
-    assert.ok(
-      activeContainer?.textContent.includes('Securing Financial Session'),
-      'Expected SessionLoader during authenticated page refresh'
+    await actWaitFor(
+      () => Boolean(activeContainer?.textContent.includes('TOTAL LIQUID AVAILABLE WEALTH')),
+      'Expected DashboardView to restore immediately from local offline session on authenticated page refresh without waiting for backend'
+    );
+    await actWaitFor(
+      () => summaryCallCount === 1,
+      'Expected background /dashboard/summary fetch during authenticated page refresh'
     );
     await act(async () => {
       authenticatedRefreshDeferred.resolve(
@@ -1525,19 +1529,12 @@ test('Auth -> Loading -> Dashboard -> Month Switch -> Refresh -> Logout -> Re-lo
           user: TEST_USER,
         })
       );
-      await flushAsyncTurns(2);
-    });
-    await actWaitFor(
-      () => summaryCallCount === 1,
-      'Expected /dashboard/summary fetch after authenticated page refresh'
-    );
-    await act(async () => {
       refreshedSummaryDeferred.resolve(makeJsonRes(200, buildSummary(activeMonthYear, 630000)));
       await flushAsyncTurns(2);
     });
     await actWaitFor(
       () => Boolean(activeContainer?.textContent.includes('TOTAL LIQUID AVAILABLE WEALTH')),
-      'Expected DashboardView after authenticated page refresh'
+      'Expected DashboardView after background revalidation completes'
     );
     assert.equal(reactErrors.length, 0, `Unexpected React errors on authenticated refresh: ${reactErrors.map(String).join('; ')}`);
 

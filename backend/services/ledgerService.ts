@@ -142,6 +142,30 @@ export class LedgerService {
           if (cash) cash.balanceInPaise -= amountInPaise;
         }
         break;
+
+      case 'borrowing_inflow':
+      case 'loan_recovery':
+      case 'deposit_refund':
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === destinationAccountId);
+          if (bank) bank.balanceInPaise -= amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          const cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (cash) cash.balanceInPaise -= amountInPaise;
+        }
+        break;
+
+      case 'loan_repayment':
+      case 'lending_outflow':
+      case 'deposit_paid':
+        if (sourceAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
+          if (bank) bank.balanceInPaise += amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          const cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (cash) cash.balanceInPaise += amountInPaise;
+        }
+        break;
     }
   }
 
@@ -323,6 +347,37 @@ export class LedgerService {
           cash.updatedAt = new Date().toISOString();
         } else {
           throw new Error('Destination bank account or Cash wallet required for FD withdrawal');
+        }
+        break;
+
+      case 'borrowing_inflow':
+      case 'loan_recovery':
+      case 'deposit_refund':
+        if (destinationAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === destinationAccountId);
+          if (!bank) throw new Error('Destination bank account not found');
+          bank.balanceInPaise += amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          let cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (!cash) {
+            cash = { id: generateSecureId('cash'), userId: tx.userId, balanceInPaise: 0, updatedAt: new Date().toISOString() };
+            db.cashWallets.push(cash);
+          }
+          cash.balanceInPaise += amountInPaise;
+          cash.updatedAt = new Date().toISOString();
+        }
+        break;
+
+      case 'loan_repayment':
+      case 'lending_outflow':
+      case 'deposit_paid':
+        if (sourceAccountId) {
+          const bank = db.bankAccounts.find(b => b.id === sourceAccountId);
+          if (!bank) throw new Error('Source bank account not found');
+          bank.balanceInPaise -= amountInPaise;
+        } else if (paymentMethod === 'Cash') {
+          const cash = db.cashWallets.find(w => isOwner(w.userId, tx.userId));
+          if (cash) cash.balanceInPaise -= amountInPaise;
         }
         break;
     }

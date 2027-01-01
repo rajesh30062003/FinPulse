@@ -395,3 +395,29 @@ export interface UpdateProfilePayload {
   reminderDayOfMonth?: number;
   emailNotificationsEnabled?: boolean;
 }
+
+export interface CreateObligationPayload {
+  type: 'borrow' | 'lend' | 'refundable_deposit';
+  counterpartyName: string;
+  amountInPaise: number;
+  date?: string;
+  dueDate?: string;
+  description: string;
+  notes?: string;
+  reminderEnabled?: boolean;
+  reminderDaysBefore?: number;
+  paymentMethod?: 'Cash' | 'Bank Account' | 'None';
+  accountId?: string;
+  idempotencyKey?: string;
+}
+
+export interface SettleObligationPayload {
+  amountInPaise: number;
+  date?: string;
+  notes?: string;
+  paymentMethod?: 'Cash' | 'Bank Account' | 'None';
+  accountId?: string;
+  idempotencyKey?: string;
+  allowOverpayment?: boolean;
+  expectedUpdatedAt?: string;
+}

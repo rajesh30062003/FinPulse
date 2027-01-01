@@ -23,15 +23,31 @@ import { BrandMark } from './BrandMark';
 import { ReleaseCenterSection } from './ReleaseCenterSection';
 
 export const AuthView: React.FC = () => {
-  const { login, register, verifyEmail, resendOtp, forgotPassword, resetPassword } = useAuth();
+  const {
+    login,
+    register,
+    verifyEmail,
+    resendOtp,
+    requestInactivityOtp,
+    verifyInactivityReauth,
+    logout,
+    forgotPassword,
+    resetPassword,
+    authStatus,
+    sessionError,
+    reauthEmail,
+  } = useAuth();
 
-  const [tab, setTab] = useState<'login' | 'register' | 'verify' | 'forgot' | 'reset'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'verify' | 'forgot' | 'reset' | 'reauth'>(
+    authStatus === 'inactivity_otp_required' ? 'reauth' : 'login'
+  );
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(reauthEmail || '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [otp, setOtp] = useState('');
+  const [reauthOtpSent, setReauthOtpSent] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [otpCooldown, setOtpCooldown] = useState(0);
@@ -40,6 +56,13 @@ export const AuthView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (authStatus === 'inactivity_otp_required') {
+      setTab('reauth');
+      if (reauthEmail) setEmail(reauthEmail);
+    }
+  }, [authStatus, reauthEmail]);
 
   useEffect(() => {
     if (otpCooldown <= 0 && otpExpiresIn <= 0) return;
@@ -229,6 +252,47 @@ export const AuthView: React.FC = () => {
       setTab('login');
     } catch (err: any) {
       setError(err.message || 'Password reset failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestInactivityOtp = async () => {
+    if (loading) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      setLoading(true);
+      const res = await requestInactivityOtp(email, password);
+      setReauthOtpSent(true);
+      setOtp('');
+      setOtpCooldown(res.cooldownSeconds ?? 60);
+      setOtpExpiresIn(res.expiresInSeconds ?? 600);
+      setSuccess(res.message || 'Verification code sent to your email.');
+    } catch (err: any) {
+      if (err?.data?.retryAfterSeconds > 0) {
+        setOtpCooldown(Number(err.data.retryAfterSeconds));
+        setReauthOtpSent(true);
+      }
+      setError(err.message || 'Unable to verify password and send email code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyInactivityReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reauthOtpSent && !otp.trim()) {
+      await handleRequestInactivityOtp();
+      return;
+    }
+    setError(null);
+    setSuccess(null);
+    try {
+      setLoading(true);
+      await verifyInactivityReauth(email, password, otp);
+    } catch (err: any) {
+      setError(err.message || 'Session re-verification failed.');
     } finally {
       setLoading(false);
     }
@@ -444,13 +508,13 @@ export const AuthView: React.FC = () => {
 
             <div className="p-6 space-y-4">
               {/* Error Banner */}
-              {error && (
-                <div className="p-3.5 rounded-xl bg-red-950/70 border border-red-800/80 text-red-300 text-xs space-y-2">
+              {(error || sessionError) && (
+                <div role="alert" className="p-3.5 rounded-xl bg-red-950/70 border border-red-800/80 text-red-300 text-xs space-y-2">
                   <div className="flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
-                    <span className="font-medium leading-relaxed">{error}</span>
+                    <span className="font-medium leading-relaxed">{error || sessionError}</span>
                   </div>
-                  {(error.includes('HTML') || error.includes('Render') || error.includes('Vercel') || error.includes('Cannot connect')) && (
+                  {((error || sessionError || '').includes('HTML') || (error || sessionError || '').includes('Render') || (error || sessionError || '').includes('Vercel') || (error || sessionError || '').includes('Cannot connect')) && (
                     <div className="pt-2 border-t border-red-800/40">
                       <button
                         type="button"
@@ -858,6 +922,101 @@ export const AuthView: React.FC = () => {
                           <span>Save New Password &amp; Sign In</span>
                         </>
                       )}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* ---------------- 6. INACTIVITY >48H RE-VERIFICATION FORM ---------------- */}
+              {tab === 'reauth' && (
+                <form onSubmit={handleVerifyInactivityReauth} className="space-y-4">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-bold text-white">Authentication required</h3>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Your session has been inactive for more than 48 hours. Confirm your password and enter a 6-digit email verification code to continue.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Account Email Address
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={e => setEmail(e.target.value)}
+                      placeholder="rajesh@example.com"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-white placeholder-slate-500 text-xs focus:outline-hidden focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Password
+                    </label>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-white placeholder-slate-500 text-xs focus:outline-hidden focus:border-blue-500"
+                    />
+                  </div>
+
+                  {reauthOtpSent && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1">
+                        6-Digit Email Verification Code
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={otp}
+                        onChange={e => setOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="••••••"
+                        className="w-full py-2.5 text-center text-xl font-mono tracking-widest rounded-xl bg-slate-950 border border-slate-800 text-white font-bold focus:outline-hidden focus:border-blue-500"
+                      />
+                    </div>
+                  )}
+
+                  {!reauthOtpSent ? (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handleRequestInactivityOtp()}
+                      className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    >
+                      {loading ? 'Sending Verification Code...' : 'Verify Password & Send Email OTP'}
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    >
+                      {loading ? 'Unlocking Session...' : 'Verify OTP & Unlock FinPulse'}
+                    </button>
+                  )}
+
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <button
+                      type="button"
+                      disabled={loading || otpCooldown > 0}
+                      onClick={() => void handleRequestInactivityOtp()}
+                      className="text-blue-400 hover:underline disabled:text-slate-500 disabled:no-underline cursor-pointer"
+                    >
+                      {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : 'Resend email OTP'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { void logout(); setTab('login'); setError(null); }}
+                      className="text-slate-400 hover:text-white hover:underline cursor-pointer"
+                    >
+                      Sign in manually
                     </button>
                   </div>
                 </form>

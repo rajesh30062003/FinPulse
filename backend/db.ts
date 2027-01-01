@@ -18,7 +18,13 @@ import {
   INotification,
   IEmailLog,
   IRefreshToken,
-  IEmailVerification
+  IEmailVerification,
+  IMoneyObligation,
+  IObligationSettlement,
+  MoneyObligationStatus,
+  IAdminDeletionQuotaRecord,
+  IBroadcastEmailCampaign,
+  IReleaseAnnouncementDraft,
 } from './types.js';
 import { extractCalendarDate } from './utils/dateUtils.js';
 import { addMonthsClamped } from './utils/investmentSipUtils.js';
@@ -432,6 +438,10 @@ export interface FinancialMongoTestStore {
   notifications: INotification[];
   emailVerifications?: IEmailVerification[];
   refreshTokens?: IRefreshToken[];
+  moneyObligations?: IMoneyObligation[];
+  adminDeletionQuotas?: IAdminDeletionQuotaRecord[];
+  broadcastCampaigns?: IBroadcastEmailCampaign[];
+  releaseDrafts?: IReleaseAnnouncementDraft[];
   onRead?: (collection: string) => Promise<void> | void;
   onWrite?: (collection: string) => Promise<void> | void;
 }
@@ -509,7 +519,11 @@ export function resetMemoryDbForTest() {
     supportConversations: [],
     emailOutbox: [],
     adminAuditLogs: [],
-    migrations: []
+    migrations: [],
+    moneyObligations: [],
+    adminDeletionQuotas: [],
+    broadcastCampaigns: [],
+    releaseDrafts: []
   };
 }
 
@@ -543,6 +557,10 @@ export interface DatabaseStore {
   emailOutbox?: IEmailOutboxRecord[];
   adminAuditLogs?: IAdminAuditLog[];
   migrations?: IMigrationRecord[];
+  moneyObligations?: IMoneyObligation[];
+  adminDeletionQuotas?: IAdminDeletionQuotaRecord[];
+  broadcastCampaigns?: IBroadcastEmailCampaign[];
+  releaseDrafts?: IReleaseAnnouncementDraft[];
 }
 
 let memoryDb: DatabaseStore = {
@@ -563,7 +581,11 @@ let memoryDb: DatabaseStore = {
   improvementRequests: [],
   supportConversations: [],
   emailOutbox: [],
-  adminAuditLogs: []
+  adminAuditLogs: [],
+  moneyObligations: [],
+  adminDeletionQuotas: [],
+  broadcastCampaigns: [],
+  releaseDrafts: []
 };
 
 let mongoConnected = false;
@@ -586,6 +608,9 @@ export const UserSchema = new mongoose.Schema({
   resetPasswordLastSentAt: { type: Number },
   resetPasswordAttempts: { type: Number, default: 0 },
   accountStatus: { type: String, default: 'active' },
+  deletedAt: { type: String },
+  deletedByAdminId: { type: String },
+  anonymized: { type: Boolean, default: false },
   failedLoginAttempts: { type: Number, default: 0 },
   lockUntil: { type: Number, default: null },
   currency: { type: String, default: 'INR' },
@@ -608,6 +633,8 @@ export const BankAccountSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true },
   status: { type: String, default: 'Active' },
   notes: { type: String },
+  idempotencyKey: { type: String, index: true },
+  updatedAt: { type: String },
   createdAt: { type: String, default: () => new Date().toISOString() }
 });
 
@@ -636,7 +663,9 @@ export const CreditCardSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true },
   status: { type: String, default: 'Active' },
   lastPaymentDate: { type: String },
-  lastPaymentAmountInPaise: { type: Number }
+  lastPaymentAmountInPaise: { type: Number },
+  idempotencyKey: { type: String, index: true },
+  updatedAt: { type: String }
 });
 
 export const TransactionSchema = new mongoose.Schema({
@@ -658,6 +687,7 @@ export const TransactionSchema = new mongoose.Schema({
   isDeleted: { type: Boolean, default: false },
   idempotencyKey: { type: String, index: true },
   metadata: { type: mongoose.Schema.Types.Mixed },
+  updatedAt: { type: String },
   createdAt: { type: String, default: () => new Date().toISOString() }
 });
 TransactionSchema.index({ userId: 1, date: -1 });
@@ -694,7 +724,9 @@ export const SavingsGoalSchema = new mongoose.Schema({
   savedAmountInPaise: { type: Number, default: 0 },
   targetDate: { type: String, required: true },
   monthlyContributionInPaise: { type: Number, default: 0 },
-  notes: { type: String }
+  notes: { type: String },
+  idempotencyKey: { type: String, index: true },
+  updatedAt: { type: String }
 });
 
 export const InvestmentSchema = new mongoose.Schema({
@@ -729,7 +761,8 @@ export const InvestmentSchema = new mongoose.Schema({
   lastReminderSentForPeriod: { type: String },
   snoozedUntil: { type: String },
   dismissedPeriods: [{ type: String }],
-  contributions: [{ type: mongoose.Schema.Types.Mixed }]
+  contributions: [{ type: mongoose.Schema.Types.Mixed }],
+  updatedAt: { type: String }
 });
 
 export const FixedDepositSchema = new mongoose.Schema({
@@ -764,7 +797,9 @@ export const FixedDepositSchema = new mongoose.Schema({
   netWithdrawalAmountInPaise: { type: Number },
   chargesType: { type: String },
   withdrawalProfitType: { type: String },
-  withdrawalNotes: { type: String }
+  withdrawalNotes: { type: String },
+  idempotencyKey: { type: String, index: true },
+  updatedAt: { type: String }
 });
 
 export const NotificationSchema = new mongoose.Schema({
@@ -811,8 +846,90 @@ export const EmailVerificationSchema = new mongoose.Schema({
   attempts: { type: Number, default: 0 },
   verified: { type: Boolean, default: false },
   lastSentAt: { type: Number, default: Date.now },
+  metadata: { type: mongoose.Schema.Types.Mixed },
   createdAt: { type: String, default: () => new Date().toISOString() }
 });
+
+export const AdminDeletionQuotaSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  dateKey: { type: String, required: true, unique: true, index: true },
+  deletedCount: { type: Number, default: 1 },
+  targetUserId: { type: String },
+  adminId: { type: String },
+  status: { type: String, enum: ['reserved', 'completed'], default: 'reserved' },
+  updatedAt: { type: String, default: () => new Date().toISOString() }
+}, { timestamps: true });
+
+export const BroadcastCampaignSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  subject: { type: String, required: true },
+  bodyText: { type: String, required: true },
+  bodyHtml: { type: String, required: true },
+  audienceGroup: { type: String, required: true },
+  createdByAdminId: { type: String, required: true },
+  createdByEmailMasked: { type: String, required: true },
+  kind: { type: String, default: 'broadcast' },
+  releaseDraftId: { type: String },
+  status: { type: String, default: 'queued' },
+  counts: { type: mongoose.Schema.Types.Mixed, required: true },
+  deliveries: [{ type: mongoose.Schema.Types.Mixed }],
+  createdAt: { type: String, default: () => new Date().toISOString(), index: true },
+  updatedAt: { type: String, default: () => new Date().toISOString() }
+}, { timestamps: true });
+
+export const ReleaseDraftSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  platform: { type: String, enum: ['android', 'web'], required: true },
+  version: { type: String, required: true },
+  releaseKey: { type: String, required: true, unique: true, index: true },
+  releaseDate: { type: String, required: true },
+  releaseNotes: [{ type: String }],
+  updateInstructions: { type: String, required: true },
+  subject: { type: String, required: true },
+  bodyText: { type: String, required: true },
+  bodyHtml: { type: String, required: true },
+  status: { type: String, default: 'pending_approval' },
+  campaignId: { type: String },
+  approvedByAdminId: { type: String },
+  approvedAt: { type: String },
+  createdAt: { type: String, default: () => new Date().toISOString(), index: true },
+  updatedAt: { type: String, default: () => new Date().toISOString() }
+}, { timestamps: true });
+
+export const MoneyObligationSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  userId: { type: String, required: true, index: true },
+  type: { type: String, enum: ['borrow', 'lend', 'refundable_deposit'], required: true },
+  counterpartyName: { type: String, required: true },
+  amountInPaise: { type: Number, required: true },
+  settledAmountInPaise: { type: Number, default: 0 },
+  outstandingAmountInPaise: { type: Number, required: true },
+  date: { type: String, required: true },
+  dueDate: { type: String },
+  description: { type: String, required: true },
+  notes: { type: String },
+  status: { type: String, default: 'Pending' },
+  reminderEnabled: { type: Boolean, default: true },
+  reminderDaysBefore: { type: Number, default: 3 },
+  lastReminderSentDateKey: { type: String },
+  paymentMethod: { type: String },
+  accountId: { type: String },
+  linkedTransactionId: { type: String },
+  settlements: [{ type: mongoose.Schema.Types.Mixed }],
+  idempotencyKey: { type: String, index: true },
+  isDeleted: { type: Boolean, default: false },
+  createdAt: { type: String, default: () => new Date().toISOString() },
+  updatedAt: { type: String, default: () => new Date().toISOString() }
+}, { timestamps: true });
+
+export const AdminDeletionQuotaModel =
+  mongoose.models.AdminDeletionQuota || mongoose.model('AdminDeletionQuota', AdminDeletionQuotaSchema);
+export const BroadcastCampaignModel =
+  mongoose.models.BroadcastCampaign || mongoose.model('BroadcastCampaign', BroadcastCampaignSchema);
+export const ReleaseDraftModel =
+  mongoose.models.ReleaseDraft || mongoose.model('ReleaseDraft', ReleaseDraftSchema);
+export const MoneyObligationModel =
+  mongoose.models.MoneyObligation || mongoose.model('MoneyObligation', MoneyObligationSchema);
 
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const RefreshTokenModel = mongoose.models.RefreshToken || mongoose.model('RefreshToken', RefreshTokenSchema);
@@ -1208,6 +1325,10 @@ export function getDb(): DatabaseStore {
   if (!memoryDb.supportConversations) memoryDb.supportConversations = [];
   if (!memoryDb.emailOutbox) memoryDb.emailOutbox = [];
   if (!memoryDb.adminAuditLogs) memoryDb.adminAuditLogs = [];
+  if (!memoryDb.moneyObligations) memoryDb.moneyObligations = [];
+  if (!memoryDb.adminDeletionQuotas) memoryDb.adminDeletionQuotas = [];
+  if (!memoryDb.broadcastCampaigns) memoryDb.broadcastCampaigns = [];
+  if (!memoryDb.releaseDrafts) memoryDb.releaseDrafts = [];
   return memoryDb;
 }
 
@@ -2444,7 +2565,7 @@ export type ConsumeOtpResult =
 export async function consumeEmailVerificationAtomic(params: {
   email: string;
   expectedHashes: string[];
-  expectedPurpose?: 'verify';
+  expectedPurpose?: 'verify' | 'reauth' | 'admin_delete';
   nowMs: number;
   maxAttempts: number;
 }): Promise<ConsumeOtpResult> {
@@ -2492,13 +2613,17 @@ export async function consumeEmailVerificationAtomic(params: {
         return { status: 'consumed', verification: { ...consumed, verified: true } };
       }
 
+      const purposeQuery =
+        expectedPurpose === 'verify'
+          ? { $or: [{ purpose: 'verify' }, { purpose: { $exists: false } }] }
+          : { purpose: expectedPurpose };
       const deleted: any = await EmailVerificationModel.findOneAndDelete({
         email: cleanEmail,
         verified: { $ne: true },
         otpHash: { $in: params.expectedHashes },
         expiresAt: { $gte: params.nowMs },
         attempts: { $lt: params.maxAttempts },
-        $or: [{ purpose: expectedPurpose }, { purpose: { $exists: false } }],
+        ...purposeQuery,
       }).lean();
 
       if (deleted) {
@@ -3922,6 +4047,30 @@ async function applyLedgerEffectsInTx(ctx: FinancialTxContext, tx: ITransaction,
       else if (paymentMethod === 'Cash') await creditCash(amountInPaise, true);
       else throw new FinancialValidationError('Destination bank account or Cash wallet required for FD withdrawal', 400);
       break;
+    case 'borrowing_inflow':
+    case 'loan_recovery':
+    case 'deposit_refund':
+      if (destinationAccountId) await adjustBank(destinationAccountId, amountInPaise, 'Destination bank account');
+      else if (paymentMethod === 'Cash') await creditCash(amountInPaise, true);
+      break;
+    case 'loan_repayment':
+    case 'lending_outflow':
+    case 'deposit_paid':
+      if (paymentMethod === 'Cash') {
+        const cash = await ctx.getCashWallet(userId);
+        if (!cash || cash.balanceInPaise < amountInPaise) {
+          throw new FinancialValidationError('Insufficient Cash in Hand balance for this operation', 400);
+        }
+        await creditCash(-amountInPaise, false);
+      } else if (sourceAccountId) {
+        const bank = await ctx.getBank(sourceAccountId, userId);
+        if (!bank) throw new FinancialValidationError('Source bank account not found or unauthorized', 404);
+        if (bank.balanceInPaise < amountInPaise) {
+          throw new FinancialValidationError('Insufficient bank account balance for this operation', 400);
+        }
+        await adjustBank(sourceAccountId, -amountInPaise, 'Source bank account');
+      }
+      break;
   }
 }
 
@@ -4026,6 +4175,18 @@ async function reverseLedgerEffectsInTx(ctx: FinancialTxContext, tx: ITransactio
     case 'fd_withdrawal':
       if (destinationAccountId) await adjustBankIfPresent(destinationAccountId, -amountInPaise);
       else if (paymentMethod === 'Cash') await adjustCashIfPresent(-amountInPaise);
+      break;
+    case 'borrowing_inflow':
+    case 'loan_recovery':
+    case 'deposit_refund':
+      if (destinationAccountId) await adjustBankIfPresent(destinationAccountId, -amountInPaise);
+      else if (paymentMethod === 'Cash') await adjustCashIfPresent(-amountInPaise);
+      break;
+    case 'loan_repayment':
+    case 'lending_outflow':
+    case 'deposit_paid':
+      if (sourceAccountId) await adjustBankIfPresent(sourceAccountId, amountInPaise);
+      else if (paymentMethod === 'Cash') await adjustCashIfPresent(amountInPaise);
       break;
   }
 }
@@ -4139,12 +4300,22 @@ export async function activateVerifiedUserWithStarterAccountsAtomic(params: {
 export async function updateBankAccountForUser(
   id: string,
   userId: string,
-  updater: (bank: IBankAccount) => void
+  updater: (bank: IBankAccount) => void,
+  expectedUpdatedAt?: string
 ): Promise<IBankAccount> {
   return runAuthoritativeFinancialTransaction('updateBankAccount', async (ctx) => {
     const bank = await ctx.getBank(id, userId);
     if (!bank) throw new FinancialValidationError('Account not found', 404);
+    if (expectedUpdatedAt && bank.updatedAt && bank.updatedAt !== expectedUpdatedAt) {
+      throw new FinancialValidationError(
+        'Bank account was updated on the server since your last sync.',
+        409,
+        'SYNC_CONFLICT',
+        { serverRecord: bank }
+      );
+    }
     updater(bank);
+    bank.updatedAt = new Date().toISOString();
     await ctx.upsertBank(bank);
     return bank;
   });
@@ -4177,12 +4348,22 @@ export async function adjustCashWalletForUser(
 export async function updateCreditCardForUser(
   id: string,
   userId: string,
-  updater: (card: ICreditCard) => void
+  updater: (card: ICreditCard) => void,
+  expectedUpdatedAt?: string
 ): Promise<ICreditCard> {
   return runAuthoritativeFinancialTransaction('updateCreditCard', async (ctx) => {
     const card = await ctx.getCreditCard(id, userId);
     if (!card) throw new FinancialValidationError('Credit card not found or unauthorized', 404);
+    if (expectedUpdatedAt && card.updatedAt && card.updatedAt !== expectedUpdatedAt) {
+      throw new FinancialValidationError(
+        'Credit card was updated on the server since your last sync.',
+        409,
+        'SYNC_CONFLICT',
+        { serverRecord: card }
+      );
+    }
     updater(card);
+    card.updatedAt = new Date().toISOString();
     await ctx.upsertCreditCard(card);
     return card;
   });
@@ -4196,7 +4377,7 @@ export async function payCreditCardBillAtomic(
     if (input.idempotencyKey) {
       const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
       if (dup) {
-        throw new FinancialValidationError('Duplicate bill payment prevented.', 409, undefined, { transaction: dup });
+        throw new FinancialValidationError('Duplicate bill payment prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
       }
     }
     const card = await ctx.getCreditCard(input.creditCardId, userId);
@@ -4266,7 +4447,7 @@ export async function recordTransferAtomic(
         throw new FinancialValidationError(
           'Duplicate transfer prevented. This transfer was already processed.',
           409,
-          undefined,
+          'DUPLICATE_IDEMPOTENCY_KEY',
           { transaction: dup }
         );
       }
@@ -4373,7 +4554,7 @@ export async function createTransactionAtomic(
     if (input.idempotencyKey) {
       const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
       if (dup) {
-        throw new FinancialValidationError('Duplicate transaction prevented.', 409, undefined, { transaction: dup });
+        throw new FinancialValidationError('Duplicate transaction prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
       }
     }
 
@@ -4458,6 +4639,7 @@ export async function createTransactionAtomic(
         ? 'credit_card_expense'
         : input.type;
 
+    const nowIso = new Date().toISOString();
     const tx: ITransaction = {
       id: generateSecureId('tx'),
       userId,
@@ -4475,7 +4657,8 @@ export async function createTransactionAtomic(
       notes: input.notes,
       status: 'Completed',
       idempotencyKey: input.idempotencyKey,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     await applyLedgerEffectsInTx(ctx, tx, userId);
@@ -4488,11 +4671,21 @@ export async function updateTransactionAtomic(
   id: string,
   userId: string,
   patch: Record<string, any>,
-  incomingDateIso?: string
+  incomingDateIso?: string,
+  expectedUpdatedAt?: string
 ): Promise<ITransaction> {
   return runAuthoritativeFinancialTransaction('updateTransaction', async (ctx) => {
     const existingTx = await ctx.getTransaction(id, userId);
     if (!existingTx) throw new FinancialValidationError('Transaction not found', 404);
+    const currentVersion = existingTx.updatedAt || existingTx.createdAt;
+    if (expectedUpdatedAt && currentVersion && currentVersion !== expectedUpdatedAt) {
+      throw new FinancialValidationError(
+        'Transaction was modified on the server since your last sync.',
+        409,
+        'SYNC_CONFLICT',
+        { serverRecord: existingTx }
+      );
+    }
 
     await reverseLedgerEffectsInTx(ctx, existingTx, userId);
 
@@ -4576,6 +4769,7 @@ export async function updateTransactionAtomic(
       notes: patch.notes !== undefined ? patch.notes : existingTx.notes,
       id: existingTx.id,
       userId: existingTx.userId,
+      updatedAt: new Date().toISOString(),
     };
 
     await applyLedgerEffectsInTx(ctx, updatedTx, userId);
@@ -4669,7 +4863,7 @@ export async function createInvestmentAtomic(
     if (funding.idempotencyKey) {
       const dup = await ctx.findTxByIdempotencyKey(userId, funding.idempotencyKey);
       if (dup) {
-        throw new FinancialValidationError('Duplicate investment creation prevented.', 409, undefined, { transaction: dup });
+        throw new FinancialValidationError('Duplicate investment creation prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
       }
     }
 
@@ -5044,12 +5238,22 @@ export async function updateInvestmentNotificationsAtomic(
 export async function updateInvestmentForUser(
   id: string,
   userId: string,
-  updater: (inv: IInvestment) => void
+  updater: (inv: IInvestment) => void,
+  expectedUpdatedAt?: string
 ): Promise<IInvestment> {
   return runAuthoritativeFinancialTransaction('updateInvestment', async (ctx) => {
     const inv = await ctx.getInvestment(id, userId);
     if (!inv) throw new FinancialValidationError('Investment not found or unauthorized', 404);
+    if (expectedUpdatedAt && inv.updatedAt && inv.updatedAt !== expectedUpdatedAt) {
+      throw new FinancialValidationError(
+        'Investment was modified on the server since your last sync.',
+        409,
+        'SYNC_CONFLICT',
+        { serverRecord: inv }
+      );
+    }
     updater(inv);
+    inv.updatedAt = new Date().toISOString();
     await ctx.upsertInvestment(inv);
     return inv;
   });
@@ -5066,9 +5270,16 @@ export async function deleteInvestmentForUser(id: string, userId: string): Promi
 export async function createFixedDepositAtomic(
   userId: string,
   newFD: IFixedDeposit,
-  sourceAccountId?: string
+  sourceAccountId?: string,
+  idempotencyKey?: string
 ): Promise<IFixedDeposit> {
   return runAuthoritativeFinancialTransaction('createFixedDeposit', async (ctx) => {
+    if (idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError('Duplicate fixed deposit creation prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
+      }
+    }
     if (sourceAccountId) {
       const bank = await ctx.getBank(sourceAccountId, userId);
       if (!bank) throw new FinancialValidationError('Source bank account not found or unauthorized', 404);
@@ -5085,10 +5296,14 @@ export async function createFixedDepositAtomic(
         sourceAccountId,
         description: `Fixed Deposit creation: ${newFD.fdName}`,
         status: 'Completed',
+        idempotencyKey,
         createdAt: new Date().toISOString(),
       };
       await applyLedgerEffectsInTx(ctx, tx, userId);
       await ctx.upsertTransaction(tx);
+    }
+    if (idempotencyKey) {
+      newFD.idempotencyKey = idempotencyKey;
     }
     await ctx.upsertFixedDeposit(newFD);
     return newFD;
@@ -5098,12 +5313,22 @@ export async function createFixedDepositAtomic(
 export async function updateFixedDepositForUser(
   id: string,
   userId: string,
-  updater: (fd: IFixedDeposit) => void
+  updater: (fd: IFixedDeposit) => void,
+  expectedUpdatedAt?: string
 ): Promise<IFixedDeposit> {
   return runAuthoritativeFinancialTransaction('updateFixedDeposit', async (ctx) => {
     const fd = await ctx.getFixedDeposit(id, userId);
     if (!fd) throw new FinancialValidationError('Fixed deposit not found or unauthorized', 404);
+    if (expectedUpdatedAt && fd.updatedAt && fd.updatedAt !== expectedUpdatedAt) {
+      throw new FinancialValidationError(
+        'Fixed deposit was modified on the server since your last sync.',
+        409,
+        'SYNC_CONFLICT',
+        { serverRecord: fd }
+      );
+    }
     updater(fd);
+    fd.updatedAt = new Date().toISOString();
     await ctx.upsertFixedDeposit(fd);
     return fd;
   });
@@ -5123,6 +5348,7 @@ export async function withdrawFixedDepositAtomic(
     destinationAccountId?: string;
     txDate: string;
     notes?: string;
+    idempotencyKey?: string;
   }
 ): Promise<{
   fixedDeposit: IFixedDeposit;
@@ -5131,6 +5357,17 @@ export async function withdrawFixedDepositAtomic(
   cash: ICashWallet | null;
 }> {
   return runAuthoritativeFinancialTransaction('withdrawFixedDeposit', async (ctx) => {
+    if (input.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError(
+          'Duplicate fixed deposit withdrawal prevented.',
+          409,
+          'DUPLICATE_IDEMPOTENCY_KEY',
+          { transaction: dup }
+        );
+      }
+    }
     const fd = await ctx.getFixedDeposit(id, userId);
     if (!fd) throw new FinancialValidationError('Fixed deposit not found or unauthorized', 404);
     if (fd.status === 'Withdrawn' || fd.status === 'Closed' || fd.withdrawnAt) {
@@ -5173,6 +5410,7 @@ export async function withdrawFixedDepositAtomic(
       description: `${fd.fdName} (${fd.bankName}) - ${input.withdrawalType === 'premature' ? 'Premature Withdrawal' : 'Maturity Withdrawal'}`,
       notes: fullNote,
       status: 'Completed',
+      idempotencyKey: input.idempotencyKey,
       metadata: {
         fdId: fd.id,
         withdrawalType: input.withdrawalType,
@@ -5251,13 +5489,19 @@ export async function updateEmergencyFundTargetForUser(
 
 export async function depositEmergencyFundAtomic(
   userId: string,
-  input: { amountInPaise: number; sourceAccountId: string; notes?: string }
+  input: { amountInPaise: number; sourceAccountId: string; notes?: string; idempotencyKey?: string }
 ): Promise<{ ef: IEmergencyFund | null; transaction: ITransaction }> {
   const amt = Math.round(Number(input.amountInPaise));
   if (!Number.isFinite(amt) || amt <= 0) {
     throw new FinancialValidationError('Valid positive deposit amount is required', 400);
   }
   return runAuthoritativeFinancialTransaction('depositEmergencyFund', async (ctx) => {
+    if (input.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError('Duplicate emergency fund deposit prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
+      }
+    }
     const bank = await ctx.getBank(input.sourceAccountId, userId);
     if (!bank) throw new FinancialValidationError('Source bank account not found or unauthorized', 404);
     if (!isActiveRecordFilter(bank)) {
@@ -5276,6 +5520,7 @@ export async function depositEmergencyFundAtomic(
       description: 'Transfer to Emergency Fund',
       notes: input.notes,
       status: 'Completed',
+      idempotencyKey: input.idempotencyKey,
       createdAt: new Date().toISOString(),
     };
     await applyLedgerEffectsInTx(ctx, tx, userId);
@@ -5286,13 +5531,19 @@ export async function depositEmergencyFundAtomic(
 
 export async function withdrawEmergencyFundAtomic(
   userId: string,
-  input: { amountInPaise: number; destinationAccountId: string; notes?: string }
+  input: { amountInPaise: number; destinationAccountId: string; notes?: string; idempotencyKey?: string }
 ): Promise<{ ef: IEmergencyFund | null; transaction: ITransaction }> {
   const amt = Math.round(Number(input.amountInPaise));
   if (!Number.isFinite(amt) || amt <= 0) {
     throw new FinancialValidationError('Valid positive withdrawal amount is required', 400);
   }
   return runAuthoritativeFinancialTransaction('withdrawEmergencyFund', async (ctx) => {
+    if (input.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError('Duplicate emergency fund withdrawal prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
+      }
+    }
     const bank = await ctx.getBank(input.destinationAccountId, userId);
     if (!bank) throw new FinancialValidationError('Destination bank account not found or unauthorized', 404);
     if (!isActiveRecordFilter(bank)) {
@@ -5311,6 +5562,7 @@ export async function withdrawEmergencyFundAtomic(
       description: 'Withdrawal from Emergency Fund',
       notes: input.notes,
       status: 'Completed',
+      idempotencyKey: input.idempotencyKey,
       createdAt: new Date().toISOString(),
     };
     await applyLedgerEffectsInTx(ctx, tx, userId);
@@ -5322,13 +5574,19 @@ export async function withdrawEmergencyFundAtomic(
 export async function contributeSavingsGoalAtomic(
   id: string,
   userId: string,
-  input: { amountInPaise: number; sourceAccountId?: string }
+  input: { amountInPaise: number; sourceAccountId?: string; idempotencyKey?: string }
 ): Promise<{ goal: ISavingsGoal; transaction: ITransaction }> {
   const amt = Math.round(Number(input.amountInPaise));
   if (!Number.isFinite(amt) || amt <= 0) {
     throw new FinancialValidationError('Valid positive contribution amount is required', 400);
   }
   return runAuthoritativeFinancialTransaction('contributeSavingsGoal', async (ctx) => {
+    if (input.idempotencyKey) {
+      const dup = await ctx.findTxByIdempotencyKey(userId, input.idempotencyKey);
+      if (dup) {
+        throw new FinancialValidationError('Duplicate savings contribution prevented.', 409, 'DUPLICATE_IDEMPOTENCY_KEY', { transaction: dup });
+      }
+    }
     const goal = await ctx.getSavingsGoal(id, userId);
     if (!goal) throw new FinancialValidationError('Goal not found', 404);
     if (input.sourceAccountId) {
@@ -5350,6 +5608,7 @@ export async function contributeSavingsGoalAtomic(
       sourceAccountId: input.sourceAccountId,
       description: `Savings contribution: ${goal.name}`,
       status: 'Completed',
+      idempotencyKey: input.idempotencyKey,
       createdAt: new Date().toISOString(),
     };
     await applyLedgerEffectsInTx(ctx, tx, userId);
@@ -6181,5 +6440,676 @@ export async function seedDemoUserAndScenarios(targetUserId?: string): Promise<s
   }
 
   return userId;
+}
+
+// ================= ADMIN PANEL, QUOTA, BROADCAST & OBLIGATIONS PERSISTENCE ================= //
+
+const localDailyQuotaLocks = new Set<string>();
+
+export async function queryAllUsersForAdmin(): Promise<IUser[]> {
+  assertAuthoritativeDatabaseReady('queryAllUsersForAdmin');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('queryAllUsersForAdmin', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('users');
+        return (harness.financialStore.users || []).map((u) => ({ ...u }));
+      }
+      const docs = await UserModel.find({}).sort({ createdAt: -1 }).lean();
+      return docs.map((d: any) => mapAtlasUserDoc(d));
+    });
+  }
+  return (getDb().users || []).map((u) => ({ ...u }));
+}
+
+export async function getDailyDeletionQuotaStatus(dateKey: string): Promise<IAdminDeletionQuotaRecord | null> {
+  assertAuthoritativeDatabaseReady('getDailyDeletionQuotaStatus');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('getDailyDeletionQuotaStatus', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('adminDeletionQuotas');
+        const found = (harness.financialStore.adminDeletionQuotas || []).find((q) => q.dateKey === dateKey);
+        return found ? { ...found } : null;
+      }
+      const doc: any = await AdminDeletionQuotaModel.findOne({ dateKey }).lean();
+      return doc ? stripMongoDoc<IAdminDeletionQuotaRecord>(doc) : null;
+    });
+  }
+  const found = (getDb().adminDeletionQuotas || []).find((q) => q.dateKey === dateKey);
+  return found ? { ...found } : null;
+}
+
+/**
+ * Atomically claims the single account-deletion slot for `dateKey` (YYYY-MM-DD).
+ * Throws 409 DAILY_DELETION_LIMIT_REACHED if already claimed today (concurrent-safe).
+ */
+export async function claimDailyDeletionQuotaAtomic(params: {
+  dateKey: string;
+  targetUserId: string;
+  adminId: string;
+}): Promise<IAdminDeletionQuotaRecord> {
+  assertAuthoritativeDatabaseReady('claimDailyDeletionQuotaAtomic');
+  const nowIso = new Date().toISOString();
+
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('claimDailyDeletionQuotaAtomic', async (harness) => {
+      if (harness?.financialStore) {
+        if (localDailyQuotaLocks.has(params.dateKey)) {
+          throw new FinancialValidationError(
+            `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+            409,
+            'DAILY_DELETION_LIMIT_REACHED'
+          );
+        }
+        localDailyQuotaLocks.add(params.dateKey);
+        try {
+          await harness.financialStore.onWrite?.('adminDeletionQuotas');
+          if (!harness.financialStore.adminDeletionQuotas) harness.financialStore.adminDeletionQuotas = [];
+          const existing = harness.financialStore.adminDeletionQuotas.find((q) => q.dateKey === params.dateKey);
+          if (existing) {
+            throw new FinancialValidationError(
+              `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+              409,
+              'DAILY_DELETION_LIMIT_REACHED'
+            );
+          }
+          const rec: IAdminDeletionQuotaRecord = {
+            id: generateSecureId('delquota'),
+            dateKey: params.dateKey,
+            deletedCount: 1,
+            targetUserId: params.targetUserId,
+            adminId: params.adminId,
+            status: 'reserved',
+            updatedAt: nowIso,
+          };
+          harness.financialStore.adminDeletionQuotas.push(rec);
+          return { ...rec };
+        } catch (err) {
+          const stillExists = (harness.financialStore.adminDeletionQuotas || []).some((q) => q.dateKey === params.dateKey);
+          if (!stillExists) localDailyQuotaLocks.delete(params.dateKey);
+          throw err;
+        }
+      }
+      try {
+        const created: any = await AdminDeletionQuotaModel.findOneAndUpdate(
+          { dateKey: params.dateKey },
+          {
+            $setOnInsert: {
+              id: generateSecureId('delquota'),
+              dateKey: params.dateKey,
+              deletedCount: 1,
+              targetUserId: params.targetUserId,
+              adminId: params.adminId,
+              status: 'reserved',
+              updatedAt: nowIso,
+            },
+          },
+          { upsert: true, returnDocument: 'before' }
+        ).lean();
+        if (created) {
+          throw new FinancialValidationError(
+            `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+            409,
+            'DAILY_DELETION_LIMIT_REACHED'
+          );
+        }
+        const doc: any = await AdminDeletionQuotaModel.findOne({ dateKey: params.dateKey }).lean();
+        return stripMongoDoc<IAdminDeletionQuotaRecord>(doc);
+      } catch (err: any) {
+        if (err instanceof FinancialValidationError) throw err;
+        if (err?.code === 11000) {
+          throw new FinancialValidationError(
+            `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+            409,
+            'DAILY_DELETION_LIMIT_REACHED'
+          );
+        }
+        throw err;
+      }
+    });
+  }
+
+  // Single-event-loop synchronous guard prevents concurrent async races in local/test mode
+  if (localDailyQuotaLocks.has(params.dateKey)) {
+    throw new FinancialValidationError(
+      `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+      409,
+      'DAILY_DELETION_LIMIT_REACHED'
+    );
+  }
+  localDailyQuotaLocks.add(params.dateKey);
+  try {
+    const db = getDb();
+    const quotas = db.adminDeletionQuotas!;
+    const existing = quotas.find((q) => q.dateKey === params.dateKey);
+    if (existing) {
+      throw new FinancialValidationError(
+        `Daily account deletion limit (1 per day) has already been reached for ${params.dateKey}.`,
+        409,
+        'DAILY_DELETION_LIMIT_REACHED'
+      );
+    }
+    const rec: IAdminDeletionQuotaRecord = {
+      id: generateSecureId('delquota'),
+      dateKey: params.dateKey,
+      deletedCount: 1,
+      targetUserId: params.targetUserId,
+      adminId: params.adminId,
+      status: 'reserved',
+      updatedAt: nowIso,
+    };
+    quotas.push(rec);
+    saveDatabase();
+    return { ...rec };
+  } catch (err) {
+    const db = getDb();
+    const stillExists = (db.adminDeletionQuotas || []).some((q) => q.dateKey === params.dateKey);
+    if (!stillExists) {
+      localDailyQuotaLocks.delete(params.dateKey);
+    }
+    throw err;
+  }
+}
+
+export async function releaseDailyDeletionQuotaAtomic(dateKey: string): Promise<void> {
+  localDailyQuotaLocks.delete(dateKey);
+  if (isAuthoritativeMongoMode()) {
+    await executeAuthoritativeMongo('releaseDailyDeletionQuotaAtomic', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onWrite?.('adminDeletionQuotas');
+        harness.financialStore.adminDeletionQuotas = (harness.financialStore.adminDeletionQuotas || []).filter(
+          (q) => !(q.dateKey === dateKey && q.status === 'reserved')
+        );
+        return;
+      }
+      await AdminDeletionQuotaModel.deleteOne({ dateKey, status: 'reserved' });
+    });
+    return;
+  }
+  const db = getDb();
+  db.adminDeletionQuotas = (db.adminDeletionQuotas || []).filter(
+    (q) => !(q.dateKey === dateKey && q.status === 'reserved')
+  );
+  saveDatabase();
+}
+
+export async function softDeleteUserAndRevokeSessionsAtomic(params: {
+  targetUserId: string;
+  adminId: string;
+  dateKey: string;
+}): Promise<IUser> {
+  assertAuthoritativeDatabaseReady('softDeleteUserAndRevokeSessionsAtomic');
+  const nowIso = new Date().toISOString();
+  const anonymizedEmail = `deleted+${params.targetUserId}@anonymized.finpulse.local`;
+  const lockedHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('softDeleteUserAndRevokeSessionsAtomic', async (harness) => {
+      if (harness?.financialStore) {
+        const fsStore = harness.financialStore;
+        await fsStore.onWrite?.('users');
+        const users = fsStore.users || [];
+        const idx = users.findIndex((u) => u.id === params.targetUserId);
+        if (idx < 0 || users[idx].accountStatus === 'deleted') {
+          throw new FinancialValidationError('User not found or already deleted.', 404);
+        }
+        const updated: IUser = {
+          ...users[idx],
+          name: 'Deleted User',
+          email: anonymizedEmail,
+          passwordHash: lockedHash,
+          role: 'user',
+          isVerified: false,
+          accountStatus: 'deleted',
+          anonymized: true,
+          deletedAt: nowIso,
+          deletedByAdminId: params.adminId,
+          emailNotificationsEnabled: false,
+        };
+        users[idx] = updated;
+        for (const rt of fsStore.refreshTokens || []) {
+          if (isOwner(rt.userId, params.targetUserId)) rt.revoked = true;
+        }
+        const quota = (fsStore.adminDeletionQuotas || []).find((q) => q.dateKey === params.dateKey);
+        if (quota) {
+          quota.status = 'completed';
+          quota.updatedAt = nowIso;
+        }
+        return { ...updated };
+      }
+
+      const session = await mongoose.startSession();
+      try {
+        let updatedUser: IUser | null = null;
+        await session.withTransaction(async () => {
+          const doc: any = await UserModel.findOneAndUpdate(
+            { id: params.targetUserId, accountStatus: { $ne: 'deleted' } },
+            {
+              $set: {
+                name: 'Deleted User',
+                email: anonymizedEmail,
+                passwordHash: lockedHash,
+                role: 'user',
+                isVerified: false,
+                accountStatus: 'deleted',
+                anonymized: true,
+                deletedAt: nowIso,
+                deletedByAdminId: params.adminId,
+                emailNotificationsEnabled: false,
+              },
+            },
+            { session, returnDocument: 'after' }
+          ).lean();
+          if (!doc) {
+            throw new FinancialValidationError('User not found or already deleted.', 404);
+          }
+          await RefreshTokenModel.updateMany(
+            { userId: getOwnerFilter(params.targetUserId) },
+            { $set: { revoked: true } },
+            { session }
+          );
+          await AdminDeletionQuotaModel.findOneAndUpdate(
+            { dateKey: params.dateKey },
+            { $set: { status: 'completed', targetUserId: params.targetUserId, updatedAt: nowIso } },
+            { session }
+          );
+          updatedUser = mapAtlasUserDoc(doc);
+        });
+        if (!updatedUser) throw new FinancialValidationError('Account deletion did not commit.', 500);
+        return updatedUser;
+      } finally {
+        await session.endSession();
+      }
+    });
+  }
+
+  const db = getDb();
+  const idx = db.users.findIndex((u) => u.id === params.targetUserId);
+  if (idx < 0 || db.users[idx].accountStatus === 'deleted') {
+    throw new FinancialValidationError('User not found or already deleted.', 404);
+  }
+  const prev = db.users[idx];
+  const updated: IUser = {
+    ...prev,
+    name: 'Deleted User',
+    email: anonymizedEmail,
+    passwordHash: lockedHash,
+    role: 'user',
+    isVerified: false,
+    accountStatus: 'deleted',
+    anonymized: true,
+    deletedAt: nowIso,
+    deletedByAdminId: params.adminId,
+    emailNotificationsEnabled: false,
+  };
+  db.users[idx] = updated;
+  for (const rt of db.refreshTokens || []) {
+    if (isOwner(rt.userId, params.targetUserId)) {
+      rt.revoked = true;
+    }
+  }
+  const quota = (db.adminDeletionQuotas || []).find((q) => q.dateKey === params.dateKey);
+  if (quota) {
+    quota.status = 'completed';
+    quota.updatedAt = nowIso;
+  }
+  saveDatabase();
+  return { ...updated };
+}
+
+export async function queryBroadcastCampaigns(limit = 30): Promise<IBroadcastEmailCampaign[]> {
+  assertAuthoritativeDatabaseReady('queryBroadcastCampaigns');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('queryBroadcastCampaigns', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('broadcastCampaigns');
+        return [...(harness.financialStore.broadcastCampaigns || [])]
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          .slice(0, limit)
+          .map((c) => JSON.parse(JSON.stringify(c)));
+      }
+      const docs = await BroadcastCampaignModel.find({}).sort({ createdAt: -1 }).limit(limit).lean();
+      return docs.map((d: any) => stripMongoDoc<IBroadcastEmailCampaign>(d));
+    });
+  }
+  return [...(getDb().broadcastCampaigns || [])]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, limit)
+    .map((c) => JSON.parse(JSON.stringify(c)));
+}
+
+export async function findBroadcastCampaignById(id: string): Promise<IBroadcastEmailCampaign | null> {
+  assertAuthoritativeDatabaseReady('findBroadcastCampaignById');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('findBroadcastCampaignById', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('broadcastCampaigns');
+        const c = (harness.financialStore.broadcastCampaigns || []).find((x) => x.id === id);
+        return c ? JSON.parse(JSON.stringify(c)) : null;
+      }
+      const doc: any = await BroadcastCampaignModel.findOne({ id }).lean();
+      return doc ? stripMongoDoc<IBroadcastEmailCampaign>(doc) : null;
+    });
+  }
+  const c = (getDb().broadcastCampaigns || []).find((x) => x.id === id);
+  return c ? JSON.parse(JSON.stringify(c)) : null;
+}
+
+export async function persistBroadcastCampaign(campaign: IBroadcastEmailCampaign): Promise<void> {
+  assertAuthoritativeDatabaseReady('persistBroadcastCampaign');
+  if (isAuthoritativeMongoMode()) {
+    await executeAuthoritativeMongo('persistBroadcastCampaign', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onWrite?.('broadcastCampaigns');
+        if (!harness.financialStore.broadcastCampaigns) harness.financialStore.broadcastCampaigns = [];
+        const list = harness.financialStore.broadcastCampaigns;
+        const idx = list.findIndex((x) => x.id === campaign.id);
+        const copy = JSON.parse(JSON.stringify(campaign));
+        if (idx >= 0) list[idx] = copy;
+        else list.unshift(copy);
+        return;
+      }
+      await BroadcastCampaignModel.findOneAndUpdate({ id: campaign.id }, campaign, { upsert: true });
+    });
+    return;
+  }
+  const db = getDb();
+  const list = db.broadcastCampaigns!;
+  const idx = list.findIndex((x) => x.id === campaign.id);
+  const copy = JSON.parse(JSON.stringify(campaign));
+  if (idx >= 0) list[idx] = copy;
+  else list.unshift(copy);
+  saveDatabase();
+}
+
+export async function queryReleaseDrafts(): Promise<IReleaseAnnouncementDraft[]> {
+  assertAuthoritativeDatabaseReady('queryReleaseDrafts');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('queryReleaseDrafts', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('releaseDrafts');
+        return [...(harness.financialStore.releaseDrafts || [])]
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          .map((d) => ({ ...d, releaseNotes: [...(d.releaseNotes || [])] }));
+      }
+      const docs = await ReleaseDraftModel.find({}).sort({ createdAt: -1 }).lean();
+      return docs.map((d: any) => stripMongoDoc<IReleaseAnnouncementDraft>(d));
+    });
+  }
+  return [...(getDb().releaseDrafts || [])]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((d) => ({ ...d, releaseNotes: [...(d.releaseNotes || [])] }));
+}
+
+export async function findReleaseDraftById(id: string): Promise<IReleaseAnnouncementDraft | null> {
+  assertAuthoritativeDatabaseReady('findReleaseDraftById');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('findReleaseDraftById', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('releaseDrafts');
+        const d = (harness.financialStore.releaseDrafts || []).find((x) => x.id === id);
+        return d ? { ...d, releaseNotes: [...(d.releaseNotes || [])] } : null;
+      }
+      const doc: any = await ReleaseDraftModel.findOne({ id }).lean();
+      return doc ? stripMongoDoc<IReleaseAnnouncementDraft>(doc) : null;
+    });
+  }
+  const d = (getDb().releaseDrafts || []).find((x) => x.id === id);
+  return d ? { ...d, releaseNotes: [...(d.releaseNotes || [])] } : null;
+}
+
+export async function persistReleaseDraft(draft: IReleaseAnnouncementDraft): Promise<void> {
+  assertAuthoritativeDatabaseReady('persistReleaseDraft');
+  if (isAuthoritativeMongoMode()) {
+    await executeAuthoritativeMongo('persistReleaseDraft', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onWrite?.('releaseDrafts');
+        if (!harness.financialStore.releaseDrafts) harness.financialStore.releaseDrafts = [];
+        const list = harness.financialStore.releaseDrafts;
+        const idx = list.findIndex((x) => x.id === draft.id || x.releaseKey === draft.releaseKey);
+        const copy = { ...draft, releaseNotes: [...(draft.releaseNotes || [])] };
+        if (idx >= 0) list[idx] = copy;
+        else list.unshift(copy);
+        return;
+      }
+      await ReleaseDraftModel.findOneAndUpdate({ releaseKey: draft.releaseKey }, draft, { upsert: true });
+    });
+    return;
+  }
+  const db = getDb();
+  const list = db.releaseDrafts!;
+  const idx = list.findIndex((x) => x.id === draft.id || x.releaseKey === draft.releaseKey);
+  const copy = { ...draft, releaseNotes: [...(draft.releaseNotes || [])] };
+  if (idx >= 0) list[idx] = copy;
+  else list.unshift(copy);
+  saveDatabase();
+}
+
+export function computeObligationStatus(
+  amountInPaise: number,
+  settledAmountInPaise: number,
+  dueDate?: string,
+  nowDate: Date = new Date()
+): MoneyObligationStatus {
+  const outstanding = Math.max(0, amountInPaise - settledAmountInPaise);
+  if (outstanding <= 0) return 'Fully settled';
+  if (dueDate) {
+    const todayKey = nowDate.toISOString().slice(0, 10);
+    const dueKey = String(dueDate).slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dueKey) && dueKey < todayKey) {
+      return 'Overdue';
+    }
+  }
+  if (settledAmountInPaise > 0) return 'Partially settled';
+  return 'Pending';
+}
+
+export async function queryObligationsForUser(userId: string): Promise<IMoneyObligation[]> {
+  assertAuthoritativeDatabaseReady('queryObligationsForUser');
+  const normalize = (o: IMoneyObligation): IMoneyObligation => {
+    const settled = Number(o.settledAmountInPaise) || 0;
+    const total = Number(o.amountInPaise) || 0;
+    const outstanding = Math.max(0, total - settled);
+    return {
+      ...o,
+      settledAmountInPaise: settled,
+      outstandingAmountInPaise: outstanding,
+      status: computeObligationStatus(total, settled, o.dueDate),
+      settlements: Array.isArray(o.settlements) ? o.settlements : [],
+    };
+  };
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('queryObligationsForUser', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('moneyObligations');
+        return (harness.financialStore.moneyObligations || [])
+          .filter((o) => isOwner(o.userId, userId) && o.isDeleted !== true)
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          .map((o) => normalize(JSON.parse(JSON.stringify(o))));
+      }
+      const docs = await MoneyObligationModel.find({
+        userId: getOwnerFilter(userId),
+        isDeleted: { $ne: true },
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+      return docs.map((d: any) => normalize(stripMongoDoc<IMoneyObligation>(d)));
+    });
+  }
+  return (getDb().moneyObligations || [])
+    .filter((o) => isOwner(o.userId, userId) && o.isDeleted !== true)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((o) => normalize(JSON.parse(JSON.stringify(o))));
+}
+
+export async function queryAllObligationsForScheduler(specificUserId?: string): Promise<IMoneyObligation[]> {
+  assertAuthoritativeDatabaseReady('queryAllObligationsForScheduler');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('queryAllObligationsForScheduler', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('moneyObligations');
+        return (harness.financialStore.moneyObligations || [])
+          .filter((o) => o.isDeleted !== true && o.reminderEnabled && (!specificUserId || isOwner(o.userId, specificUserId)))
+          .map((o) => JSON.parse(JSON.stringify(o)));
+      }
+      const q: any = { isDeleted: { $ne: true }, reminderEnabled: true };
+      if (specificUserId) q.userId = getOwnerFilter(specificUserId);
+      const docs = await MoneyObligationModel.find(q).lean();
+      return docs.map((d: any) => stripMongoDoc<IMoneyObligation>(d));
+    });
+  }
+  return (getDb().moneyObligations || [])
+    .filter((o) => o.isDeleted !== true && o.reminderEnabled && (!specificUserId || isOwner(o.userId, specificUserId)))
+    .map((o) => JSON.parse(JSON.stringify(o)));
+}
+
+export async function persistMoneyObligation(ob: IMoneyObligation): Promise<void> {
+  assertAuthoritativeDatabaseReady('persistMoneyObligation');
+  if (isAuthoritativeMongoMode()) {
+    await executeAuthoritativeMongo('persistMoneyObligation', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onWrite?.('moneyObligations');
+        if (!harness.financialStore.moneyObligations) harness.financialStore.moneyObligations = [];
+        const list = harness.financialStore.moneyObligations;
+        const idx = list.findIndex((x) => x.id === ob.id);
+        const copy = JSON.parse(JSON.stringify(ob));
+        if (idx >= 0) list[idx] = copy;
+        else list.unshift(copy);
+        return;
+      }
+      await MoneyObligationModel.findOneAndUpdate({ id: ob.id }, ob, { upsert: true });
+    });
+    return;
+  }
+  const db = getDb();
+  const list = db.moneyObligations!;
+  const idx = list.findIndex((x) => x.id === ob.id);
+  const copy = JSON.parse(JSON.stringify(ob));
+  if (idx >= 0) list[idx] = copy;
+  else list.unshift(copy);
+  saveDatabase();
+}
+
+export async function findObligationByIdForUser(id: string, userId: string): Promise<IMoneyObligation | null> {
+  assertAuthoritativeDatabaseReady('findObligationByIdForUser');
+  if (isAuthoritativeMongoMode()) {
+    return executeAuthoritativeMongo('findObligationByIdForUser', async (harness) => {
+      if (harness?.financialStore) {
+        await harness.financialStore.onRead?.('moneyObligations');
+        const found = (harness.financialStore.moneyObligations || []).find(
+          (o) => o.id === id && isOwner(o.userId, userId) && o.isDeleted !== true
+        );
+        return found ? JSON.parse(JSON.stringify(found)) : null;
+      }
+      const doc: any = await MoneyObligationModel.findOne({
+        id,
+        userId: getOwnerFilter(userId),
+        isDeleted: { $ne: true },
+      }).lean();
+      return doc ? stripMongoDoc<IMoneyObligation>(doc) : null;
+    });
+  }
+  const found = (getDb().moneyObligations || []).find(
+    (o) => o.id === id && isOwner(o.userId, userId) && o.isDeleted !== true
+  );
+  return found ? JSON.parse(JSON.stringify(found)) : null;
+}
+
+export async function createObligationWithLedgerAtomic(
+  userId: string,
+  obligation: IMoneyObligation,
+  linkedTx?: ITransaction | null
+): Promise<IMoneyObligation> {
+  const existing = (await queryObligationsForUser(userId)).find(
+    (o) => obligation.idempotencyKey && o.idempotencyKey === obligation.idempotencyKey
+  );
+  if (existing) {
+    throw new FinancialValidationError(
+      'Duplicate obligation entry prevented.',
+      409,
+      'DUPLICATE_IDEMPOTENCY_KEY',
+      { obligation: existing }
+    );
+  }
+
+  if (linkedTx) {
+    await runAuthoritativeFinancialTransaction('createObligationLedger', async (ctx) => {
+      await applyLedgerEffectsInTx(ctx, linkedTx, userId);
+      await ctx.upsertTransaction(linkedTx);
+    });
+  }
+  await persistMoneyObligation(obligation);
+  return obligation;
+}
+
+export async function settleObligationWithLedgerAtomic(
+  userId: string,
+  obligationId: string,
+  params: {
+    settlement: IObligationSettlement;
+    allowOverpayment?: boolean;
+    expectedUpdatedAt?: string;
+    linkedTx?: ITransaction | null;
+  }
+): Promise<IMoneyObligation> {
+  const current = await findObligationByIdForUser(obligationId, userId);
+  if (!current) {
+    throw new FinancialValidationError('Record not found or unauthorized.', 404);
+  }
+  if (params.expectedUpdatedAt && current.updatedAt && current.updatedAt !== params.expectedUpdatedAt) {
+    throw new FinancialValidationError(
+      'Record was modified on the server since your last sync.',
+      409,
+      'SYNC_CONFLICT',
+      { serverRecord: current }
+    );
+  }
+  if (
+    params.settlement.idempotencyKey &&
+    current.settlements.some((s) => s.idempotencyKey === params.settlement.idempotencyKey)
+  ) {
+    throw new FinancialValidationError(
+      'Duplicate repayment/refund entry prevented.',
+      409,
+      'DUPLICATE_IDEMPOTENCY_KEY',
+      { obligation: current }
+    );
+  }
+
+  const outstanding = Math.max(0, current.amountInPaise - current.settledAmountInPaise);
+  if (!params.allowOverpayment && params.settlement.amountInPaise > outstanding) {
+    throw new FinancialValidationError(
+      `Amount exceeds outstanding balance (${(outstanding / 100).toFixed(2)}). Enable explicit overpayment or enter up to ${outstanding} paise.`,
+      400,
+      'OVERPAYMENT_NOT_ALLOWED',
+      { outstandingAmountInPaise: outstanding }
+    );
+  }
+
+  if (params.linkedTx) {
+    await runAuthoritativeFinancialTransaction('settleObligationLedger', async (ctx) => {
+      await applyLedgerEffectsInTx(ctx, params.linkedTx!, userId);
+      await ctx.upsertTransaction(params.linkedTx!);
+    });
+  }
+
+  const nextSettled = current.settledAmountInPaise + params.settlement.amountInPaise;
+  const nextOutstanding = Math.max(0, current.amountInPaise - nextSettled);
+  const nowIso = new Date().toISOString();
+  const updated: IMoneyObligation = {
+    ...current,
+    settledAmountInPaise: nextSettled,
+    outstandingAmountInPaise: nextOutstanding,
+    status: computeObligationStatus(current.amountInPaise, nextSettled, current.dueDate),
+    settlements: [
+      ...current.settlements,
+      {
+        ...params.settlement,
+        isOverpayment: params.settlement.amountInPaise > outstanding,
+      },
+    ],
+    updatedAt: nowIso,
+  };
+  await persistMoneyObligation(updated);
+  return updated;
 }
 

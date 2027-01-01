@@ -32,7 +32,13 @@ export interface AuthSessionResponse {
   message?: string;
   accessToken: string;
   refreshToken: string;
+  sessionExpiresAt?: string;
   user: IUser;
+}
+
+export interface ReauthChallengeResponse extends OtpDispatchResponse {
+  requiresOtp?: boolean;
+  emailMasked?: string;
 }
 
 export interface RegisterResponse {
@@ -70,6 +76,7 @@ const NON_REFRESHABLE_AUTH_ENDPOINTS = [
   '/auth/logout',
   '/auth/forgot-password',
   '/auth/reset-password',
+  '/auth/reauth',
 ];
 
 function isNonRefreshableAuthEndpoint(cleanEndpoint: string): boolean {
@@ -377,6 +384,64 @@ export function createMobileApiClient(deps?: MobileApiClientDeps) {
     });
   }
 
+  function clearAccessTokenOnly(): void {
+    inMemoryAccessToken = null;
+  }
+
+  async function reauthChallenge(payload: {
+    email: string;
+    password: string;
+  }): Promise<ReauthChallengeResponse> {
+    return request<ReauthChallengeResponse>('/auth/reauth/challenge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async function reauthVerify(payload: {
+    email: string;
+    password: string;
+    otp: string;
+  }): Promise<AuthSessionResponse> {
+    const data = await request<AuthSessionResponse>('/auth/reauth/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+
+    if (!data?.accessToken || !data?.refreshToken || !data?.user) {
+      throw new MobileApiError(
+        'Re-verification response missing required session tokens.',
+        502,
+        'SERVER_ERROR',
+        data
+      );
+    }
+
+    inMemoryAccessToken = data.accessToken;
+    await tokenStore.setRefreshToken(data.refreshToken);
+    return data;
+  }
+
+  async function checkHealth(timeoutMs: number = 5000): Promise<boolean> {
+    const baseUrl = getBaseUrl();
+    const fullUrl = buildMobileApiUrl('/health', baseUrl);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetchFn(fullUrl, {
+        method: 'GET',
+        credentials: 'omit',
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function hasStoredRefreshToken(): Promise<boolean> {
     try {
       const token = await tokenStore.getRefreshToken();
@@ -389,11 +454,15 @@ export function createMobileApiClient(deps?: MobileApiClientDeps) {
   return {
     getBaseUrl,
     getAccessToken,
+    clearAccessTokenOnly,
     hasStoredRefreshToken,
     login,
     register,
     verifyEmail,
     resendOtp,
+    reauthChallenge,
+    reauthVerify,
+    checkHealth,
     refreshSession,
     restoreSession,
     getMe,

@@ -10,8 +10,25 @@ import type {
   SupportChatResponse,
   SupportStatusResponse,
 } from '../types/support';
+import {
+  generateIdempotencyKey,
+  generateOperationId,
+  isTransientOfflineError,
+  type SyncEntityType,
+} from './offline/syncEngine';
+import { webOfflineManager, type OfflineMutationCoordinator } from './webOfflineManager';
 
 let inMemoryAccessToken: string | null = null;
+let hasLocalRestoredSession = false;
+let webOfflineCoordinator: OfflineMutationCoordinator | null = null;
+
+export function registerWebOfflineCoordinator(coord: OfflineMutationCoordinator | null) {
+  webOfflineCoordinator = coord;
+}
+
+export function setHasLocalSessionForRefresh(active: boolean) {
+  hasLocalRestoredSession = active;
+}
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
@@ -32,6 +49,7 @@ export function setRefreshToken(_token: string | null) {
 
 export function clearTokens() {
   inMemoryAccessToken = null;
+  hasLocalRestoredSession = false;
   if (typeof window !== 'undefined') {
     localStorage.removeItem('finpulse_refresh_token');
     localStorage.removeItem('finpulse_token');
@@ -129,10 +147,13 @@ export async function apiRequest<T = any>(
       throw netErr;
     }
     console.error('API Network Error:', fullUrl, netErr);
-    throw new Error(
+    const err = new Error(
       `Cannot connect to FinPulse backend at "${fullUrl}". ` +
       `If using a Render free instance, it may be waking up (please wait 30s) or verify your backend URL.`
     );
+    (err as any).status = 0;
+    (err as any).code = 'NETWORK_ERROR';
+    throw err;
   }
 
   // Dedicated auth endpoints that must never trigger recursive silent refresh
@@ -145,10 +166,11 @@ export async function apiRequest<T = any>(
     cleanEndpoint.startsWith('/auth/resend-otp') ||
     cleanEndpoint.startsWith('/auth/forgot-password') ||
     cleanEndpoint.startsWith('/auth/reset-password') ||
+    cleanEndpoint.startsWith('/auth/reauth') ||
     cleanEndpoint.startsWith('/auth/me');
 
-  // Automatically attempt silent refresh on 401 Unauthorized ONLY for active sessions where access token expired
-  if (res.status === 401 && !isRetry && !isAuthEndpoint && inMemoryAccessToken !== null) {
+  // Automatically attempt silent refresh on 401 Unauthorized ONLY for active sessions where access token expired or local offline session exists
+  if (res.status === 401 && !isRetry && !isAuthEndpoint && (inMemoryAccessToken !== null || hasLocalRestoredSession)) {
     try {
       if (!isRefreshingPromise) {
         isRefreshingPromise = api.refresh().finally(() => {
@@ -235,6 +257,75 @@ export function formatNumberINR(paise: number): string {
   });
 }
 
+async function webMutateWithOfflineQueue<T>(params: {
+  entityType: SyncEntityType;
+  action: string;
+  endpoint: string;
+  method: 'POST' | 'PUT' | 'DELETE';
+  payload?: Record<string, any>;
+  localEntityId?: string;
+  targetEntityId?: string;
+  expectedUpdatedAt?: string;
+  idempotencyKey?: string;
+  buildOptimistic: (idempotencyKey: string, nowIso: string) => T;
+}): Promise<T> {
+  const idemKey = params.idempotencyKey || generateIdempotencyKey(params.entityType);
+  const nowIso = new Date().toISOString();
+  const expectedUpdatedAt =
+    params.expectedUpdatedAt ||
+    (typeof params.payload?.expectedUpdatedAt === 'string'
+      ? params.payload.expectedUpdatedAt.trim()
+      : undefined);
+
+  const enqueueLocal = (reason?: string) =>
+    webOfflineCoordinator!.enqueueOfflineMutation<T>({
+      entityType: params.entityType,
+      action: params.action,
+      endpoint: params.endpoint,
+      method: params.method,
+      payload: params.payload,
+      localEntityId: params.localEntityId,
+      targetEntityId: params.targetEntityId,
+      expectedUpdatedAt,
+      idempotencyKey: idemKey,
+      lastError: reason,
+      optimisticResult: params.buildOptimistic(idemKey, nowIso),
+    });
+
+  if (
+    webOfflineCoordinator &&
+    webOfflineCoordinator.getActiveUserId() &&
+    (webOfflineCoordinator.isNavigatorOffline() ||
+      (params.targetEntityId && params.targetEntityId.startsWith('offline-')))
+  ) {
+    return enqueueLocal('Offline — Saved locally for automatic synchronization.');
+  }
+
+  const headers: Record<string, string> = {
+    'X-Idempotency-Key': idemKey,
+  };
+  if (expectedUpdatedAt) {
+    headers['X-Expected-Updated-At'] = expectedUpdatedAt;
+  }
+
+  try {
+    return await apiRequest<T>(params.endpoint, {
+      method: params.method,
+      headers,
+      ...(params.payload !== undefined ? { body: JSON.stringify(params.payload) } : {}),
+    });
+  } catch (err) {
+    if (
+      webOfflineCoordinator &&
+      webOfflineCoordinator.getActiveUserId() &&
+      isTransientOfflineError(err)
+    ) {
+      return enqueueLocal(err instanceof Error ? err.message : 'Backend unavailable');
+    }
+    throw err;
+  }
+}
+
 export const api = {
   // Authentication & Session
   async login(payload: { email: string; password: string }) {
@@ -242,6 +333,7 @@ export const api = {
       success: boolean;
       accessToken: string;
       refreshToken: string;
+      sessionExpiresAt?: string;
       user: any;
       message?: string;
     }>('/auth/login', {
@@ -280,6 +372,7 @@ export const api = {
       message: string;
       accessToken: string;
       refreshToken: string;
+      sessionExpiresAt?: string;
       user: any;
     }>('/auth/verify-email', {
       method: 'POST',
@@ -300,11 +393,60 @@ export const api = {
     });
   },
 
+  async reauthChallenge(payload: { email: string; password: string }) {
+    return apiRequest<{
+      success: boolean;
+      requiresOtp?: boolean;
+      emailMasked?: string;
+      message: string;
+      expiresInSeconds?: number;
+      cooldownSeconds?: number;
+    }>('/auth/reauth/challenge', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async reauthVerify(payload: { email: string; password: string; otp: string }) {
+    const res = await apiRequest<{
+      success: boolean;
+      accessToken: string;
+      refreshToken: string;
+      sessionExpiresAt?: string;
+      user: any;
+    }>('/auth/reauth/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    setAccessToken(res.accessToken);
+    return res;
+  },
+
+  async checkHealth(timeoutMs: number = 5000): Promise<boolean> {
+    const base = getApiBase();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(`${base}/health`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  },
+
   async refresh() {
     const res = await apiRequest<{
       success: boolean;
       accessToken: string;
       refreshToken: string;
+      sessionExpiresAt?: string;
       user: any;
     }>('/auth/refresh', {
       method: 'POST'
@@ -344,9 +486,17 @@ export const api = {
   },
 
   async updateProfile(data: any) {
-    return apiRequest('/auth/profile', {
+    return webMutateWithOfflineQueue({
+      entityType: 'profile',
+      action: 'update',
+      endpoint: '/auth/profile',
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      buildOptimistic: () => ({
+        message: 'Saved offline (pending sync).',
+        user: { ...data },
+        queuedOffline: true,
+      }),
     });
   },
 
@@ -375,28 +525,66 @@ export const api = {
   },
 
   async createAccount(data: any) {
-    return apiRequest('/accounts', {
+    const localId = `offline-bank-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'account',
+      action: 'create',
+      endpoint: '/accounts',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        ...data,
+        balanceInPaise: Number(data?.openingBalanceInPaise) || 0,
+        isActive: true,
+        status: 'Active',
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async updateAccount(id: string, data: any) {
-    return apiRequest(`/accounts/${id}`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'account',
+      action: 'update',
+      endpoint: `/accounts/${id}`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async closeAccount(id: string) {
-    return apiRequest(`/accounts/${id}/close`, {
-      method: 'POST'
+    return webMutateWithOfflineQueue({
+      entityType: 'account',
+      action: 'close',
+      endpoint: `/accounts/${id}/close`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        account: { id, isActive: false, status: 'Closed', syncStatus: 'pending' },
+        queuedOffline: true,
+      }),
     });
   },
 
   async reopenAccount(id: string) {
-    return apiRequest(`/accounts/${id}/reopen`, {
-      method: 'POST'
+    return webMutateWithOfflineQueue({
+      entityType: 'account',
+      action: 'reopen',
+      endpoint: `/accounts/${id}/reopen`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        account: { id, isActive: true, status: 'Active', syncStatus: 'pending' },
+        queuedOffline: true,
+      }),
     });
   },
 
@@ -426,9 +614,20 @@ export const api = {
   },
 
   async adjustCash(data: { newBalanceInPaise: number; reason: string }) {
-    return apiRequest('/cash/adjust', {
+    return webMutateWithOfflineQueue({
+      entityType: 'cash',
+      action: 'adjust',
+      endpoint: '/cash/adjust',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      buildOptimistic: (_, nowIso) => ({
+        id: 'offline-cash',
+        balanceInPaise: data.newBalanceInPaise,
+        notes: data.reason,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
@@ -447,9 +646,32 @@ export const api = {
     date?: string;
     idempotencyKey?: string;
   }) {
-    return apiRequest('/transfers', {
+    const localId = `offline-xfer-${generateOperationId().slice(3)}`;
+    const idemKey = data.idempotencyKey || generateIdempotencyKey('xfer');
+    return webMutateWithOfflineQueue({
+      entityType: 'transfer',
+      action: 'create',
+      endpoint: '/transfers',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: { ...data, idempotencyKey: idemKey },
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        message: 'Transfer saved offline (pending sync).',
+        queuedOffline: true,
+        transaction: {
+          id: localId,
+          date: data.date || nowIso,
+          type: data.transferType === 'cash_to_bank' ? 'cash_deposit' : 'transfer',
+          mainCategory: 'Transfer',
+          amountInPaise: data.amountInPaise,
+          sourceAccountId: data.sourceAccountId,
+          destinationAccountId: data.destinationAccountId,
+          description: data.description || 'Transfer',
+          idempotencyKey: resolvedKey,
+          syncStatus: 'pending',
+        },
+      }),
     });
   },
 
@@ -459,35 +681,78 @@ export const api = {
   },
 
   async createCreditCard(data: any) {
-    return apiRequest('/credit-cards', {
+    const localId = `offline-cc-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'create',
+      endpoint: '/credit-cards',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: () => ({
+        id: localId,
+        ...data,
+        outstandingBalanceInPaise: 0,
+        availableCreditInPaise: Number(data?.creditLimitInPaise) || 0,
+        isActive: true,
+        status: 'Active',
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async updateCreditCard(id: string, data: any) {
-    return apiRequest(`/credit-cards/${id}`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'update',
+      endpoint: `/credit-cards/${id}`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async updateCreditCardLimit(id: string, creditLimitInPaise: number) {
-    return apiRequest(`/credit-cards/${id}/limit`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'update_limit',
+      endpoint: `/credit-cards/${id}/limit`,
       method: 'PUT',
-      body: JSON.stringify({ creditLimitInPaise })
+      payload: { creditLimitInPaise },
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, creditLimitInPaise, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async closeCreditCard(id: string) {
-    return apiRequest(`/credit-cards/${id}/close`, {
-      method: 'POST'
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'close',
+      endpoint: `/credit-cards/${id}/close`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        card: { id, isActive: false, status: 'Closed', syncStatus: 'pending' },
+        queuedOffline: true,
+      }),
     });
   },
 
   async reopenCreditCard(id: string) {
-    return apiRequest(`/credit-cards/${id}/reopen`, {
-      method: 'POST'
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card',
+      action: 'reopen',
+      endpoint: `/credit-cards/${id}/reopen`,
+      method: 'POST',
+      targetEntityId: id,
+      buildOptimistic: () => ({
+        message: 'Saved offline.',
+        card: { id, isActive: true, status: 'Active', syncStatus: 'pending' },
+        queuedOffline: true,
+      }),
     });
   },
 
@@ -498,9 +763,28 @@ export const api = {
   },
 
   async payCreditCardBill(data: { creditCardId: string; sourceAccountId: string; paymentAmountInPaise: number; notes?: string }) {
-    return apiRequest('/credit-cards/pay-bill', {
+    const localId = `offline-ccbill-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'credit_card_bill',
+      action: 'pay',
+      endpoint: '/credit-cards/pay-bill',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        message: 'Card bill payment saved offline (pending sync).',
+        queuedOffline: true,
+        transaction: {
+          id: localId,
+          date: nowIso,
+          type: 'credit_card_payment',
+          amountInPaise: data.paymentAmountInPaise,
+          sourceAccountId: data.sourceAccountId,
+          creditCardId: data.creditCardId,
+          idempotencyKey: resolvedKey,
+          syncStatus: 'pending',
+        },
+      }),
     });
   },
 
@@ -531,22 +815,49 @@ export const api = {
   },
 
   async createTransaction(data: any) {
-    return apiRequest('/transactions', {
+    const localId = `offline-tx-${generateOperationId().slice(3)}`;
+    const idemKey = data?.idempotencyKey || generateIdempotencyKey('tx');
+    return webMutateWithOfflineQueue({
+      entityType: 'transaction',
+      action: 'create',
+      endpoint: '/transactions',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: { ...data, idempotencyKey: idemKey },
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        id: localId,
+        ...data,
+        date: data?.date || nowIso,
+        status: 'Completed',
+        idempotencyKey: resolvedKey,
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async updateTransaction(id: string, data: any) {
-    return apiRequest(`/transactions/${id}`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'transaction',
+      action: 'update',
+      endpoint: `/transactions/${id}`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async deleteTransaction(id: string) {
-    return apiRequest(`/transactions/${id}`, {
-      method: 'DELETE'
+    return webMutateWithOfflineQueue({
+      entityType: 'transaction',
+      action: 'delete',
+      endpoint: `/transactions/${id}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline (pending sync).', queuedOffline: true }),
     });
   },
 
@@ -557,16 +868,28 @@ export const api = {
   },
 
   async updateBudget(data: any) {
-    return apiRequest('/budget', {
+    return webMutateWithOfflineQueue({
+      entityType: 'budget',
+      action: 'update',
+      endpoint: '/budget',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      buildOptimistic: () => ({ message: 'Budget saved offline.', allocation: data, queuedOffline: true }),
     });
   },
 
   async updateTotalBudget(data: { monthYear?: string; totalBudgetInPaise: number }) {
-    return apiRequest('/budget/total', {
+    return webMutateWithOfflineQueue({
+      entityType: 'budget',
+      action: 'update_total',
+      endpoint: '/budget/total',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      buildOptimistic: () => ({
+        message: 'Total budget saved offline.',
+        totalBudgetPaise: data.totalBudgetInPaise,
+        queuedOffline: true,
+      }),
     });
   },
 
@@ -576,23 +899,46 @@ export const api = {
   },
 
   async createInvestment(data: any) {
-    return apiRequest('/investments', {
+    const localId = `offline-inv-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'create',
+      endpoint: '/investments',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        ...data,
+        currentValueInPaise: data?.currentValueInPaise ?? data?.investedAmountInPaise,
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async updateInvestment(id: string, data: any) {
-    return apiRequest(`/investments/${id}`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'update',
+      endpoint: `/investments/${id}`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async updateInvestmentValuation(id: string, currentValueInPaise: number) {
-    return apiRequest(`/investments/${id}/valuation`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'valuation',
+      endpoint: `/investments/${id}/valuation`,
       method: 'PUT',
-      body: JSON.stringify({ currentValueInPaise })
+      payload: { currentValueInPaise },
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, currentValueInPaise, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
@@ -602,29 +948,57 @@ export const api = {
   },
 
   async payInvestment(id: string, data: any) {
-    return apiRequest(`/investments/${encodeURIComponent(id)}/pay`, {
+    const localId = `offline-invpay-${generateOperationId().slice(3)}`;
+    const idemKey = data?.idempotencyKey || generateIdempotencyKey('sip');
+    return webMutateWithOfflineQueue({
+      entityType: 'investment_pay',
+      action: 'pay',
+      endpoint: `/investments/${encodeURIComponent(id)}/pay`,
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: { ...data, idempotencyKey: idemKey },
+      localEntityId: localId,
+      targetEntityId: id,
+      idempotencyKey: idemKey,
+      buildOptimistic: () => ({
+        message: 'SIP contribution saved offline (pending sync).',
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async skipOrDeferInvestment(id: string, data: { periodKey: string; dueDate?: string; action: 'skip' | 'defer'; deferredToDate?: string; notes?: string }) {
-    return apiRequest(`/investments/${encodeURIComponent(id)}/skip`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'investment_skip',
+      action: 'skip',
+      endpoint: `/investments/${encodeURIComponent(id)}/skip`,
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Saved offline.', queuedOffline: true }),
     });
   },
 
   async updateInvestmentNotifications(id: string, data: { notificationsEnabled?: boolean; reminderDaysBefore?: number; action?: 'dismiss' | 'remind_later' | 'clear_snooze'; periodKey?: string; snoozeHours?: number; snoozeUntil?: string }) {
-    return apiRequest(`/investments/${encodeURIComponent(id)}/notifications`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'notifications',
+      endpoint: `/investments/${encodeURIComponent(id)}/notifications`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, queuedOffline: true }),
     });
   },
 
   async deleteInvestment(id: string) {
-    return apiRequest(`/investments/${id}`, {
-      method: 'DELETE'
+    return webMutateWithOfflineQueue({
+      entityType: 'investment',
+      action: 'delete',
+      endpoint: `/investments/${id}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline (pending sync).', queuedOffline: true }),
     });
   },
 
@@ -634,16 +1008,34 @@ export const api = {
   },
 
   async createFixedDeposit(data: any) {
-    return apiRequest('/fixed-deposits', {
+    const localId = `offline-fd-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'fixed_deposit',
+      action: 'create',
+      endpoint: '/fixed-deposits',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: (_, nowIso) => ({
+        id: localId,
+        ...data,
+        status: 'Active',
+        createdAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async updateFixedDeposit(id: string, data: any) {
-    return apiRequest(`/fixed-deposits/${id}`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'fixed_deposit',
+      action: 'update',
+      endpoint: `/fixed-deposits/${id}`,
       method: 'PUT',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...data, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
@@ -662,15 +1054,25 @@ export const api = {
       notes?: string;
     }
   ) {
-    return apiRequest(`/fixed-deposits/${id}/withdraw`, {
+    return webMutateWithOfflineQueue({
+      entityType: 'fixed_deposit',
+      action: 'withdraw',
+      endpoint: `/fixed-deposits/${id}/withdraw`,
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Withdrawal saved offline.', queuedOffline: true }),
     });
   },
 
   async deleteFixedDeposit(id: string) {
-    return apiRequest(`/fixed-deposits/${id}`, {
-      method: 'DELETE'
+    return webMutateWithOfflineQueue({
+      entityType: 'fixed_deposit',
+      action: 'delete',
+      endpoint: `/fixed-deposits/${id}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline.', queuedOffline: true }),
     });
   },
 
@@ -680,23 +1082,39 @@ export const api = {
   },
 
   async updateEmergencyTarget(targetAmountInPaise: number) {
-    return apiRequest('/emergency-fund/target', {
+    return webMutateWithOfflineQueue({
+      entityType: 'emergency_fund',
+      action: 'target',
+      endpoint: '/emergency-fund/target',
       method: 'POST',
-      body: JSON.stringify({ targetAmountInPaise })
+      payload: { targetAmountInPaise },
+      buildOptimistic: () => ({ targetAmountInPaise, syncStatus: 'pending', queuedOffline: true }),
     });
   },
 
   async depositEmergencyFund(data: { amountInPaise: number; sourceAccountId: string; notes?: string }) {
-    return apiRequest('/emergency-fund/deposit', {
+    const localId = `offline-efd-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'emergency_fund',
+      action: 'deposit',
+      endpoint: '/emergency-fund/deposit',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: () => ({ message: 'Deposit saved offline.', queuedOffline: true }),
     });
   },
 
   async withdrawEmergencyFund(data: { amountInPaise: number; destinationAccountId: string; notes?: string }) {
-    return apiRequest('/emergency-fund/withdraw', {
+    const localId = `offline-efw-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'emergency_fund',
+      action: 'withdraw',
+      endpoint: '/emergency-fund/withdraw',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: () => ({ message: 'Withdrawal saved offline.', queuedOffline: true }),
     });
   },
 
@@ -706,22 +1124,46 @@ export const api = {
   },
 
   async createSavingsGoal(data: any) {
-    return apiRequest('/savings-goals', {
+    const localId = `offline-goal-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'savings_goal',
+      action: 'create',
+      endpoint: '/savings-goals',
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      buildOptimistic: () => ({
+        id: localId,
+        ...data,
+        savedAmountInPaise: 0,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
     });
   },
 
   async contributeSavingsGoal(id: string, data: { amountInPaise: number; sourceAccountId: string }) {
-    return apiRequest(`/savings-goals/${id}/contribute`, {
+    const localId = `offline-goaltx-${generateOperationId().slice(3)}`;
+    return webMutateWithOfflineQueue({
+      entityType: 'savings_goal',
+      action: 'contribute',
+      endpoint: `/savings-goals/${id}/contribute`,
       method: 'POST',
-      body: JSON.stringify(data)
+      payload: data,
+      localEntityId: localId,
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Contribution saved offline.', queuedOffline: true }),
     });
   },
 
   async deleteSavingsGoal(id: string) {
-    return apiRequest(`/savings-goals/${id}`, {
-      method: 'DELETE'
+    return webMutateWithOfflineQueue({
+      entityType: 'savings_goal',
+      action: 'delete',
+      endpoint: `/savings-goals/${id}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Deleted offline.', queuedOffline: true }),
     });
   },
 
@@ -937,6 +1379,187 @@ export const api = {
     });
   },
 
+  // Admin Panel, Account Deletion & Broadcast Email Center
+  async getAdminOverview() {
+    return apiRequest('/admin/overview');
+  },
+
+  async getAdminUsers(params?: { search?: string; role?: string }) {
+    const q = new URLSearchParams();
+    if (params?.search) q.set('search', params.search);
+    if (params?.role) q.set('role', params.role);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<{ users: any[] }>(`/admin/users${qs}`);
+  },
+
+  async requestAdminUserDeletionOtp(userId: string) {
+    return apiRequest<{
+      success: boolean;
+      otpRecipientMasked: string;
+      message: string;
+      expiresInSeconds: number;
+      cooldownSeconds: number;
+    }>(`/admin/users/${encodeURIComponent(userId)}/delete/request-otp`, {
+      method: 'POST'
+    });
+  },
+
+  async confirmAdminUserDeletion(userId: string, payload: { otp: string; confirmation: string }) {
+    return apiRequest<{ success: boolean; message: string; user: any; dateKey: string }>(
+      `/admin/users/${encodeURIComponent(userId)}/delete/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  async previewAdminBroadcastEmail(payload: {
+    subject: string;
+    bodyText: string;
+    audienceGroup: string;
+  }) {
+    return apiRequest<{
+      subject: string;
+      bodyText: string;
+      bodyHtml: string;
+      audienceGroup: string;
+      recipientCount: number;
+      sampleRecipients: Array<{ name: string; emailMasked: string }>;
+    }>('/admin/emails/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async sendAdminBroadcastEmail(payload: {
+    subject: string;
+    bodyText: string;
+    audienceGroup: string;
+  }) {
+    return apiRequest<{ success: boolean; campaign: any }>('/admin/emails/broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async getAdminBroadcastCampaigns() {
+    return apiRequest<{ campaigns: any[] }>('/admin/emails/campaigns');
+  },
+
+  async retryAdminBroadcastCampaign(campaignId: string) {
+    return apiRequest<{ success: boolean; campaign: any }>(
+      `/admin/emails/campaigns/${encodeURIComponent(campaignId)}/retry`,
+      { method: 'POST' }
+    );
+  },
+
+  async getAdminReleaseDrafts() {
+    return apiRequest<{ drafts: any[] }>('/admin/emails/release-drafts');
+  },
+
+  async detectAdminReleaseDrafts(custom?: {
+    platform: 'android' | 'web';
+    version: string;
+    releaseNotes?: string[];
+    updateInstructions?: string;
+  }) {
+    return apiRequest<{ drafts: any[] }>('/admin/emails/release-drafts/detect', {
+      method: 'POST',
+      body: JSON.stringify(custom || {})
+    });
+  },
+
+  async approveAdminReleaseDraft(
+    draftId: string,
+    payload: { confirmed: boolean; subject?: string; bodyText?: string; audienceGroup?: string }
+  ) {
+    return apiRequest<{ success: boolean; draft: any; campaign: any }>(
+      `/admin/emails/release-drafts/${encodeURIComponent(draftId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  async rejectAdminReleaseDraft(draftId: string) {
+    return apiRequest<{ success: boolean; draft: any }>(
+      `/admin/emails/release-drafts/${encodeURIComponent(draftId)}/reject`,
+      { method: 'POST' }
+    );
+  },
+
+  // Money Owed & Deposits (Borrow, Lend, Refundable Deposits)
+  async getObligations(type?: string) {
+    const qs = type ? `?type=${encodeURIComponent(type)}` : '';
+    return apiRequest<{ items: any[]; summary: any }>(`/obligations${qs}`);
+  },
+
+  async createObligation(payload: any) {
+    const localId = `offline-obl-${generateOperationId().slice(3)}`;
+    const idemKey = payload?.idempotencyKey || generateIdempotencyKey('obl');
+    return webMutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'create',
+      endpoint: '/obligations',
+      method: 'POST',
+      payload: { ...payload, idempotencyKey: idemKey },
+      localEntityId: localId,
+      idempotencyKey: idemKey,
+      buildOptimistic: (resolvedKey, nowIso) => ({
+        id: localId,
+        ...payload,
+        settledAmountInPaise: 0,
+        outstandingAmountInPaise: Number(payload?.amountInPaise) || 0,
+        status: 'Pending',
+        settlements: [],
+        idempotencyKey: resolvedKey,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+        queuedOffline: true,
+      }),
+    });
+  },
+
+  async updateObligation(id: string, payload: any) {
+    return webMutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'update',
+      endpoint: `/obligations/${encodeURIComponent(id)}`,
+      method: 'PUT',
+      payload,
+      targetEntityId: id,
+      buildOptimistic: () => ({ id, ...payload, syncStatus: 'pending', queuedOffline: true }),
+    });
+  },
+
+  async settleObligation(id: string, payload: any) {
+    const idemKey = payload?.idempotencyKey || generateIdempotencyKey('settle');
+    return webMutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'settle',
+      endpoint: `/obligations/${encodeURIComponent(id)}/settle`,
+      method: 'POST',
+      payload: { ...payload, idempotencyKey: idemKey },
+      targetEntityId: id,
+      idempotencyKey: idemKey,
+      buildOptimistic: () => ({ id, queuedOffline: true, syncStatus: 'pending' }),
+    });
+  },
+
+  async deleteObligation(id: string) {
+    return webMutateWithOfflineQueue({
+      entityType: 'obligation',
+      action: 'delete',
+      endpoint: `/obligations/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      targetEntityId: id,
+      buildOptimistic: () => ({ message: 'Archived offline.', queuedOffline: true }),
+    });
+  },
+
   // System Health
   async getHealth() {
     return apiRequest('/health');
@@ -946,3 +1569,36 @@ export const api = {
     return apiRequest('/system/status');
   }
 };
+
+// Connect WebOfflineManager transport & offline mutation hook cleanly
+webOfflineManager.setTransport({
+  async executeRequest<T = any>({
+    endpoint,
+    method,
+    body,
+    idempotencyKey,
+    expectedUpdatedAt,
+  }: {
+    endpoint: string;
+    method: 'POST' | 'PUT' | 'DELETE';
+    body?: Record<string, any>;
+    idempotencyKey: string;
+    expectedUpdatedAt?: string;
+  }): Promise<T> {
+    const headers: Record<string, string> = {
+      'X-Idempotency-Key': idempotencyKey,
+    };
+    if (expectedUpdatedAt) {
+      headers['X-Expected-Updated-At'] = expectedUpdatedAt;
+    }
+    return apiRequest<T>(endpoint, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  },
+  checkHealth: () => api.checkHealth(),
+  hasAccessToken: () => Boolean(getAccessToken()),
+  refreshSession: () => api.refresh(),
+});
+registerWebOfflineCoordinator(webOfflineManager.mutationCoordinator);

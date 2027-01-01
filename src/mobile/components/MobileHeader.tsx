@@ -8,6 +8,8 @@ interface MobileHeaderProps {
   unreadCount: number;
   isSyncing?: boolean;
   hasSyncIssue?: boolean;
+  isOffline?: boolean;
+  pendingCount?: number;
   onRefresh: () => void;
   onOpenNotifications: () => void;
 }
@@ -18,6 +20,8 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
   unreadCount,
   isSyncing = false,
   hasSyncIssue = false,
+  isOffline = false,
+  pendingCount = 0,
   onRefresh,
   onOpenNotifications,
 }) => {
@@ -29,10 +33,15 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="font-display font-bold text-base text-white tracking-tight">FinPulse</span>
-              {hasSyncIssue ? (
+              {isOffline ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/25 text-[10px] font-semibold text-amber-300">
                   <WifiOff className="w-2.5 h-2.5" />
-                  Partial Sync
+                  {pendingCount > 0 ? `Offline (${pendingCount})` : 'Offline'}
+                </span>
+              ) : pendingCount > 0 || hasSyncIssue ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/25 text-[10px] font-semibold text-sky-300">
+                  <RefreshCw className={`w-2.5 h-2.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                  {pendingCount > 0 ? `Pending (${pendingCount})` : 'Syncing'}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/25 text-[10px] font-semibold text-emerald-300">

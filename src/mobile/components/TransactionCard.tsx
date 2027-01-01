@@ -86,7 +86,18 @@ export const TransactionCard: React.FC<TransactionCardProps> = ({
         </div>
 
         <div className="min-w-0">
-          <p className="text-xs font-semibold text-white truncate">{tx.description}</p>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <p className="text-xs font-semibold text-white truncate">{tx.description}</p>
+            {(tx as any).syncStatus === 'conflict' ? (
+              <span className="shrink-0 px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[9px] font-semibold">
+                Conflict
+              </span>
+            ) : (tx as any).syncStatus ? (
+              <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-semibold">
+                Pending sync
+              </span>
+            ) : null}
+          </div>
           <p className="text-[11px] text-slate-400 truncate mt-0.5">
             {tx.mainCategory} · {tx.subCategory}
           </p>

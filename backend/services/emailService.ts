@@ -777,6 +777,63 @@ export class EmailService {
   }
 
   /**
+   * Sends a 6-digit verification code when re-authenticating after >48 hours of inactivity.
+   */
+  public static async sendReauthVerificationEmail(user: { email: string; name: string; otp: string }) {
+    const subject = 'FinPulse – Session Re-Verification Code';
+    const textBody = `Hello ${user.name},\n\nYour FinPulse session has been inactive for over 48 hours and requires verification.\n\nYour 6-digit security verification code is: ${user.otp}\n\nThis code expires in 5 minutes. Never share this code with anyone.\n\nBest regards,\nThe FinPulse Security Team`;
+
+    const htmlBody = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>${subject}</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #0b0f19; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="padding: 40px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width: 560px; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 40px rgba(0,0,0,0.3);">
+          <tr>
+            <td style="background: #0f172a; padding: 32px 40px; text-align: center; border-bottom: 2px solid #2563eb;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 22px; font-weight: 800;">FinPulse Session Verification</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 36px 40px;">
+              <h2 style="margin: 0 0 16px 0; color: #0f172a; font-size: 18px; font-weight: 700;">Confirm Your Identity</h2>
+              <p style="margin: 0 0 20px 0; color: #475569; font-size: 14px; line-height: 1.6;">
+                Hello <strong>${escapeHtml(user.name)}</strong>,<br>
+                For your protection after 48+ hours of inactivity, enter this 6-digit code to restore your FinPulse session:
+              </p>
+              <div style="background: #f8fafc; border: 2px dashed #cbd5e1; border-radius: 12px; padding: 20px; text-align: center; margin: 24px 0;">
+                <div style="font-family: monospace; font-size: 36px; font-weight: 900; letter-spacing: 8px; color: #0f172a;">
+                  ${user.otp}
+                </div>
+                <div style="font-size: 12px; font-weight: 600; color: #dc2626; margin-top: 8px;">
+                  Expires in 5 minutes
+                </div>
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+    `;
+
+    return this.sendMail({
+      to: user.email,
+      subject,
+      text: textBody,
+      html: htmlBody
+    });
+  }
+
+  /**
    * Sends password recovery authorization code.
    */
   public static async sendPasswordResetEmail(user: { email: string; name: string; otp: string }) {
@@ -907,6 +964,140 @@ export class EmailService {
       subject,
       text: textBody,
       html: htmlBody
+    });
+  }
+
+  /**
+   * Security-critical OTP sent strictly to the protected admin email before soft-deleting an account.
+   */
+  public static async sendAdminDeletionOtpEmail(params: {
+    recipientEmail: string;
+    adminName: string;
+    targetName: string;
+    targetEmailMasked: string;
+    otp: string;
+  }) {
+    const subject = `FinPulse Admin Security OTP: Account Deletion Confirmation`;
+    const textBody = `Hello ${params.adminName},\n\nAn administrator account deletion request was initiated.\nTarget account: ${params.targetName} (${params.targetEmailMasked})\n\nYour 6-digit confirmation OTP: ${params.otp}\nValid for 5 minutes. Daily limit: 1 account deletion per calendar day.\n\nIf you did not initiate this request, do not share this code.`;
+    const htmlBody = `
+      <div style="font-family: sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+        <h2 style="color: #991b1b; margin-top: 0;">FinPulse Admin Account Deletion Verification</h2>
+        <p>Hello <strong>${escapeHtml(params.adminName)}</strong>,</p>
+        <p>Confirm soft-deletion &amp; anonymization for account <strong>${escapeHtml(params.targetName)}</strong> (${escapeHtml(params.targetEmailMasked)}):</p>
+        <div style="text-align: center; margin: 20px 0; padding: 18px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px;">
+          <span style="font-size: 32px; font-family: monospace; font-weight: 800; letter-spacing: 6px; color: #b91c1c;">${escapeHtml(params.otp)}</span>
+        </div>
+        <p style="font-size: 12px; color: #64748b;">Expires in 5 minutes. Strictly limited to 1 account deletion per day.</p>
+      </div>
+    `;
+    return this.sendMail({
+      to: params.recipientEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
+  }
+
+  /**
+   * Idempotent campaign / release announcement / obligation reminder email via outbox deduplication.
+   */
+  public static async sendIdempotentOutboxEmail(params: {
+    to: string;
+    subject: string;
+    text: string;
+    html: string;
+    eventKey: string;
+    templateName: string;
+    recipientUserId: string;
+  }): Promise<{ delivered: boolean; deduplicated?: boolean; messageId?: string; error?: string }> {
+    const existing = await findOutboxByEventKey(params.eventKey);
+    if (existing && existing.status === 'sent') {
+      return {
+        delivered: true,
+        deduplicated: true,
+        messageId: existing.messageId || 'dedup',
+      };
+    }
+
+    const outboxId = existing?.id || `outbox-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+
+    try {
+      const sent = await this.sendMail({
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+      });
+      await persistOutboxRecord({
+        id: outboxId,
+        eventKey: params.eventKey,
+        recipientMasked: maskEmail(params.to),
+        subject: params.subject,
+        provider: 'brevo',
+        status: 'sent',
+        messageId: sent.messageId,
+        createdAt: existing?.createdAt || nowIso,
+      });
+      return { delivered: true, messageId: sent.messageId };
+    } catch (err: any) {
+      const safeErr = redactEmailMetadataText(err?.message || 'Delivery failed', 140);
+      await persistOutboxRecord({
+        id: outboxId,
+        eventKey: params.eventKey,
+        recipientMasked: maskEmail(params.to),
+        subject: params.subject,
+        provider: 'brevo',
+        status: 'failed',
+        error: safeErr,
+        createdAt: existing?.createdAt || nowIso,
+      }).catch(() => {});
+      return { delivered: false, error: safeErr };
+    }
+  }
+
+  public static async sendObligationReminderEmail(
+    user: { id: string; email: string; name: string },
+    ob: {
+      id: string;
+      type: 'borrow' | 'lend' | 'refundable_deposit';
+      counterpartyName: string;
+      outstandingAmountInPaise: number;
+      dueDate?: string;
+      status: string;
+      dateKey: string;
+    }
+  ) {
+    const formattedAmt = (ob.outstandingAmountInPaise / 100).toLocaleString('en-IN', {
+      style: 'currency',
+      currency: 'INR',
+    });
+    const label =
+      ob.type === 'borrow'
+        ? 'Money Borrowed Repayment'
+        : ob.type === 'lend'
+        ? 'Money Lent Recovery'
+        : 'Refundable Deposit Return';
+    const subject = `FinPulse ${ob.status === 'Overdue' ? 'Overdue ' : ''}Reminder: ${label} (${formattedAmt})`;
+    const dueLabel = ob.dueDate ? ob.dueDate.slice(0, 10) : 'Upcoming';
+    const text = `Hello ${user.name},\n\nThis is a reminder regarding your ${label} with ${ob.counterpartyName}.\nOutstanding Balance: ${formattedAmt}\nDue Date: ${dueLabel}\nStatus: ${ob.status}\n\nOpen FinPulse -> Money Owed & Deposits to record a partial or full settlement.`;
+    const html = `
+      <div style="font-family: sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+        <h2 style="color: #0f172a; margin-top: 0;">${escapeHtml(label)} Reminder</h2>
+        <p>Hello <strong>${escapeHtml(user.name)}</strong>,</p>
+        <p><strong>Counterparty:</strong> ${escapeHtml(ob.counterpartyName)}</p>
+        <p><strong>Outstanding Balance:</strong> <span style="font-weight: 700; color: #2563eb;">${formattedAmt}</span></p>
+        <p><strong>Due Date:</strong> ${escapeHtml(dueLabel)} · <strong>Status:</strong> ${escapeHtml(ob.status)}</p>
+      </div>
+    `;
+    return this.sendIdempotentOutboxEmail({
+      to: user.email,
+      subject,
+      text,
+      html,
+      eventKey: `obligation:${ob.id}:${ob.dateKey}`,
+      templateName: 'obligation_reminder',
+      recipientUserId: user.id,
     });
   }
 }

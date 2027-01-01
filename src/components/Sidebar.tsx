@@ -21,6 +21,8 @@ import {
   Sparkles,
   LifeBuoy,
   ClipboardCheck,
+  ShieldCheck,
+  HandCoins,
   X
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -80,6 +82,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
         { id: 'cash', label: 'Cash Management', icon: Wallet },
         { id: 'credit-cards', label: 'Credit Cards', icon: CreditCard },
         { id: 'credit-card-bills', label: 'Credit Card Bills', icon: FileCheck2 },
+        { id: 'money-owed', label: 'Money Owed & Deposits', icon: HandCoins },
       ]
     },
     {
@@ -98,7 +101,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
         { id: 'transactions', label: 'Transaction History', icon: History },
         { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : undefined },
         { id: 'support', label: 'Help & Support', icon: LifeBuoy },
-        ...(user?.isAdmin ? [{ id: 'admin-feedback', label: 'User Feedback & Improvements', icon: ClipboardCheck }] : []),
+        ...(user?.isAdmin ? [
+          { id: 'admin-panel', label: 'Admin Control & Email', icon: ShieldCheck },
+          { id: 'admin-feedback', label: 'User Feedback & Improvements', icon: ClipboardCheck },
+        ] : []),
         { id: 'releases', label: 'App & Releases', icon: Download },
         { id: 'settings', label: 'Settings', icon: Settings },
       ]
