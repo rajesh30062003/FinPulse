@@ -815,12 +815,16 @@ test('Restores encrypted backup into isolated target cleanly and verifies pre-SI
       if (files.length > 0) {
         process.env.BACKUP_ENCRYPTION_KEY = fs.readFileSync(keyFile, 'utf8').trim();
         const latestBackupPath = path.join(BACKUP_DIR_CANDIDATE, files[files.length - 1]);
-        const realVerified = backupMod.verifyBackupIntegrity(latestBackupPath, { includeCollections: true });
+        const realVerified = backupMod.verifyBackupIntegrity(latestBackupPath, {
+          includeCollections: true,
+          expectedCollectionKeys: backupMod.LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS,
+        });
         assert.equal(realVerified.valid, true);
 
         let restoredReal: BackupCollectionsDump | null = null;
         await backupMod.restoreBackupToIsolatedTarget(latestBackupPath, {
           databaseName: 'isolated_real_backup_verify',
+          expectedCollectionKeys: backupMod.LEGACY_PRE_V32_BACKUP_COLLECTION_KEYS,
           applyCollections: (cols) => {
             restoredReal = cols;
           },
